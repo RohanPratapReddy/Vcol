@@ -1995,7 +1995,7 @@ static int fold_go(const char *path, W5Many **sp, const W5Write *given, uint64_t
     uint8_t pct = given->fec_pct ? given->fec_pct : w5_fec_pct(path);
     VHead head = hdr_plain;                                          /* permissions, and in a partition file salt and id, stay. Its rows keep their ids, by which its set finds them */
     if (!vt_is(path)) { const int is = hdr_head(path, &head); if (is <= 0) return edit_fail(err, errlen, "%s: %s", path, is ? strerror(errno) : "bad header"); }
-    const int stamped = head.stamped;
+    const int stamped = hdr_in_set(&head);
     W5Write hold = *given; hold.versioned = 0; hold.keep_days = 0;
     const uint64_t asked = forget;
     forget = ov_over(s, forget);                  /* versions that were kept for some days go with every rewrite */

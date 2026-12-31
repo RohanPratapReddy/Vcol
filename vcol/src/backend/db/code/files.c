@@ -25,7 +25,7 @@ static const FlCmd fl_cmds[] = {
     {"finish merge", FL_VER, "finish", "", NULL, 0}, {"stop merge", FL_VER, "stop", "", NULL, 0}, {"stash changes", FL_VER, "stash", "", NULL, 0}, {"unstash changes", FL_VER, "unstash", "", NULL, 0}, {"drop stash", FL_VER, "unstash_drop", "=name", NULL, 0},
     {"clean versions", FL_VER, "clean", "", NULL, 0}, {"check versions", FL_VER, "verify", "", NULL, 1}, {"complete version", FL_VER, "complete", "=version", NULL, 0}, {"rebuild versions", FL_VER, "rebuild", "", NULL, 0},
     {"purge versions", FL_PURGE, "purge", "from @", NULL, 0},
-    {"create partition", FL_SET, "create", "set $path", NULL, 0}, {"show partition", FL_SET, "list", "set $path", NULL, 1}, {"clean partition", FL_SET, "clean", "set $path", NULL, 0}, {"rotate partition", FL_SET, "rotate", "set $path", NULL, 0},
+    {"create partition", FL_SET, "create", "set $path", NULL, 0}, {"show partition", FL_SET, "list", "set $path", NULL, 1}, {"clean partition", FL_SET, "clean", "set $path", NULL, 0},
     {"rebuild partition", FL_SET, "rebuild", "set $path", NULL, 0}, {"export partition", FL_SET, "export", "set $path table =table to $to", NULL, 0}, {"delete partition", FL_SET, "delete", "rows #start of =table in set $path", NULL, 0},
     {"write table", FL_SPLIT, "write", "", NULL, 0}, {"append table", FL_SPLIT, "append", "", NULL, 0}, {"partition set", FL_ASK, "", "$path", NULL, 0},
     {"attach", FL_ATTACH, "", "", NULL, 1}, {"detach", FL_DETACH, "", "", NULL, 1}, {"show files", FL_FILES, "", "", NULL, 1}};

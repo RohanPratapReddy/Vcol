@@ -108,7 +108,7 @@ static void vso_entry(WJBuf *o, const char *rel, size_t nrel, const char *name, 
 static char *vso_base(const char *path) {
     const size_t n = strlen(path);
     char *p = vu_dup(path, n);
-    if (n > 6 && (!strcmp(p + n - 6, ".qvcol") || !strcmp(p + n - 6, ".dvcol"))) { memcpy(p + n - 6, ".vcol", 6); return p; }
+    if (n > 6 && p[n - 6] == '.' && !strcmp(p + n - 4, "vcol") && strchr("qdavf", p[n - 5])) { memcpy(p + n - 6, ".vcol", 6); return p; }
     for (char *q = strstr(p, ".vcol"); q; q = strstr(q + 1, ".vcol")) if (q[5] == '.' && !strchr(q, '/') && !strchr(q, '\\')) { q[5] = 0; return p; }
     free(p);
     return NULL;

@@ -23,7 +23,6 @@
  *   where          table, and ids or start and count [columns]      {"cells":[{"id","column","file","row"}]}: which file has them, without reading them; null: the row is deleted
  *   limits         limit_rows, limit_bytes               for what is appended from now on; 0: none
  *   clean                                                what a crash left behind; deleted values out of files that are open elsewhere
- *   rotate         [file]                                new keys for the header of one file, or of all
  *   rebuild        [folders limit_rows limit_bytes ecc]  the lookup file again, from the files, when it is lost
  *
  * rows: [{..}, ..]. from: a file with CSV, JSON lines (.jsonl), Excel (sheet) or .vcol; from_table (from_database): a table of a database file. start and count: numbers of rows,

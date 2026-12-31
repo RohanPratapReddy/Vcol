@@ -37,6 +37,10 @@ A lock is a lock of the operating system. It ends with its program, so a file th
 | `FILE.tx-..` | parts of a large transaction before its commit |
 | `FILE.import/` | the report of an import, and the statements it left out |
 
+## In Config.vcol
+
+What belongs to the data lies in the [`Config.vcol`](config-vcol.md) of the folder: `NAME.qvcol` programs, `NAME.dvcol` pages, `NAME.avcol`, `NAME.vvcol` and `NAME.fvcol` [descriptions](layouts/descriptions.md) of an archive, of versions and of a file system, `NAME.vcol.hist` the history, `NAME.vcol.log` the [log](layouts/file-log.md), and the lookup files. Each says inside which file it is about, by the uid of that file: so it is found again after somebody gave the file another name. Only the history and the log can be thrown away with a command: `vcol history FILE discard`, `vcol filelog FILE discard`. Both are off until somebody switches them on.
+
 ## What can be deleted
 
 | | |

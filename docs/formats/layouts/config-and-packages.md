@@ -69,11 +69,13 @@ Names are UTF-8, back to back in the order of the entries, the whole old name: `
 | 2 | `.ver.lku` | 7 | `.vcol.db` |
 | 3 | `.qvcol` | 32 .. 36 | only in packages, [Kinds in a package](#kinds-in-a-package) |
 | 4 | `.dvcol` | 255 | any other |
-| 5 | `.vcol.hist` | | |
+| 5 | `.vcol.hist` | 8 | `.avcol` |
+| 9 | `.vvcol` | 10 | `.fvcol` |
+| 11 | `.vcol.log` | | |
 
 The kind has to fit the ending. No two entries of one kind have the same uid.
 
-**To which data file a file belongs.** For `.qvcol`, `.dvcol`, `.vcol.hist` and `.vcol.db` the uid counts, and the name is the last one that was known. In this order: the entry with the uid of the data file; else the entry with its name, unless that one has the uid of another file in the folder. The next change writes the new name. `.ptn.lku`, `.ver.lku` and `.vcol.sig` are found by their names, and their uid is zeros. So it is for every file whose data have no uid.
+**To which data file a file belongs.** For `.qvcol`, `.dvcol`, `.avcol`, `.vvcol`, `.fvcol`, `.vcol.hist`, `.vcol.log` and `.vcol.db` the uid counts, and the name is the last one that was known. In this order: the entry with the uid of the data file; else the entry with its name, unless that one has the uid of another file in the folder. The next change writes the new name. `.ptn.lku`, `.ver.lku` and `.vcol.sig` are found by their names, and their uid is zeros. So it is for every file whose data have no uid.
 
 **Two data files with one uid** (somebody copied one by hand): both read the same entries. Before what belongs to the copy is changed for the first time, the copy gets a new uid and entries of its own with the same contents. The copy is the one whose name does not stand in the list. When neither name does: `VU_E_CONFLICT`, and nothing is written.
 
@@ -129,7 +131,7 @@ Repair bytes: 5 percent, `--repair PCT` for another number, 0 for none.
 | 35 | log, below `logs/` |
 | 36 | `state.json`, once |
 
-Files of kind 1 .. 7 stand only inside a `Config.vcol`.
+Files of kind 1 .. 11 stand only inside a `Config.vcol`.
 
 ### Logs and state
 

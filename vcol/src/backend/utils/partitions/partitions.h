@@ -33,7 +33,7 @@ typedef struct {
 int vpt_create(const char *lookup_path, const VptNew *o, VptSet **out, char *err, size_t errlen);
 
 enum {
-    VPT_WRITE = 1,                                                    /* for changes: the lock of the set; copies get salts of their own; open rotations are ended */
+    VPT_WRITE = 1,                                                    /* for changes: the lock of the set; copies get uids of their own; open rotations are ended */
     VPT_NO_MAP = 2                                                    /* the lookup file is read, not mapped */
 };
 typedef struct {
@@ -57,7 +57,7 @@ const char *vpt_warning(const VptSet *s, uint32_t k);                 /* k = 0, 
 
 enum {
     VPT_F_GOOD = 0,                                                   /* found, its key and its end as the lookup file says */
-    VPT_F_ROTATING,                                                   /* good, with the new salt of an open rotation (section 2) */
+    VPT_F_ROTATING,                                                   /* good, with the new salt of an open rotation: files from before 2026-12-31 */
     VPT_F_MISSING,                                                    /* not found */
     VPT_F_AHEAD,                                                      /* found, with changes behind the known end that did not reach the lookup file: with VPT_WRITE it is put right at opening, else its cells are an error */
     VPT_F_CONFLICT,                                                   /* copies went on in different ways and none has the known state: the user picks one */
@@ -156,8 +156,6 @@ int vpt_update(VptSet *s, uint32_t table, uint64_t first, const W5In *in, uint32
  * file "<table>-gone-p<number>.vcol" of the set says that they were deleted.
  * In a shuffled or mapped table the map file learns which rows are gone ('blocks'; a shuffled table gets a map file at its first deletion), so row numbers still work */
 int vpt_delete(VptSet *s, uint32_t table, const uint64_t *ids, uint64_t n, const W5Write *w, char *err, size_t errlen);
-/* a new salt for a file (section 2, three steps): its key changes, its data stay */
-int vpt_rotate(VptSet *s, uint64_t file, char *err, size_t errlen);
 
 /* ================================================================ the lookup file is lost (section 17) */
 

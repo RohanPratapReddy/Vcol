@@ -26,26 +26,30 @@ extern "C" {
 #define PLK_NONE32 0xFFFFFFFFu                                        /* "all bits 1" */
 #define PLK_NONE64 0xFFFFFFFFFFFFFFFFull
 
-/* ================================================================ 3. header (144) and 4. directory (32 per section) */
+/* ================================================================ 3. the first 576 bytes and 4. directory (32 per section) */
 
+/* Of *.ptn.lku and *.ver.lku, as this program has it in memory. In the file (SPEC.md 19.2, *Files beside the data*): prefix with 51 = 35 and 53 = 7 or 8, own uid at 256, state and time at 448, directory
+ * (always at 576) and its length at 464, the sections and their length at 480, digests of directory and sections at 144 and 176; then the 64 bytes PLK_OFF_OWN. A file from before 2026-12-31 has a
+ * header of 144 bytes and rows of files without a uid (old); the next change writes it anew */
 typedef struct {
-    char magic[16];                                                   /* "vcol.ptn.lku" + 4 zero bytes */
-    char version[16];
-    uint8_t set[16];                                                  /* set id */
-    uint64_t state;                                                   /* state number of the base; one more with every change of the set */
+    union { uint8_t set[16], family[16]; };                           /* set id, or family id of versions */
+    uint64_t state;                                                   /* state number of the base; one more with every change */
     int64_t time;                                                     /* of it, ms since 1970 */
     uint64_t base_len;                                                /* length of the base: its ECC begins here, then the log */
-    uint64_t next_part;                                               /* next partition number               \                                */
-    uint64_t limit_bytes;                                             /* a new file above this many bytes     | section 0 of the log: 72 .. 95 */
-    uint64_t limit_rows;                                              /* the same in rows (0: no limit)      /                                */
-    uint8_t sha[32];                                                  /* SHA-256 of the base, these 32 bytes as zero */
+    union { uint64_t next_part, next_version; };                      /* next number                                       \                      */
+    union { uint64_t limit_bytes, most_diffs; };                      /* a new file above this many bytes; diffs in a row   | section 0 of the log */
+    union { uint64_t limit_rows, most_percent; };                     /* the same in rows (0: no limit); percent           /                      */
+    uint8_t sha[32];                                                  /* it stands for the whole base: the digest of the header, which covers the other two; old: SHA-256 of the base */
     uint32_t sections;                                                /* number of directory entries */
     uint8_t width;                                                    /* of a file index: 0 1 2 3 = 1 2 4 8 bytes */
     uint8_t h;                                                        /* 2^h slots */
     uint16_t zero;
     uint32_t flags;                                                   /* PLK_HEAD_* */
     uint32_t ecc;                                                     /* level in percent: 0, 20, 50, 80 */
+    uint8_t uid[VCOL_UID_LEN];                                        /* of the lookup file itself; old: zeros */
+    int old;
 } PlkHead;
+enum { PLK_OFF_OWN = 512, PLK_OFF_DIR = 576, PLK_OLD_HEAD = 144, PLK_OLD_FILE = 168 };
 enum { PLK_HEAD_GONE_AT_ONCE = 1 };                                   /* old values are to be gone at once (section 14) */
 #define PLK_HEAD_FLAGS_KNOWN 1u
 
@@ -57,11 +61,12 @@ enum {
     PLK_SECTIONS = 12                                                 /* 0 .. 11 */
 };
 
-/* ================================================================ 6. files (168) */
+/* ================================================================ 6. files (232) */
 
 typedef struct {
     uint8_t hash[32];                                                 /* header hash  \ the KEY */
     uint8_t id[32];                                                   /* partition id / */
+    uint8_t uid[VCOL_UID_LEN];                                        /* which file it is, whatever is written into it; zeros: a file from before there were uids */
     uint64_t size;                                                    /* everything */
     uint64_t end;                                                     /* logical end: without signature and repair bytes */
     uint64_t gen;                                                     /* generation in its trailer, 0: one image alone */
@@ -149,11 +154,10 @@ typedef struct {
 } PlkPlace;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(PlkHead) == 144 && sizeof(PlkDir) == 32, "header and directory of a lookup file");
-_Static_assert(sizeof(PlkFile) == 168 && sizeof(PlkTable) == 64 && sizeof(PlkColumn) == 32 && sizeof(PlkSet) == 24, "rows of a lookup file");
+_Static_assert(sizeof(PlkDir) == 32, " directory of a lookup file");
+_Static_assert(sizeof(PlkFile) == 232 && sizeof(PlkTable) == 64 && sizeof(PlkColumn) == 32 && sizeof(PlkSet) == 24, "rows of a lookup file");
 _Static_assert(sizeof(PlkTile) == 72 && sizeof(PlkGroup) == 64 && sizeof(PlkZone) == 40 && sizeof(PlkPlace) == 40, "rows of a lookup file");
-_Static_assert(offsetof(PlkHead, sha) == 96 && offsetof(PlkHead, sections) == 128 && offsetof(PlkHead, ecc) == 140, "header of a lookup file");
-_Static_assert(offsetof(PlkFile, end_hash) == 88 && offsetof(PlkFile, current) == 160 && offsetof(PlkTable, name_off) == 40 && offsetof(PlkTile, group) == 64, "rows");
+_Static_assert(offsetof(PlkFile, uid) == 64 && offsetof(PlkFile, end_hash) == 152 && offsetof(PlkFile, current) == 224 && offsetof(PlkTable, name_off) == 40 && offsetof(PlkTile, group) == 64, "rows");
 #endif
 
 /* ================================================================ parser.c: detecting, opening, reading */
@@ -161,7 +165,7 @@ _Static_assert(offsetof(PlkFile, end_hash) == 88 && offsetof(PlkFile, current) =
 typedef struct Plk Plk;
 
 int plk_is_name(const char *path);                                    /* 1: the name ends with ".ptn.lku" */
-/* 1: these first bytes are those of a lookup file this program reads; 0: no lookup file; -1: one of a later version of the layout. n >= 32 */
+/* 1: these first bytes are those of a lookup file this program reads; 0: no lookup file; -1: one of a later version of the layout. n >= 56 */
 int plk_sniff(const uint8_t *p, uint64_t n);
 
 enum {
@@ -176,7 +180,7 @@ const void *plk_rows(const Plk *p, uint32_t section, uint64_t *rows);  /* the ro
 uint64_t plk_bytes(const Plk *p, uint32_t section);                   /* its length in bytes */
 /* bytes of 'texts'. VU_E_CORRUPT: outside of it (never with a file that plk_open took, for it checks every name) */
 int plk_text(const Plk *p, uint64_t off, uint64_t len, const uint8_t **out);
-/* open rotations (section 2): k = 0, 1, .. -> 1 and the file index, the new salt and the new header hash; 0: no more */
+/* open rotations of a file from before 2026-12-31 (nobody begins one any more): k = 0, 1, .. -> 1 and the file index, the new salt and the new header hash; 0: no more */
 int plk_rotation(const Plk *p, uint32_t k, uint64_t *file, uint8_t salt[32], uint8_t hash[32]);
 /* the seal in the last record (utils/seal/seal.c makes and reads it), NULL: the set is not sealed. at: where that record begins; before: hash of all records before it. While there is one,
  * plk_commit and plk_rewrite are refused with VU_E_PERM; any record behind it ends it */
@@ -189,6 +193,7 @@ uint64_t plk_size(const Plk *p);                                      /* of the 
 /* what a new lookup file holds. Every array is the caller's; nothing is taken over or freed. Slots, width and h are made by plk_write, never given */
 typedef struct {
     uint8_t set[16];
+    uint8_t uid[VCOL_UID_LEN];                                        /* zeros: that of the file which is replaced, else a new one */
     uint64_t state;                                                   /* 0: 1 */
     int64_t time;                                                     /* 0: now */
     uint64_t next_part, limit_bytes, limit_rows;
@@ -211,7 +216,7 @@ typedef struct {
 int plk_write(const char *path, const PlkBase *b, char *err, size_t errlen);
 /* the state of an open file as a PlkBase, its arrays those of p (valid until p changes or is closed) */
 void plk_base_of(const Plk *p, PlkBase *b);
-/* writes the open file anew without its log (opened with PLK_WRITE; never while a rotation is open), and goes on with the new one */
+/* writes the open file anew without its log (opened with PLK_WRITE; never while a rotation is open), and goes on with the new one. A file of the older form gets that of today */
 int plk_rewrite(Plk *p, char *err, size_t errlen);
 
 /* ================================================================ parser.c: changes, as log records (section 14) */
@@ -225,7 +230,6 @@ void plk_log_put(PlkLog *l, uint32_t section, uint64_t row, const void *bytes, u
 void plk_log_add(PlkLog *l, uint32_t section, uint64_t was, const void *bytes, uint64_t n);
 void plk_log_head(PlkLog *l, uint64_t next_part, uint64_t limit_bytes, uint64_t limit_rows);       /* section 0 */
 int plk_log_seal(PlkLog *l, const uint8_t *seal, uint64_t n);          /* what 4: the only item of its record. VU_E_ARG: there are others, or it is too long */
-void plk_log_rotation(PlkLog *l, uint64_t file, const uint8_t salt[32], const uint8_t hash[32]);    /* what 3: ended by a plk_log_put of that file's row */
 /* one record: laid over a copy of the state, checked as a whole, written at the end with its ECC and flushed; only then the state of p. VU_E_CONFLICT: 'was' of an item is
  * not the length of its section. The log is emptied either way. Afterwards the base is written anew when the log is larger than 1 MiB and than a quarter of the base */
 int plk_commit(Plk *p, PlkLog *l, char *err, size_t errlen);

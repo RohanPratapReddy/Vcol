@@ -349,7 +349,7 @@ int vvr_purge(Vvr *v, const char *database, const char *table, const VuTest *t, 
                 if (y.newest != b[k].newest || y.stands != b[k].stands) vvl_log_put(&w.l, VVL_SEC_BRANCHES, k, &y, sizeof y);
                 if (clean[k]) {
                     PlkFile f = vvl_files(v->p, NULL)[y.work];
-                    f.size = now[k].size; f.end = now[k].end; f.gen = now[k].gen; f.tail_crc = now[k].tail_crc; memcpy(f.hash, now[k].hash, 32); memcpy(f.end_hash, now[k].end_hash, 32); f.flags = (f.flags & ~3u) | (now[k].flags & 3u);
+                    f.size = now[k].size; f.end = now[k].end; f.gen = now[k].gen; f.tail_crc = now[k].tail_crc; memcpy(f.hash, now[k].hash, 32); memcpy(f.uid, now[k].uid, VCOL_UID_LEN); memcpy(f.end_hash, now[k].end_hash, 32); f.flags = (f.flags & ~3u) | (now[k].flags & 3u);
                     vvl_log_put(&w.l, VVL_SEC_FILES, y.work, &f, sizeof f);
                 }
             }

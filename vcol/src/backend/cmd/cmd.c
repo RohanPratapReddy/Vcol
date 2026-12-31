@@ -24,6 +24,7 @@ static const char *c_alias(const char *s) { const char *m = c_mounted(s); return
 #include "viewers.c"
 #include "../utils/viewers/external/cli.c"
 #include "pages.c"
+#include "beside.c"
 #include "config.c"
 #include "pkg.c"
 #include "nested.c"
@@ -171,6 +172,7 @@ static const COpt co_pkg[] = {{0, "part", CO_TEXT, "SIZE", "in parts of this siz
     {0, "all-logs", CO_FLAG, NULL, "logs and crash reports"}, {0, "no-history", CO_FLAG, NULL, "without the histories"}, {0, "no-versions", CO_FLAG, NULL, "without the versions"}, {0, "repair", CO_NUM, "PCT", "repair bytes, 0 to 50 percent (5)"},
     {0, "as", CO_TEXT, "NAME", "unpack: the file and all that belongs to it get this name"}, O_STRANGER, O_END};
 static const COpt co_config[] = {{0, "replace", CO_FLAG, NULL, "take: also in place of a different one that is in there"}, {0, "gone", CO_FLAG, NULL, "tidy: removes what belongs to data that are not in the folder any more"}, O_END};
+static const COpt co_filelog[] = {{0, "limit", CO_NUM, "N", "at most N events (100)"}, {0, "level", CO_TEXT, "WORD", "at least this one: info, warning, error"}, O_END}, co_describe[] = {{0, "of", CO_TEXT, "WORD", "archive, versions or files; left out: what the file is"}, {0, "check", CO_FLAG, NULL, "only what is about something that is not there any more; 1 when there is some"}, O_END};
 static const COpt co_pages[] = {{0, "check", CO_FLAG, NULL, "what is wrong with them: columns and tables that are gone, mistakes in formulas. 1 when something does not work"}, O_END};
 static const COpt co_tables[] = {O_END}, co_unpack[] = {{'t', "table", CO_TEXT, "A,B", "only these tables"}, {0, "level", CO_NUM, "N", "level of zstd"}, {0, "force", CO_FLAG, NULL, "replace files that exist"}, O_END};
 static const COpt co_pack[] = {{'t', "table", CO_TEXT, "NAME", "only this table of a FILE with several"}, {0, "db", CO_TEXT, "NAME", "this database of a database file (main)"},
@@ -181,7 +183,7 @@ static const COpt co_partitions[] = {{0, "by", CO_TEXT, "HOW", "add: rows (the d
         {0, "safe", CO_FLAG, NULL, "add, append: safe files"}, {0, "level", CO_NUM, "N", "1 to 22: a smaller file, for more time"}, {0, "from-table", CO_TEXT, "TABLE", "add, append, update: a table of a database file"}, {0, "sheet", CO_TEXT, "NAME", "add, append, update: a sheet of a file of Excel"},
         O_COLS, {0, "ids", CO_TEXT, "1,2,..", "read, where, delete: these rows, by id"}, {0, "start", CO_NUM, "N", "read, where, delete: from this row number on; update: from this id on"}, {0, "count", CO_NUM, "N", "so many rows (read: 1000)"},
         {0, "limit-rows", CO_NUM, "N", "create, add, limits, rebuild: an append begins a new file after so many rows"}, {0, "limit-bytes", CO_NUM, "SIZE", "the same by size"}, {0, "ecc", CO_NUM, "PERCENT", "create, add, rebuild: error correction of the lookup file: 0, 20, 50 or 80 (50)"},
-        O_WHERE, O_SORT, {0, "file", CO_NUM, "N", "rotate: only this file"}, {0, "folders", CO_NUM, "N", "look for moved files so many folders deep"}, O_FORCE, O_END};
+        O_WHERE, O_SORT, {0, "folders", CO_NUM, "N", "look for moved files so many folders deep"}, O_FORCE, O_END};
 static const COpt co_perms[] = {{0, "allow", CO_TEXT, "LETTERS", "these too, like au"}, {0, "deny", CO_TEXT, "LETTERS", "these not any more, like d"},
     {0, "set", CO_TEXT, "WHAT", "exactly these: letters, or all, readonly, append-only, no-delete, inbox, locked"}, {0, "internal", CO_TEXT, "on|off", "may versions be kept inside the file (--keep)?"},
     {0, "drop-versions", CO_FLAG, NULL, "--internal off: the versions inside the file go"}, {0, "unsign", CO_FLAG, NULL, "a signature covers the permissions: take it off"},
@@ -329,6 +331,14 @@ static const CCmd c_cmds[] = {
         "All but serve need --key and --server. Send files (u) only to and from people whose files you would open: they are read there as your own are.\n"
         "The way the two sides meet is our own and was not examined by others yet: keep it behind a VPN or a firewall when it matters.", co_net, 1, 5, CF_CHANGES, c_net},
     {"history", "Look", "FILE [on|off|state|list|discard]", "what was done to a file, the newest first", "A file has no history until 'vcol history FILE on'. It is kept in the Config.vcol of the folder, as FILE.hist, and never inside the file.", co_hist, 1, 2, 0, c_hist},
+    {"id", "Look", "[new] FILE", "which file it is, whatever it is called", "Every file has a uid from its first day on. What belongs to a file in Config.vcol is found by it, also after the file got another name by hand.\n\n"
+        "  vcol id shop.vcol\n"
+        "  vcol id new copy.vcol                   one of two copies made by hand becomes a file of its own; its pages and programs are copied", co_none, 1, 2, CF_CHANGES, c_id},
+    {"filelog", "Look", "FILE [on|off|state|list|discard]", "what was done with a file and how that went, the newest first", "Opened, commands that ran, saved, slow, refused, failed, with times and codes of errors; never values or texts of commands. A file has no log until 'vcol filelog FILE on'. It is kept in the Config.vcol of the folder, 16 MiB and 30 days at most.\nWho changed what: vcol history. The versions of a table: vcol log.", co_filelog, 1, 2, 0, c_filelog},
+    {"describe", "Look", "FILE [list|get N|set KIND NAME JSON|drop N]", "titles, tags, views and searches of an archive, of versions, of a file system", "They lie in Config.vcol and go along with cp, mv and backup. Nothing in them runs.\n\n"
+        "  vcol describe backup.vcol set entry 2026/plan.txt '{\"title\":\"The plan\",\"tags\":[\"work\"]}'\n"
+        "  vcol describe sales.vcol set branch 2 '{\"title\":\"Trials\"}'    a branch, a version, a file of a file system: by its number\n"
+        "  vcol describe backup.vcol --check", co_describe, 1, 5, 0, c_describe},
     {"autosave", "Look", "[FILE] [on|off|reset|show]", "when changes that wait are saved", "Changes wait in memory where a file system is mounted, and in the app until they are saved. Without FILE: the default for all files that have no times of their own.\n"
         "The times of a file go with it, into copies, backups and packages; the default is one of this account.\n\n"
         "  vcol autosave shop.vcol                 how it is\n"
@@ -372,7 +382,7 @@ static const CCmd c_cmds[] = {
     {"ffmpeg", "Convert", "FILE [NEW]", "sound, films and pictures, with your ffmpeg", "vcol ffmpeg film.mkv                             what is in it\nvcol ffmpeg film.mkv film.webm --width 1280\nvcol ffmpeg film.mp4 part.mp4 --from 1:30 --length 20 --video copy --audio copy\nvcol ffmpeg film.mp4 picture.png --from 12.5\nvcol ffmpeg --codecs\nFirst: vcol external link ffmpeg.", co_ffmpeg, 0, 2, 0, c_ffmpeg},
     {"pack", "Convert", "NEW.vcol [NAME=]FILE...", "several files as one plain file with a table for each", "FILE: a .vcol file. It gives all its tables; a table is called like its file, or NAME.\nvcol import data.csv all.vcol -t NAME adds a table from another kind of file, vcol rm all.vcol --drop -t NAME takes one out.", co_pack, 2, ANY, CF_CHANGES, c_pack},
     {"unpack", "Convert", "FILE FOLDER", "every table of a plain file as a file of its own", NULL, co_unpack, 2, 2, CF_CHANGES, c_unpack},
-    {"partitions", "Convert", "WHAT SET.ptn.lku [TABLE [FILE]]", "tables cut into many files", "WHAT: list, create, add, pack, append, update, delete, read, export, where, limits, clean, rotate, rebuild\n\n"
+    {"partitions", "Convert", "WHAT SET.ptn.lku [TABLE [FILE]]", "tables cut into many files", "WHAT: list, create, add, pack, append, update, delete, read, export, where, limits, clean, rebuild\n\n"
         "  vcol partitions add    sales.ptn.lku orders orders.csv --rows 1M              files of a million rows; makes the set when it is not there\n"
         "  vcol partitions add    sales.ptn.lku visits visits.vcol --column day --unit month\n"
         "  vcol partitions add    sales.ptn.lku photos photos.vcol --column-sets \"id,name;photo\"\n"

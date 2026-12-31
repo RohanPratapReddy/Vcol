@@ -844,6 +844,7 @@ static int vu_copy_to(const char *src, const char *dst, int mode, int held, int 
 static int vu_copy_as(const char *src, const char *dst, int mode, int held, char *err, size_t errlen) { return vu_copy_to(src, dst, mode, held, 0, err, errlen); }
 static char *dv_path(const char *file);                               /* utils/dataset/file.c: summaries and pages, which go along with the data */
 static int dv_copy(const char *from, const char *to, int what, char *err, size_t errlen);
+static int dv_along(const char *from, const char *to, char *err, size_t errlen);
 static int qv_copy(const char *from, const char *to, int what, char *err, size_t errlen);
 static void asv_along(const char *from, const char *to, int gone);    /* utils/autosave: when it is saved */
 int vu_copy(const char *src, const char *dst, int mode, char *err, size_t errlen) {
@@ -871,7 +872,7 @@ int vu_move(const char *src, const char *dst, int mode, char *err, size_t errlen
     int rc = vu_lock(swap ? dst : src, 10000, &one, err, errlen);
     if (rc) return rc;
     W5Lock three = {-1, -1}; char *pages = dv_path(src);              /* nobody changes its pages while they get another name */
-    if (!v9_stat(pages, &b) && !(rc = dv_copy(src, dst, 0, err, errlen)) && lock_name(pages, &three, err, errlen)) rc = vu_classify(0, err);
+    if (!(rc = dv_copy(src, dst, 0, err, errlen)) && lock_name(pages, &three, err, errlen)) rc = vu_classify(0, err);
     if (!rc && !(rc = vu_lock(swap ? src : dst, 10000, &two, err, errlen))) {
         int gone = 0, wal = 0, base = vr_is(src) > 0;
         if (base) { wal = vr_waits(src, err, errlen); if (wal < 0) rc = wal; }
@@ -896,7 +897,7 @@ int vu_move(const char *src, const char *dst, int mode, char *err, size_t errlen
                 free(p); free(q);
             }
         }
-        if (!rc) { char *q = dv_path(dst); rc = vu_along(pages, q, err, errlen); free(q); }
+        if (!rc) { char *q = dv_path(dst); rc = vu_along(pages, q, err, errlen); free(q); if (!rc) rc = dv_along(src, dst, err, errlen); }
         if (!rc) asv_along(src, dst, 1);
         if (!rc) { char *d = vu_dir_of(dst), *e = vu_dir_of(src); v9_fsync_dir(d); v9_fsync_dir(e); free(d); free(e); }
         vu_unlock(&two);

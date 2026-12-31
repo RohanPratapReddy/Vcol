@@ -100,7 +100,7 @@ static int image_move(int from, uint64_t off, uint64_t len, int to, uint64_t at,
     uint8_t h[HDR_READ], ft[FOOT];
     if (len < VCOL_HDR_LEAST + 2 * FOOT || len < HDR_READ) return 1;
     if (fec_read_all(from, h, sizeof h, off) || fec_read_all(from, ft, FOOT, off + len - FOOT)) return -1;
-    if (!vcol_hdr_prefix_ok(h) || vcol_hdr_stamped(h) || hdr_short(h) || memcmp(ft, "VCLF\6\0", 6) || fec_r64(ft + 8) != len) return 1;
+    if (!vcol_hdr_prefix_ok(h) || vcol_hdr_placed(h) || hdr_short(h) || memcmp(ft, "VCLF\6\0", 6) || fec_r64(ft + 8) != len) return 1;
     const uint32_t a = vcol_hdr_at(h), b = k ? VCOL_HDR_BLOCK : VCOL_HDR_PREFIX_LEN;
     const uint64_t hlen = fec_r64(ft + 16), mo = fec_r64(ft + 32), mlen = fec_r64(ft + 48), more = (uint64_t)b - a;      /* modulo 2^64: it may become shorter */
     if (hlen != hdr_span(h) || hlen > len || mo > len - FOOT || mlen != len - FOOT - mo || mlen < 40 || mlen > 1u << 30 || mo < hlen + FOOT) return 1;

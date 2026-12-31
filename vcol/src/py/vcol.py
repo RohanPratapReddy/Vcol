@@ -1836,6 +1836,9 @@ __all__ = [
     "blocks",
     "dataset",
     "config",
+    "identity",
+    "filelog",
+    "descriptions",
     "package",
     "nested",
     "autosave",
@@ -2157,6 +2160,28 @@ def config(path, do="list", **options):
     return work("config", path, command={"do": do, **options}).result()
 
 
+def identity(path, do="show"):
+    """Which file it is, whatever it is called: {"path", "kind", "uid", "of", "member"}. identity("copy.vcol", "new"): one of two copies made by hand becomes a file of its own.
+    Answers: vcol/src/backend/utils/identity/identity.h. It waits."""
+    return work("identity", command={"do": do, "path": path}).result()
+
+
+def filelog(path, do="list", **options):
+    """What was done with a file and how that went, kept beside it. A file has none until it is switched on.
+
+    filelog("a.vcol", "on"); ("off"); ("state"); ("discard"); filelog("a.vcol", level="warning", limit=20): {"records": [..], "whole"}, the newest first.
+    Options and answers: vcol/src/backend/utils/filelog/filelog.h. It waits."""
+    return work("filelog", command={"do": do, "path": path, **options}).result()
+
+
+def descriptions(path, do="list", **options):
+    """What people say about an archive, about versions and branches, or about a file system: titles, tags, views, searches. of: "archive", "versions" or "files"; left out: what the file is.
+
+    descriptions("backup.vcol", check=True); ("get", number=2); ("save", revision=0, objects=[{"kind": "entry", "name": "plan.txt", "text": {"title": "The plan"}}]); ("drop", revision=1, numbers=[1]).
+    Commands and answers: vcol/src/backend/utils/notes/notes.h. It waits."""
+    return work("descriptions", command={"do": do, "path": path, **options}).result()
+
+
 def package(do, **options):
     """NAME.pkg.vcol: data and all that belongs to them as one file, to send or keep. Nothing in it runs.
 
@@ -2342,7 +2367,7 @@ def partitions(do, path, table=None, **options):
     partitions("write", "sales.ptn.lku", "orders", from_="orders.vcol", split={"by": "rows", "rows": 1_000_000}); split also {"by": "value", "column": "day", "unit": "month"},
     {"by": "hash", "column": "id", "files": 8}, {"by": "shuffle", "files": 8}, {"by": "sizes", "sizes": [..]}; column_sets=[["id", "name"], ["photo"]].
     partitions("append", .., rows=[{..}]), ("update", .., start=ID, rows=[{..}]), ("delete", .., ids=[..]), ("read", .., start=, count=, columns=[..]) or ids=[..], ("export", .., to="all.vcol"),
-    ("where", .., ids=[..]), ("list", path), ("pack", path, files=["a.vcol", ..]): all tables of these files together in one file of the set; and create, limits, clean, rotate, rebuild. Options and answers: vcol/src/backend/utils/partitions/sets.h.
+    ("where", .., ids=[..]), ("list", path), ("pack", path, files=["a.vcol", ..]): all tables of these files together in one file of the set; and create, limits, clean, rebuild. Options and answers: vcol/src/backend/utils/partitions/sets.h.
     It waits; work("partitions", path, do=..) does not."""
     return work("partitions", path, do=do, table=table, **options).result()
 

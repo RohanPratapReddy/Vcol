@@ -202,6 +202,19 @@ pub fn dataset(path: &str, command: &str) -> Result<String> {
 pub fn config(path: &str, command: &str) -> Result<String> {
     start(&format!("{{\"op\":\"config\",\"path\":{},\"command\":{command}}}", quoted(path)))?.wait()
 }
+/// Which file it is, whatever it is called: path; `"do"`: `"show"`, or `"new"`: one of two copies made by hand becomes a file of its own. Commands and answers: `utils/identity/identity.h`.
+pub fn identity(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"identity\",\"command\":{command}}}"))?.wait()
+}
+/// What was done with a file and how that went: path; `"do"`: `"on"`, `"off"`, `"state"`, `"list"` (limit, level, from, to), `"flush"` or `"discard"`. Commands and answers: `utils/filelog/filelog.h`.
+pub fn filelog(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"filelog\",\"command\":{command}}}"))?.wait()
+}
+/// What people say about an archive, versions or a file system: path, of; `"do"`: `"list"` (check), `"get"` (number), `"save"` (revision, objects) or `"drop"` (revision, numbers). Commands and
+/// answers: `utils/notes/notes.h`.
+pub fn descriptions(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"descriptions\",\"command\":{command}}}"))?.wait()
+}
 /// NAME.pkg.vcol: data and all that belongs to them as one file, to send or keep. `"do"`: `"pack"`, `"list"`, `"check"`, `"unpack"` or `"join"`. Commands and answers: `utils/package/package.h`.
 pub fn package(command: &str) -> Result<String> {
     start(&format!("{{\"op\":\"package\",\"command\":{command}}}"))?.wait()
@@ -330,7 +343,7 @@ pub fn history(options: &str) -> Result<String> {
 }
 /// Tables cut into many files, by rows, by columns or both. `options`: a JSON object with `"path"`, the lookup file of the set (NAME.ptn.lku), and `"do"`: `"write"` (table; rows or from; split,
 /// column_sets), `"append"`, `"update"` (start), `"delete"` (ids, or start and count), `"read"` (columns, ids or start and count), `"export"` (to), `"where"`, `"pack"` (files: all their tables into one file of the set), `"list"`, `"create"`,
-/// `"limits"`, `"clean"`, `"rotate"` or `"rebuild"`. Options and answers: `utils/partitions/sets.h`.
+/// `"limits"`, `"clean"` or `"rebuild"`. Options and answers: `utils/partitions/sets.h`.
 pub fn partitions(options: &str) -> Result<String> {
     let inside = options.trim().strip_prefix('{').ok_or_else(|| DbError { code: -1, message: "the options have to be a JSON object".to_string() })?;
     start(&format!("{{\"op\":\"partitions\",{inside}"))?.wait()

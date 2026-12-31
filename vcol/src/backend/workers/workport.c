@@ -19,7 +19,7 @@ static const WpOp wp_ops[] = {
     {"restore", WP_CALL, WK_RESTORE, "PLvw"}, {"drop_versions", WP_CALL, WK_DROP_VERSIONS, "PLvw"}, {"fec_add", WP_CALL, WK_FEC_ADD, "PLw"}, {"fec_repair", WP_CALL, WK_FEC_REPAIR, "PLw"},
     {"sign", WP_CALL, WK_SIGN, "PLkw"}, {"check_sign", WP_CALL, WK_CHECK_SIGN, "Pk"}, {"copy", WP_CALL, WK_COPY, "P2w"}, {"backup", WP_CALL, WK_DB_BACKUP, "P2w"}, {"move", WP_CALL, WK_DB_MOVE, "P2w"},
     {"import", WP_CALL, WK_DB_IMPORT, "PLfw"}, {"export", WP_CALL, WK_DB_EXPORT, "P2w"}, {"archive", WP_ARCHIVE, 0, "w"}, {"family", WP_FAMILY, 0, "Pw"},
-    {"seal", WP_ASK, 10, "w"}, {"users", WP_ASK, 11, "w"}, {"replica", WP_ASK, 12, "w"}, {"folder", WP_ASK, 13, "w"}, {"mount", WP_ASK, 14, "w"}, {"lease", WP_ASK, 15, "w"}, {"channel", WP_ASK, 16, "w"}, {"tidy", WP_ASK, 17, "w"}, {"nodes", WP_ASK, 18, ""}, {"machine", WP_ASK, 19, ""}, {"graphs", WP_ASK, 20, "w"}, {"about", WP_ASK, 21, "w"}, {"addon", WP_ASK, 22, "w"}, {"files", WP_ASK, 23, "w"},
+    {"seal", WP_ASK, 10, "w"}, {"users", WP_ASK, 11, "w"}, {"replica", WP_ASK, 12, "w"}, {"folder", WP_ASK, 13, "w"}, {"mount", WP_ASK, 14, "w"}, {"lease", WP_ASK, 15, "w"}, {"channel", WP_ASK, 16, "w"}, {"tidy", WP_ASK, 17, "w"}, {"nodes", WP_ASK, 18, ""}, {"machine", WP_ASK, 19, ""}, {"graphs", WP_ASK, 20, "w"}, {"about", WP_ASK, 21, "w"}, {"addon", WP_ASK, 22, "w"}, {"files", WP_ASK, 23, "w"}, {"descriptions", WP_ASK, 24, "w"}, {"filelog", WP_ASK, 25, "w"}, {"identity", WP_ASK, 26, "w"},
     {"net", WP_NET, 0, "w"}
 };
 static const WpOp wp_op_fn = {"call", WP_FN, 0, "w"};               /* vcol_port_call; not among those of VCOL_WORK_START */
@@ -373,7 +373,7 @@ static int64_t wp_ask(WpTask *e, char *err, size_t errlen) {
     if (e->guard || e->cap) return vu_fail(err, errlen, VU_E_PERM, "this task names files, which is not allowed here");
     wjb_put(&e->data, "", 1); e->data.n--; const char *ask = (const char *)e->data.p;
     if (e->op->op >= 10) {
-        static int (*const calls[])(const char *, uint64_t, WJBuf *, char *, size_t) = {vcol_seal, vcol_users, vcol_replica, vcol_folder, vcol_mount, vcol_lease, vcol_channel, vcol_tidy, vcol_nodes, vcol_machine, vcol_graphs, vcol_about, vcol_addon_do, vcol_files};
+        static int (*const calls[])(const char *, uint64_t, WJBuf *, char *, size_t) = {vcol_seal, vcol_users, vcol_replica, vcol_folder, vcol_mount, vcol_lease, vcol_channel, vcol_tidy, vcol_nodes, vcol_machine, vcol_graphs, vcol_about, vcol_addon_do, vcol_files, vcol_notes, vcol_filelog, vcol_identity};
         return calls[e->op->op - 10](ask, e->data.n, &e->out, err, errlen);
     }
     if (e->op->op == 4) return vcol_view(ask, e->data.n, &e->out, err, errlen);

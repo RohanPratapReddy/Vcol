@@ -16,7 +16,7 @@ The members of a set.
 
 A table that is too large for one file, or that several programs write at once, can lie in many files: a *set*. Rows are cut in order, by ranges, by a hash or as the caller says; columns can be cut too. The whole set is opened by the name of its lookup file.
 
-Data files are known by a key in their header and not by their name. They can be renamed, and are then found again in the folder.
+Data files are known by their header and not by their name. They can be renamed, and are then found again in the folder. A copy of one that lies in the folder gets a uid of its own with the next change of the set.
 
 ```sh
 vcol partitions add sales.ptn.lku orders orders.csv --rows 1M     # files of a million rows
@@ -25,7 +25,7 @@ vcol partitions list sales.ptn.lku
 
 ## Header
 
-Each data file is a complete `.vcol` file with 64 further bytes behind the first 256: a random salt, the number of the partition, the id of the set, and a checksum. [Header](layouts/header.md) has the fields.
+Each data file is a complete `.vcol` file with a uid of its own and, behind that, the number of the partition, the id of the set, and a checksum. [Header](layouts/header.md) has the fields.
 
 A data file can be read alone, but it shows only its own rows. It must not be changed alone.
 

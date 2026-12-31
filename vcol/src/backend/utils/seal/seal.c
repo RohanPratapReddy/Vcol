@@ -2498,6 +2498,8 @@ static int vsl_set_seal_go(const char *path, const VslSeal *o, const VslMake *as
     if (o->was && !m.place) *o->was = i;
     if ((rc = vpt_clean(s, err, errlen))) goto out;                   /* old values must not go out with it */
     const PlkFile *r = vpt_frows(s, &nf);
+    if (plk_head(s->p)->old && !plk_rotation(s->p, 0, NULL, NULL, NULL) && ((rc = vsl_set_rows(s, err, errlen)))) goto out;      /* the seal is over a lookup file of today */
+    r = vpt_frows(s, &nf);
     if (plk_rotation(s->p, 0, NULL, NULL, NULL)) { rc = vu_fail(err, errlen, VU_E_BUSY, "%s: a file is getting a new salt and is not here: nothing was sealed", path); goto out; }
     for (uint64_t k = 0; k < nf && !rc; k++) {
         if (vsl_set_row(&r[k])) { if (k >= s->nf || s->f[k].state != VPT_F_GOOD || !s->f[k].path) rc = vsl_set_lost(s, k, VU_E_NOTFOUND, err, errlen); }

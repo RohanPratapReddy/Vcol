@@ -56,12 +56,15 @@ pub(crate) fn check(h: &[u8]) -> Result<()> {
     need!(p[SORT] != DATASET, unsupported("a file of summaries and pages (.dvcol), not one of data"));
     need!(p[SORT] != 4, unsupported("a file of settings (Config.vcol), not one of data"));
     need!(p[SORT] != 5 && p[SORT] != 6, unsupported("a package or a part of one (.pkg.vcol), not a file of data"));
+    need!(!(9..=11).contains(&p[SORT]), unsupported("a file of descriptions (.avcol, .vvcol, .fvcol), not one of data"));
+    need!(p[SORT] != 12, unsupported("the log of a file (.vcol.log), not a file of data"));
+    need!(p[SORT] != 7 && p[SORT] != 8, unsupported("a lookup table (.ptn.lku, .ver.lku), not a file of data"));
     if p[SORT] == HISTORY {
         need!(f == DATABASE && s & !IDENT == ALWAYS | GROWS, bad("header", "a history is a database file that grows, and nothing else"));
         return history(p);
     }
     zero(&p[53..56], "S16: header")?;
-    need!(f & ENCRYPTED != 2 && (s & IDENT == 0 || (f & PARTITION == 0 && s & VERSION == 0)), unsupported("the file is of a kind that this release does not know"));
+    need!(f & ENCRYPTED != 2, unsupported("the file is of a kind that this release does not know"));
     let odd = (f & (ARCHIVE | FILES) != 0 && f & DATABASE == 0) || f & (ARCHIVE | FILES) == ARCHIVE | FILES || (s & DIFF != 0 && s & VERSION == 0) || (f & PARTITION != 0 && s & VERSION != 0) || (f & LOG != 0 && f & (DATABASE | PARTITION) != 0);
     need!(!odd, bad("header", "bits that do not go together"));
     Ok(())
@@ -87,7 +90,11 @@ pub(crate) fn objects(h: &[u8], sort: u8) -> Result<()> {
     let p = slice(h, 0, LEN as u64)?;
     need!(&p[..34] == HDR_MAGIC, Error::BadMagic { expected: "the first line of a vcol file" });
     need!(&p[34..50] == HDR_VERSION, Error::BadVersion { found: printable(&String::from_utf8_lossy(&p[34..50])) });
-    let what = if sort == PROGRAMS { "it does not say that this is a file of programs" } else { "it does not say that this is a file of summaries and pages" };
+    let what = match sort {
+        PROGRAMS => "it does not say that this is a file of programs",
+        DATASET => "it does not say that this is a file of summaries and pages",
+        _ => "it does not say that this is a file of descriptions",
+    };
     need!(p[KIND] == 0 && p[STATE] & !IDENT == ALWAYS && p[52..56] == [0xFF, sort, 0, 0], bad("header", what));
     Ok(())
 }
@@ -122,16 +129,65 @@ pub(crate) fn beside(h: &[u8]) -> Result<Beside> {
     let n = |k: usize| u64_at(own, (at + 8 * k) as u64);
     Ok(Beside { of, first: first as u64, revision: n(0)?, time: n(1)?, places: [n(2)?, n(3)?, n(4)?, n(5)?] })
 }
+/// The first 512 bytes of a lookup table of partitions: form, uid and digest. The digest covers those of all that stands behind them.
+#[cfg_attr(not(feature = "aead"), allow(dead_code))]
+pub(crate) fn lookup(h: &[u8]) -> Result<()> {
+    let own = slice(h, 0, (LEN + SIDE_LEN) as u64)?;
+    need!(&own[..34] == HDR_MAGIC && &own[34..50] == HDR_VERSION, Error::BadMagic { expected: "the first line of a vcol file" });
+    need!(own[KIND..56] == [0, ALWAYS | GROWS | IDENT, 0xFF, 7, 0, 0], bad("header", "it does not say that this is a lookup table"));
+    let mut blank = own.to_vec();
+    for r in [SIZE..SIZE + 8, DIGEST..DIGEST + 32, PLACES..PLACES + 48] {
+        blank[r].fill(0);
+    }
+    need!(sha256(&blank)[..] == own[DIGEST..DIGEST + 32], Error::DigestMismatch { region: "header" });
+    need!(!is_zero(&own[LEN..LEN + 64]), bad("header", "a file with an identity that has no uid"));
+    zero(&own[56..DIGEST], "header")?;
+    zero(&own[PLACES..LEN], "header")?;
+    zero(&own[LEN + 64..SIDE], "header")?;
+    zero(&own[SIDE + 48..], "header")
+}
+/// The first 512 bytes of the log of a file: form, uid and digest. Byte 464: it is switched off.
+pub(crate) fn log(h: &[u8]) -> Result<()> {
+    let own = slice(h, 0, (LEN + SIDE_LEN) as u64)?;
+    need!(&own[..34] == HDR_MAGIC && &own[34..50] == HDR_VERSION, Error::BadMagic { expected: "the first line of a vcol file" });
+    need!(own[KIND..56] == [LOG, ALWAYS | GROWS | IDENT, 0xFF, 12, 0, 0], bad("header", "it does not say that this is the log of a file"));
+    need!(digest(own)[..] == own[DIGEST..DIGEST + 32], Error::DigestMismatch { region: "header" });
+    need!(!is_zero(&own[LEN..LEN + 64]) && own[SIDE + 16] < 2, bad("header", "a log without a uid"));
+    zero(&own[56..DIGEST], "header")?;
+    zero(&own[DIGEST + 32..LEN], "header")?;
+    zero(&own[LEN + 64..OF], "header")?;
+    zero(&own[SIDE + 17..], "header")
+}
+#[cfg(test)]
+pub(crate) fn new_log(uid: &[u8; 64], of: &[u8; 64]) -> Vec<u8> {
+    let mut h = vec![0; LEN + SIDE_LEN];
+    h[..34].copy_from_slice(HDR_MAGIC);
+    h[34..50].copy_from_slice(HDR_VERSION);
+    h[KIND..54].copy_from_slice(&[LOG, ALWAYS | GROWS | IDENT, 0xFF, 12]);
+    h[LEN..LEN + 64].copy_from_slice(uid);
+    h[OF..SIDE].copy_from_slice(of);
+    let d = digest(&h);
+    h[DIGEST..DIGEST + 32].copy_from_slice(&d);
+    h
+}
 /// Whether these are the first bytes of a Vcol file.
 pub(crate) fn is(h: &[u8]) -> bool {
     check(h).is_ok()
 }
 /// `h` is a prefix: 128 when an identity stands behind it, 256 in a file beside the data, 64 when salt and id do, else 0.
 pub(crate) fn more(h: &[u8]) -> usize {
-    if h[STATE] & IDENT != 0 { if (PROGRAMS..=DATASET).contains(&h[SORT]) { SIDE_LEN } else { IDENT_LEN } } else if stamped(h) { STAMP_LEN } else { 0 }
+    if h[STATE] & IDENT != 0 { if (PROGRAMS..=DATASET).contains(&h[SORT]) || (7..=12).contains(&h[SORT]) { SIDE_LEN } else { IDENT_LEN } } else if stamped(h) { STAMP_LEN } else { 0 }
 }
+/// The older form of a file of a set, or of a version: salt and id behind the prefix.
 fn stamped(h: &[u8]) -> bool {
-    h[STATE] & IDENT == 0 && (h[KIND] & PARTITION != 0 || h[STATE] & VERSION != 0)
+    h[STATE] & IDENT == 0 && placed(h)
+}
+/// A file of a set of partitions, or a version: it has an id.
+fn placed(h: &[u8]) -> bool {
+    h[SORT] == 0 && (h[KIND] & PARTITION != 0 || h[STATE] & VERSION != 0)
+}
+fn id_at(h: &[u8]) -> usize {
+    LEN + if h[STATE] & IDENT != 0 { 64 } else { 32 }
 }
 pub(crate) fn grows(h: &[u8]) -> bool {
     h[STATE] & GROWS != 0
@@ -143,7 +199,8 @@ pub(crate) fn encrypted(h: &[u8]) -> u8 {
 /// What stands outside of the digest, of signatures and of seals: size, digest, places of the repair bytes and salt. `h` may be longer or shorter than a prefix.
 pub(crate) fn blank(h: &mut [u8]) {
     let data = is(h);
-    if !data && objects(h, PROGRAMS).is_err() && objects(h, DATASET).is_err() {
+    let beside = h.len() > SORT && h.starts_with(HDR_MAGIC) && (h[SORT] == PROGRAMS || h[SORT] == DATASET || (9..=12).contains(&h[SORT]));
+    if !data && !beside {
         return;
     }
     let salt = if data && stamped(h) { LEN..LEN + 32 } else { 0..0 };
@@ -191,13 +248,17 @@ fn behind(h: &[u8], kind: u8) -> Result<()> {
             need!(!is_zero(&b[128..192]), bad("header", "it does not say which data it is about"));
             zero(&b[192..], "S16: header")?;
         }
-        return zero(&b[64..128], "S16: header");
+        let set = placed(h);
+        if set {
+            stamp(h, kind)?;
+        }
+        return zero(&b[if set { 96 } else { 64 }..128], "S16: header");
     }
-    if stamped(h) { stamp(h, kind) } else { Ok(()) }
+    if placed(h) { stamp(h, kind) } else { Ok(()) }
 }
 /// The id behind a prefix that has one.
 fn stamp(h: &[u8], kind: u8) -> Result<()> {
-    let id = slice(h, LEN as u64 + 32, 32)?;
+    let id = slice(h, id_at(h) as u64, 32)?;
     need!(id[24..26] == [kind, 1], bad("header", "bad partition id"));
     need!(crate::integrity::crc32(0, &id[..28]) == u32_at(id, 28)?, Error::CrcMismatch { region: "S5: partition id" });
     Ok(())
@@ -362,7 +423,7 @@ pub(crate) fn places(h: &[u8], all: u64, block: Option<u64>) -> Result<()> {
 /// Salt and id of a partition file or a version, `None`: it is neither.
 #[cfg(feature = "aead")]
 pub(crate) fn id(h: &[u8]) -> Option<&[u8]> {
-    if is(h) && stamped(h) { h.get(LEN + 32..LEN + STAMP_LEN) } else { None }
+    if is(h) && placed(h) { h.get(id_at(h)..id_at(h) + 32) } else { None }
 }
 
 /// The first `size` bytes of a file, as if nothing stood behind them.

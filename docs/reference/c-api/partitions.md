@@ -34,7 +34,7 @@ typedef struct {
 int vpt_create(const char *lookup_path, const VptNew *o, VptSet **out, char *err, size_t errlen);
 
 enum {
-    /* for changes: the lock of the set; copies get salts of their own; open rotations are ended */
+    /* for changes: the lock of the set; copies get uids of their own; open rotations are ended */
     VPT_WRITE = 1,
     VPT_NO_MAP = 2                                                    /* the lookup file is read, not mapped */
 };
@@ -210,7 +210,6 @@ int vpt_take(VptSet *s, uint32_t table, const char *const *cols, uint32_t nc, co
 |---|---|---|
 | `limits` | `limit_rows, limit_bytes` | for what is appended from now on; 0: none |
 | `clean` |  | what a crash left behind; deleted values out of files that are open elsewhere |
-| `rotate` | `[file]` | new keys for the header of one file, or of all |
 | `rebuild` | `[folders limit_rows limit_bytes ecc]` | the lookup file again, from the files, when it is lost |
 
 ### Inside the library: `utils/partitions/partitions.h`
@@ -237,9 +236,6 @@ int vpt_update(VptSet *s, uint32_t table, uint64_t first, const W5In *in, uint32
  * table gets a map file at its first deletion), so row numbers still work */
 int vpt_delete(VptSet *s, uint32_t table, const uint64_t *ids, uint64_t n, const W5Write *w, char *err,
     size_t errlen);
-
-/* a new salt for a file (section 2, three steps): its key changes, its data stay */
-int vpt_rotate(VptSet *s, uint64_t file, char *err, size_t errlen);
 
 typedef struct {
     /* 16 bytes: the set to look for; NULL: the only one whose files are there (two: VU_E_CONFLICT) */

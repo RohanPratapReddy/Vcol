@@ -993,7 +993,7 @@ void ptn_header_hash_db(const uint8_t first[VCOL_HDR_FIRST], const uint8_t root_
 
 /* many files: path in; rc, hash, id (the 32 bytes at 288), size of the file and of its header out. Each file has its own rc (VU_E_UNSUPPORTED for a database file: its root
  * is read by the code of databases, then ptn_header_hash_db). One file per thread: min(files / 16, processors, 8) threads, fewer than 16 files on this one */
-typedef struct { const char *path; int rc; uint8_t hash[32], id[32]; uint64_t size, hlen; } PtnHashJob;
+typedef struct { const char *path; int rc; uint8_t hash[32], id[32], uid[VCOL_UID_LEN]; uint64_t size, hlen; } PtnHashJob;      /* uid: zeros, or which file it is */
 typedef struct { PtnHashJob *job; int flags; uint8_t *buf[8]; uint64_t cap[8]; } PgenFiles;
 
 static int pgen_read(int fd, uint8_t *p, uint64_t n, uint64_t at) {   /* 0, or -1 with errno; 0 bytes too early: EIO */
@@ -1011,19 +1011,19 @@ static void pgen_one(void *arg, uint32_t part, int hand) {
     PtnId id;
     V9Stat st;
     int fd = v9_open(j->path, (O_RDONLY | O_CLOEXEC) | O_BINARY), rc = VU_OK;
-    memset(j->hash, 0, 32); memset(j->id, 0, 32); j->size = j->hlen = 0;
+    memset(j->hash, 0, 32); memset(j->id, 0, 32); memset(j->uid, 0, VCOL_UID_LEN); j->size = j->hlen = 0;
     if (fd < 0) { j->rc = vu_classify(errno, NULL); return; }
     if (v9_fstat(fd, &st)) rc = vu_classify(errno, NULL);
     else if ((j->size = (uint64_t)st.st_size) < HDR_READ) rc = VU_E_CORRUPT;
     else if (pgen_read(fd, head, HDR_READ, 0)) rc = vu_classify(errno, NULL);
     else if (!vcol_hdr_prefix_ok(head) || !(head[VCOL_OFF_FLAGS] & VCOL_F_PARTITION)) rc = VU_E_CORRUPT;      /* no partition file */
     else if (head[VCOL_OFF_FLAGS] & VCOL_F_DB) {                      /* behind its prefix stands no image */
-        memcpy(j->id, head + VCOL_OFF_PART_ID, 32);
+        memcpy(j->id, head + vcol_hdr_id_at(head), 32); if (vcol_hdr_ident(head)) memcpy(j->uid, head + VCOL_OFF_UID, VCOL_UID_LEN);
         rc = !ptn_id_get(j->id, &id, err, errlen) && id.kind == PTN_KIND_DB ? VU_E_UNSUPPORTED : VU_E_CORRUPT;
     }
     else {
         const uint64_t n = hdr_g64(head + vcol_hdr_at(head) + VCOL_B_HLEN);
-        memcpy(j->id, head + VCOL_OFF_PART_ID, 32);
+        memcpy(j->id, head + vcol_hdr_id_at(head), 32); if (vcol_hdr_ident(head)) memcpy(j->uid, head + VCOL_OFF_UID, VCOL_UID_LEN);
         if (n < VCOL_HDR_LEAST || n % 8 || n > PGEN_HEAD_MOST || n > j->size) rc = VU_E_CORRUPT;
         else {
             if (g->cap[hand] < n) { free(g->buf[hand]); g->buf[hand] = (uint8_t *)box_xmalloc((size_t)n); g->cap[hand] = n; }

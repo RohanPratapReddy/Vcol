@@ -91,10 +91,12 @@ int main(int argc, char **argv) {
     }
     {                                                                 /* killed anywhere: whoever comes next gives none of the values that were given */
         fresh("kill"); enum { RUNS = 150, MOST = 60000 }; uint8_t (*v)[32] = shared((size_t)RUNS * MOST); size_t n = 0;
+        struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0); (void)child(count, v, 1); clock_gettime(CLOCK_MONOTONIC, &t1); memset(v, 0, 32); fresh("kill");
+        const long first = (t1.tv_sec - t0.tv_sec) * 1000000 + (t1.tv_nsec - t0.tv_nsec) / 1000, span = 9000 + 2 * (first < 100000 ? first : 100000);      /* on a busy computer the first value takes longer than all of the test should */
         for (int r = 0; r < RUNS; r++) {
             uint8_t (*o)[32] = v + (size_t)r * MOST; const pid_t p = fork();
             if (!p) { count(o, MOST); _exit(0); }
-            usleep((useconds_t)(r * 131 % 9000)); kill(p, SIGKILL); waitpid(p, NULL, 0);
+            usleep((useconds_t)(r * 131L * span / 9000 % span)); kill(p, SIGKILL); waitpid(p, NULL, 0);
             static const uint8_t zero[32]; int k = 0; while (k < MOST && memcmp(o[k], zero, 32)) k++;
             if (k && k < MOST) k--;                                   /* the last one may be half written */
             memmove(v + n, o, (size_t)k * 32);

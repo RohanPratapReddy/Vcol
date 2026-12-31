@@ -72,7 +72,7 @@ static void v5c_close_fd(int fd) { close(fd); }
 /* Independent of vcol.c: the prefix of 256 bytes (SPEC.md 19.2):
  *   0..33 "volumetric columnar storage format" | 34..49 vDDDD.DDDD.DDDDD | 50 kind | 51 state | 52 permissions | 53..55 zero | 56..87 types | 88 size | 96 rows | 104 columns
  *   112..143 digest of prefix and header | 144..175 of the metadata | 176..207 of the data | 208 start and size of the repair bytes of header, metadata and data
- * A partition file and a version have 64 bytes more behind it, a salt (32) and an id (32); a file with an identity (byte 51, bit 5) 128 bytes, a uid (64, never zeros) and zeros. Then the header of the image begins, at B. */
+ * With an identity (byte 51, bit 5) 128 bytes more stand behind it: a uid (64, never zeros), in a partition file and a version its id (32), and zeros. Without one, a partition file and a version have 64: a salt (32) and the id (32). Then the header of the image begins, at B. */
 #define V5C_PREFIX 256
 #define V5C_HEAD_READ 400
 static int v5c_hdr_prefix_ok(const uint8_t *p) {
@@ -85,14 +85,17 @@ static int v5c_hdr_prefix_ok(const uint8_t *p) {
     if (memcmp(p, magic, 34) != 0) return 0;
     if (memcmp(p + 34, "v0000.0000.00000", 16) != 0) return 0;
     const int enc = p[50] & 3, part = p[50] >> 2 & 1, arch = p[50] >> 3 & 1, db = p[50] >> 5 & 1, log = p[50] >> 6 & 1, ver = p[51] >> 2 & 1, diff = p[51] >> 3 & 1;
-    if (!(p[51] & 1) || p[51] > 63 || (p[51] & 32 && (part || ver)) || p[53] || p[54] || p[55] || enc == 2) return 0;
+    if (!(p[51] & 1) || p[51] > 63 || p[53] || p[54] || p[55] || enc == 2) return 0;
     const int fs = p[50] >> 4 & 1;                                   /* a file system is a database, too, and no archive */
     return !(arch && !db) && !(fs && (!db || arch)) && !(diff && !ver) && !(part && ver) && !(log && (db || part));
 }
 static uint32_t v5c_hdr_at(const uint8_t *p) { return V5C_PREFIX + (p[51] & 32 ? 128u : (p[50] & 4) || (p[51] & 4) ? 64u : 0u); }
 int v5c_zero(const uint8_t *p, uint64_t n);
 /* 1: no identity, or one that can be right */
-static int v5c_ident_ok(const uint8_t *p) { return !(p[51] & 32) || (!v5c_zero(p + 256, 64) && v5c_zero(p + 320, 64)); }
+static int v5c_placed(const uint8_t *p) { return (p[50] & 4) || (p[51] & 4); }      /* a partition file or a version */
+static int v5c_ident_ok(const uint8_t *p) { const int id = v5c_placed(p) ? 32 : 0; return !(p[51] & 32) || (!v5c_zero(p + 256, 64) && v5c_zero(p + 320 + id, 64 - (uint64_t)id)); }
+/* the id of a partition file or a version: what it holds (1 an image, 2 a database), the form, and its checksum */
+static int v5c_id_ok(const uint8_t *p, int holds);
 static int v5c_grows(const uint8_t *p) { return p[51] >> 1 & 1; }
 /* what the digest, a signature and a seal see as zero: size, digest, places of the repair bytes, salt. n: how much of it there is */
 static void v5c_hdr_blank(uint8_t *p, uint64_t n) {
@@ -729,10 +732,7 @@ static void open_file(V5cCtx *c, V5cFile *f) {
     const uint32_t B = v5c_hdr_at(pre);
     NEED(c, B == V5C_PREFIX || (!f->base && hlen >= B + 224), "bad header");
     NEED(c, v5c_ident_ok(pre), "bad header: a uid of zeros, or something behind it");
-    if (B == V5C_PREFIX + 64) {                                      /* a partition file or a version */
-        const uint8_t *id = pre + 288;
-        NEED(c, id[24] == 1 && id[25] == 1 && (V5C_NOSUMS || v5c_crc32(0, id, 28) == v5c_le(id + 28, 4)), "damaged partition id");
-    }
+    NEED(c, v5c_id_ok(pre, 1), "damaged partition id");
     NEED(c, v5c_le(pre + B, 8) == whole && v5c_le(pre + B + 8, 8) == size, "bad header");
     {
         uint8_t *own = (uint8_t *)v5c_alloc(c, hlen);
@@ -997,6 +997,11 @@ static uint64_t v5c_fec_end_fd(int fd, uint64_t size) {
     return de;
 }
 static int v5c_same(const uint8_t *p, uint64_t n, const uint8_t *hash) { uint8_t h[32]; v5c_sha256(p, n, h); return V5C_NOSUMS || !memcmp(h, hash, 32); }
+static int v5c_id_ok(const uint8_t *p, int holds) {
+    if (!v5c_placed(p)) return 1;
+    const uint8_t *id = p + (p[51] & 32 ? 320 : 288);
+    return id[24] == holds && id[25] == 1 && (V5C_NOSUMS || v5c_crc32(0, id, 28) == v5c_le(id + 28, 4));
+}
 /* a file with one image and everything behind it: its prefix gives the size, and where the repair bytes of header, metadata and data start and how many they are. Parts of one stripe: the later part has the
    parity. The first part begins with the correction block, the last ends with the file. Without repair bytes only the last pair is there: (size, 0). A file that grows: all zero.
    size: of everything, end: without the correction block (size: there is none) */
@@ -1037,7 +1042,7 @@ static int v5c_many_ok(int fd) {
     if (v5c_pread(fd, h, sizeof h, 0) != (int64_t)sizeof h || !v5c_hdr_prefix_ok(h) || !(h[50] & 32) || (h[50] & 3) || !v5c_grows(h) || !v5c_zero(h + 88, 24) || !v5c_zero(h + 144, 112)) return 0;
     const uint32_t B = v5c_hdr_at(h);
     if (!v5c_ident_ok(h)) return 0;
-    if (B == V5C_PREFIX + 64 && (h[288 + 24] != 2 || h[288 + 25] != 1 || (!V5C_NOSUMS && v5c_crc32(0, h + 288, 28) != v5c_le(h + 288 + 28, 4)))) return 0;
+    if (!v5c_id_ok(h, 2)) return 0;
     if (!(b = (uint8_t *)malloc(B))) return 0;
     memcpy(b, h, B);
     v5c_hdr_blank(b, B);

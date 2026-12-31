@@ -253,6 +253,58 @@ A file has no history until 'vcol history FILE on'. It is kept in the Config.vco
 | `--limit N` | so many entries (100) |
 | `--skip N` | without the newest N |
 
+## `vcol id`
+
+Which file it is, whatever it is called.
+
+```text
+vcol id [new] FILE
+```
+
+Every file has a uid from its first day on. What belongs to a file in Config.vcol is found by it, also after the file got another name by hand.
+
+```text
+vcol id shop.vcol
+vcol id new copy.vcol                   one of two copies made by hand becomes a file of its own; its pages and programs are copied
+```
+
+## `vcol filelog`
+
+What was done with a file and how that went, the newest first.
+
+```text
+vcol filelog FILE [on|off|state|list|discard]
+```
+
+Opened, commands that ran, saved, slow, refused, failed, with times and codes of errors; never values or texts of commands. A file has no log until 'vcol filelog FILE on'. It is kept in the Config.vcol of the folder, 16 MiB and 30 days at most.
+Who changed what: vcol history. The versions of a table: vcol log.
+
+| Option | Meaning |
+|---|---|
+| `--limit N` | at most N events (100) |
+| `--level WORD` | at least this one: info, warning, error |
+
+## `vcol describe`
+
+Titles, tags, views and searches of an archive, of versions, of a file system.
+
+```text
+vcol describe FILE [list|get N|set KIND NAME JSON|drop N]
+```
+
+They lie in Config.vcol and go along with cp, mv and backup. Nothing in them runs. The kinds and their members: [Descriptions](../../formats/layouts/descriptions.md).
+
+```text
+vcol describe backup.vcol set entry 2026/plan.txt '{"title":"The plan","tags":["work"]}'
+vcol describe sales.vcol set branch 2 '{"title":"Trials"}'    a branch, a version, a file of a file system: by its number
+vcol describe backup.vcol --check
+```
+
+| Option | Meaning |
+|---|---|
+| `--of WORD` | archive, versions or files; left out: what the file is |
+| `--check` | only what is about something that is not there any more; 1 when there is some |
+
 ## `vcol autosave`
 
 When changes that wait are saved.

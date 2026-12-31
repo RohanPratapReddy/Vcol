@@ -75,8 +75,8 @@ static int hdr_id_put(const char *path, const uint8_t id[VCOL_PART_ID_LEN], char
     const int fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
     if (fd < 0) return VU_SYS(path);
     const int is = hdr_get(fd, h);
-    int rc = is < 0 ? VU_SYS(path) : is && vcol_hdr_stamped(h) ? VU_OK : vu_fail(err, errlen, VU_E_CORRUPT, "%s: no version file", path);
-    if (!rc) { memcpy(h + VCOL_OFF_PART_ID, id, VCOL_PART_ID_LEN); rc = prm_store(path, fd, h, 1, err, errlen); }
+    int rc = is < 0 ? VU_SYS(path) : is && vcol_hdr_placed(h) ? VU_OK : vu_fail(err, errlen, VU_E_CORRUPT, "%s: no version file", path);
+    if (!rc) { memcpy(h + vcol_hdr_id_at(h), id, VCOL_PART_ID_LEN); rc = prm_store(path, fd, h, 1, err, errlen); }
     v9_close_fd(fd);
     return rc;
 }
@@ -86,11 +86,14 @@ static int id_hurt(const char *path) {
     uint8_t h[HDR_READ]; uint32_t n = 0; char e[300]; const int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY), is = fd < 0 ? 0 : hdr_get(fd, h); if (fd >= 0) v9_close_fd(fd);
     return is == 1 && !(h[VCOL_OFF_FLAGS] & VCOL_F_DB) && w5_fec_pct(path) && (fec_process(path, 0, &n, e, sizeof e) || n);
 }
-/* The copy at tmp of the file src, which nobody else knows yet, gets a uid of its own. One that has none, or that is sealed, signed or damaged, stays as it is */
-static int id_other(const char *src, const char *tmp, char *err, size_t errlen) {
+static int id_give(const char *src, const char *tmp, int set, char *err, size_t errlen);
+/* The copy at tmp of the file src, which nobody else knows yet, gets a uid of its own. One that has none, or that is sealed, signed or damaged, stays as it is. So does a file of a set of partitions:
+ * the next writer of the set sees by its uid that it is a copy, and gives it one of its own (utils/partitions) */
+static int id_other(const char *src, const char *tmp, char *err, size_t errlen) { return id_give(src, tmp, 0, err, errlen); }
+static int id_give(const char *src, const char *tmp, int set, char *err, size_t errlen) {
     uint8_t h[HDR_READ], d[32]; VcolPerms p; char e[300]; V9Stat st;
     if (prm_read(tmp, &p, h, e, sizeof e)) { vt_code = 0; return VU_OK; }      /* not one of ours, or its header is damaged: a copy of it as it is */
-    if (!vcol_hdr_ident(h) || p.sealed || p.signed_ || id_hurt(tmp)) { vt_code = 0; return VU_OK; }
+    if (!vcol_hdr_ident(h) || (!set && vcol_hdr_placed(h)) || p.sealed || p.signed_ || id_hurt(tmp)) { vt_code = 0; return VU_OK; }
     { char *sig = vu_join(src, ".sig"); const int is = !v9_stat(sig, &st); free(sig); if (is) return VU_OK; }
     const int fd = v9_open(tmp, (O_RDWR | O_CLOEXEC) | O_BINARY); if (fd < 0) return VU_SYS(tmp);
     int rc = hdr_sum(fd, h, d) || vcol_uid_new(d, h + VCOL_OFF_UID) ? VU_SYS(tmp) : VU_OK;
@@ -111,6 +114,7 @@ static int id_new(const char *path, char *err, size_t errlen) {
     int rc = vfi_is(path) ? vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: it lies in another file", path) : prm_read(path, &p, h, err, errlen);
     if (rc) return rc;
     if (!vcol_hdr_ident(h)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a file without a uid. It gets one when all of it is written anew (vcol compact)", path);
+    if (vcol_hdr_placed(h)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: %s, and is known there by its uid", path, h[VCOL_OFF_STATE] & VCOL_S_VERSION ? "it is a version" : "a file of a set of partitions");
     if (p.sealed || p.signed_) return vu_fail(err, errlen, VU_E_PERM, "%s: it is %s. Take that off first", path, p.sealed ? "sealed" : "signed");
     { char *sig = vu_join(path, ".sig"); V9Stat st; const int is = !v9_stat(sig, &st); free(sig); if (is) return vu_fail(err, errlen, VU_E_PERM, "%s: it is signed (%s.sig). Take that off first", path, vcf_last(path)); }
     if (id_hurt(path)) return vu_fail(err, errlen, VU_E_CORRUPT, "%s: it is damaged. Repair it first (vcol repair)", path);

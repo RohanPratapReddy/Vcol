@@ -188,7 +188,7 @@ static int pk_conf_new(PkPack *k, const PkOwns *o, const char *path) {
     for (uint32_t z = 0; z < o->n && !rc; z++) {
         int own; const char *src = o->p[z].src; char *tmp = NULL; V9Stat st; e[z].kind = vcf_kind(o->p[z].name, &own); e[z].own = (uint8_t)own; e[z].no = z + 1; e[z].name = o->p[z].name; e[z].gen = 1; e[z].place = at; { char *d = vcf_data(src, vcf_last(src), e[z].uid); free(d); }
         if (e[z].kind == VCF_HIST) { if (!(tmp = tmp_name(path, "hist"))) rc = VU_SYS(path); else { hst_own++; rc = vdb_backup_go(src, tmp, 0, err, errlen); hst_own--; } src = tmp; pk_tell(k, "history"); }
-        else if (e[z].kind == VCF_DV) pk_tell(k, "pages"); else if (e[z].kind == VCF_QV) pk_tell(k, "programs"); else if (e[z].kind == VCF_DB) pk_tell(k, "notes");
+        else if (e[z].kind == VCF_DV) pk_tell(k, "pages"); else if (vcf_lists(e[z].kind) && e[z].kind != VCF_QV) pk_tell(k, "descriptions"); else if (e[z].kind == VCF_LOG) pk_tell(k, "log"); else if (e[z].kind == VCF_QV) pk_tell(k, "programs"); else if (e[z].kind == VCF_DB) pk_tell(k, "notes");
         const int fd = rc ? -1 : v9_open(src, (O_RDONLY | O_CLOEXEC) | O_BINARY);
         if (!rc && (fd < 0 || v9_fstat(fd, &st) || vcf_bytes(fd, 0, out, at, (uint64_t)st.st_size, own ? NULL : e[z].sha))) rc = VU_SYS(src);
         if (!rc) { e[z].len = (uint64_t)st.st_size; e[z].room = VCF_UP(e[z].len ? e[z].len : 1); e[z].ms = (uint64_t)(vu_mtime_ns(&st) / 1000000); at += e[z].room; }
@@ -210,11 +210,11 @@ static int pk_data(PkPack *k, PkOwns *o, const char *path, const char *in, int b
     if (!rc && !is) rc = vu_fail(err, errlen, VU_E_ARG, "%s: this is no Vcol file", path);
     if (rc) { free(name); free(dir); return rc; }
     PkItem *i = pk_item(k, name, h[VCOL_OFF_STATE] & VCOL_S_DIFF ? PK_DIFF : PK_DATA); i->src = v9_strdup(path); free(name);
-    char *log = lock_path(path, ".wal"); V9Stat ws; i->db = !vcol_hdr_stamped(h) || !v9_stat(log, &ws); free(log);      /* versions and files of a set are packed with the bytes that they have: others know their digest */
+    char *log = lock_path(path, ".wal"); V9Stat ws; i->db = !vcol_hdr_placed(h) || !v9_stat(log, &ws); free(log);      /* versions and files of a set are packed with the bytes that they have: others know their digest */
     if (vfi_protected(path, NULL) == 1) { free(dir); return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: it is encrypted with the users file of this computer: nobody else could open it (vcol users unprotect)", path); }
     if (beside) {
-        const size_t n = strlen(base), cut = n > 5 && !strcmp(base + n - 5, ".vcol") ? n - 5 : n; char *stem = vu_dup(base, cut); static const char *const ends[] = {".qvcol", ".dvcol", ".ver.lku", ".hist", ".sig", ".db", ".save"};
-        for (int z = 0; z < 7; z++) { if ((z == 3 && !k->history) || (z == 2 && !k->versions)) continue; char *nm = lock_path(z < 3 ? stem : base, ends[z]), *src = lock_path(dir, nm); pk_own(o, nm, src); free(nm); free(src); }
+        const size_t n = strlen(base), cut = n > 5 && !strcmp(base + n - 5, ".vcol") ? n - 5 : n; char *stem = vu_dup(base, cut); static const char *const ends[] = {".qvcol", ".dvcol", ".ver.lku", ".avcol", ".vvcol", ".fvcol", ".hist", ".sig", ".db", ".save", ".log"};
+        for (int z = 0; z < 11; z++) { if (((z == 6 || z == 10) && !k->history) || (z == 2 && !k->versions)) continue; char *nm = lock_path(z < 6 ? stem : base, ends[z]), *src = lock_path(dir, nm); pk_own(o, nm, src); free(nm); free(src); }
         char *vd = lock_path(stem, ".versions"), *vp = lock_path(dir, vd), **list = NULL, *vin = lock_path(in, vd); V9Stat st;
         if (k->versions && !v9_stat(vp, &st) && V9_ISDIR(st.st_mode)) {
             const int64_t m = sys_names(vp, &list); char *deeper = lock_path(vin, "/"); if (m > 0) pk_tell(k, "versions");
@@ -245,7 +245,7 @@ static int pk_folder(PkPack *k, const char *dir, const char *in, int deep, int *
             if (V9_ISDIR(st.st_mode)) { if (!(w > 9 && !strcmp(name[z] + w - 9, ".versions")) && !(w > 10 && !strcmp(name[z] + w - 10, ".vcol.data")) && strcmp(name[z], ".") && strcmp(name[z], "..")) { char *deeper = lock_path(rel, "/"); rc = pk_folder(k, q, deeper, deep + 1, some); free(deeper); } }
             else if (V9_ISREG(st.st_mode)) {
                 const int own = vcf_is(q), fd = own ? -1 : v9_open(q, (O_RDONLY | O_CLOEXEC) | O_BINARY), is = fd >= 0 && hdr_get(fd, h) == 1 && !vcol_hdr_history(h); if (fd >= 0) v9_close_fd(fd);
-                if (own) { if (k->history || vcf_kind(name[z], NULL) != VCF_HIST) pk_own(&o, name[z], q); }
+                if (own) { const int hk = vcf_kind(name[z], NULL); if (k->history || (hk != VCF_HIST && hk != VCF_LOG)) pk_own(&o, name[z], q); }
                 else if (!strncmp(name[z], "ucred.vcol", 10) || !is) { if (strcmp(name[z], VCF_NAME)) { if (*some) vu_s(&k->out, ","); vu_q(&k->out, rel); (*some)++; } }
                 else rc = pk_data(k, &o, q, in, 1);
             }
@@ -255,7 +255,7 @@ static int pk_folder(PkPack *k, const char *dir, const char *in, int deep, int *
     free(name);
     if (!rc) {                                                        /* and what lies in its Config.vcol already */
         char *c = lock_path(dir, "/"), *cfg = lock_path(c, VCF_NAME); VcfState *s = NULL; V9Stat st; const int is = vcf_get(cfg, &s, NULL, &st); if (is < 0) rc = VU_SYS(cfg);
-        for (uint32_t z = 0; s && z < s->n; z++) { if (s->e[z].kind == VCF_HIST && !k->history) continue; if (s->e[z].kind == VCF_VVL && !k->versions) continue; char *q = lock_path(c, s->e[z].name); pk_own(&o, s->e[z].name, q); free(q); }
+        for (uint32_t z = 0; s && z < s->n; z++) { if ((s->e[z].kind == VCF_HIST || s->e[z].kind == VCF_LOG) && !k->history) continue; if (s->e[z].kind == VCF_VVL && !k->versions) continue; char *q = lock_path(c, s->e[z].name); pk_own(&o, s->e[z].name, q); free(q); }
         vcf_let(s); free(c); free(cfg);
     }
     { const int bad = pk_conf_add(k, &o, in, err, errlen); if (!rc) rc = bad; }
@@ -318,7 +318,7 @@ static void pk_facts(PkPack *k, const PkItem *i, const char *path) {
     }
     else if (i->kind == PK_DATA) { W5FileTables f; if (!w5file_tables(path, &f, no, sizeof no)) { uint64_t rows = 0; for (uint32_t z = 0; z < f.n; z++) rows += f.t[z].rows; vu_f(&k->state, ",\"tables\":%u,\"rows\":%llu", f.n, VU_U(rows)); w5file_tables_free(&f); } }
     uint8_t h[HDR_READ]; memset(h, 0, sizeof h); const int fd = v9_open(path, O_RDONLY | O_CLOEXEC | O_BINARY); const int64_t got = fd < 0 ? 0 : v9_pread(fd, h, sizeof h, 0); if (fd >= 0) v9_close_fd(fd);
-    if (got == HDR_READ && vcol_hdr_stamped(h)) { qv_hex(h + VCOL_OFF_PART_ID + 8, 16, hex); vu_f(&k->state, ",\"id\":\"%s\",\"%s\":%llu", hex, h[VCOL_OFF_STATE] & VCOL_S_VERSION ? "version" : "number", VU_U(vcf_g(h + VCOL_OFF_PART_ID))); }
+    if (got == HDR_READ && vcol_hdr_prefix_ok(h) && vcol_hdr_placed(h)) { qv_hex(h + vcol_hdr_id_at(h) + 8, 16, hex); vu_f(&k->state, ",\"id\":\"%s\",\"%s\":%llu", hex, h[VCOL_OFF_STATE] & VCOL_S_VERSION ? "version" : "number", VU_U(vcf_g(h + vcol_hdr_id_at(h)))); }
     vt_code = 0; wj_free(&j); free(t.p); vu_s(&k->state, "}");
 }
 static int pk_write(PkPack *k, const char *to, uint64_t part, int pct, WJBuf *out) {

@@ -305,6 +305,40 @@ pub unsafe extern "C" fn vcol_safe_dataset(p: *const u8, n: usize, digest: *mut 
     unsafe { guarded(err, errlen, run) }.unwrap_or(-1)
 }
 
+/// What the log of a file has: the good blocks at its beginning.
+#[repr(C)]
+pub struct VcolSafeLog {
+    pub of: [u8; 64],
+    pub last: [u8; 32],
+    pub blocks: u64,
+    pub records: u64,
+    pub next: u64,
+    pub end: u64,
+    pub off: c_int,
+    pub whole: c_int,
+}
+/// Looks at the log of a file (`NAME.vcol.log`): its header and the form of all blocks, not into the packed records. 0, and `out`; -1: its header is wrong, and `err` says why.
+///
+/// # Safety
+/// `p`: `n` bytes. `out`: a `VcolSafeLog`. `err`: `errlen` bytes, or null.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_safe_filelog(p: *const u8, n: usize, out: *mut VcolSafeLog, err: *mut c_char, errlen: usize) -> c_int {
+    let run = || {
+        // SAFETY: the promise of the caller
+        let b = unsafe { bytes(p, n as u64) }?;
+        let l = say(vcol_safe::filelog::open(b))?;
+        if out.is_null() {
+            return Err("invalid argument".to_string());
+        }
+        let l = VcolSafeLog { of: l.of, last: l.last, blocks: l.blocks, records: l.records, next: l.next, end: l.end, off: c_int::from(l.off), whole: c_int::from(l.whole) };
+        // SAFETY: not null, and the caller promises that it is one
+        unsafe { out.write(l) };
+        Ok(())
+    };
+    // SAFETY: the promise of the caller
+    if unsafe { guarded(err, errlen, run) }.is_some() { 0 } else { -1 }
+}
+
 /// Copies `n` bytes at `off` to `out`. Not 0: they cannot be read.
 pub type Reader = unsafe extern "C" fn(ctx: *mut c_void, out: *mut u8, n: usize, off: u64) -> c_int;
 

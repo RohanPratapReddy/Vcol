@@ -3388,9 +3388,12 @@ static int vr_mend(const char *path, int fix, char *err, size_t errlen) {
     } else {
         k.stamped = hdr_id_ok(h + VCOL_OFF_PART_ID, VCOL_KIND_DB);
         uint8_t uid = 0, rest = 0;                                   /* without an identity a block or an image begins at 256 */
-        for (int q = 0; q < VCOL_UID_LEN; q++) { uid |= h[VCOL_OFF_UID + q]; rest |= h[VCOL_OFF_PLACE + q]; }
+        const int placed = hdr_id_ok(h + VCOL_OFF_PLACE, VCOL_KIND_DB);
+        for (int q = 0; q < VCOL_UID_LEN; q++) { uid |= h[VCOL_OFF_UID + q]; if (!placed || q >= VCOL_PART_ID_LEN) rest |= h[VCOL_OFF_PLACE + q]; }
+        if (placed && uid && !rest) goto out;                        /* a partition file or a version: nobody can say which */
         k.ident = !k.stamped && uid && !rest && !vcol_hdr_magic_ok(h + VCOL_OFF_UID);
     }
+    if (k.ident && hdr_in_set(&k)) { if (!hdr_id_ok(h + VCOL_OFF_PLACE, VCOL_KIND_DB)) goto out; memcpy(k.stamp + VCOL_SALT_LEN, h + VCOL_OFF_PLACE, VCOL_PART_ID_LEN); }
     if (k.ident) { memcpy(k.uid, h + VCOL_OFF_UID, VCOL_UID_LEN); if (hdr_ident_wrong(h) && vcol_hdr_prefix_ok(h)) goto out; }
     if (k.stamped) {
         if (!hdr_id_ok(h + VCOL_OFF_PART_ID, VCOL_KIND_DB) || !((k.flags & VCOL_F_PARTITION) || (k.state & VCOL_S_VERSION))) goto out;      /* a partition file or a version: nobody can say which */
@@ -3710,7 +3713,7 @@ static int vdb_init_go(const char *path, const char *database, const VHead *k, c
     VHead was;
     if (k) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: the file is there already", path);
     else if (vr_is(path)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: this is a database file already", path);
-    else if (hdr_head(path, &was) > 0 && was.stamped) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a partition file of a set, or a version, cannot become a database file", path);
+    else if (hdr_head(path, &was) > 0 && hdr_in_set(&was)) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a partition file of a set, or a version, cannot become a database file", path);
     else if (w5box_lock(path, &l, err, errlen)) rc = vu_classify(0, err);
     else {
         char *stem = vd_stem(path), *several = NULL;
@@ -3756,14 +3759,12 @@ static int vdb_init_head(const char *path, const char *database, const VHead *k,
 int vdb_init(const char *path, const char *database, char *err, size_t errlen) { return vdb_init_head(path, database, NULL, err, errlen); }
 int vdb_init_stamped(const char *path, const char *database, const W5Stamp *stamp, char *err, size_t errlen) {
     if (!stamp || !hdr_id_ok(stamp->id, VCOL_KIND_DB)) return vu_fail(err, errlen, VU_E_ARG, "a damaged partition id, or not that of a database file");
-    VHead k = {.flags = VCOL_F_PARTITION, .may = VCOL_MAY_ALL, .stamped = 1};
-    memcpy(k.stamp, stamp->salt, VCOL_SALT_LEN); memcpy(k.stamp + VCOL_SALT_LEN, stamp->id, VCOL_PART_ID_LEN);
+    const VHead k = hdr_set_new(VCOL_F_PARTITION, 0, stamp->id);
     return vdb_init_head(path, database, &k, err, errlen);
 }
 /* a new version file (utils/versioning), still open for changes: hdr_perms_put freezes it when it is whole */
-static int vdb_init_version(const char *path, const char *database, const uint8_t stamp[VCOL_STAMP_LEN], int diff, char *err, size_t errlen) {
-    VHead k = {.state = (uint8_t)(VCOL_S_VERSION | (diff ? VCOL_S_DIFF : 0)), .may = VCOL_MAY_ALL, .stamped = 1};
-    memcpy(k.stamp, stamp, VCOL_STAMP_LEN);
+static int vdb_init_version(const char *path, const char *database, const uint8_t id[VCOL_PART_ID_LEN], int diff, char *err, size_t errlen) {
+    const VHead k = hdr_set_new(0, (uint8_t)(VCOL_S_VERSION | (diff ? VCOL_S_DIFF : 0)), id);
     return vdb_init_head(path, database, &k, err, errlen);
 }
 

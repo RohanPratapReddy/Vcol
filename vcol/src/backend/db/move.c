@@ -45,10 +45,10 @@ static int mv_with(const char *path, const char *to, int step, char *err, size_t
     }
     return rc;
 }
-/* programs and pages. What is there already is that of a move that was stopped: the same bytes */
+/* programs (pages 0), pages (1) and what has their form (2 ..: dv_sorts). What is there already is that of a move that was stopped: the same bytes */
 static int mv_programs(const char *path, const char *to, int pages, char *err, size_t errlen) {
-    char *a = pages ? dv_path(path) : qv_path(path), *b = pages ? dv_path(to) : qv_path(to); V9Stat st; int rc = VU_OK; const uint64_t room = pages ? DV_ROOM : QV_ROOM;
-    if (v9_stat(b, &st)) rc = (pages ? dv_copy : qv_copy)(path, to, 1, err, errlen);
+    char *a = pages ? dv_side(path, pages - 1) : qv_path(path), *b = pages ? dv_side(to, pages - 1) : qv_path(to); V9Stat st; int rc = VU_OK; const uint64_t room = pages ? DV_ROOM : QV_ROOM;
+    if (v9_stat(b, &st)) rc = pages ? dv_copy_one(path, to, pages - 1, 1, err, errlen) : qv_copy(path, to, 1, err, errlen);
     else {
         uint64_t na = 0, nb = 0; char no[300]; uint8_t *x = v9_stat(a, &st) ? NULL : vd_slurp(a, room, &na, no, sizeof no), *y = vd_slurp(b, room, &nb, no, sizeof no);
         if (!x || !y || na != nb || memcmp(x, y, (size_t)na)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", b);
@@ -118,27 +118,29 @@ static void mv_ver_end(MvVer *m, const char *path, const char *to, int ok) {
     mv_ver_free(m);
 }
 static void mv_back(const char *p, const char *b) { V9Stat st; if (!v9_stat(p, &st)) v9_unlink(b); }
+static void mv_back_all(const char *path, const char *to) { for (int k = 0; k <= DV_SORTS; k++) { char *a = k ? dv_side(path, k - 1) : qv_path(path), *b = k ? dv_side(to, k - 1) : qv_path(to); mv_back(a, b); free(a); free(b); } }
 /* nobody writes; the file is whole without its log */
 static int mv_held(const char *path, const char *to, char *err, size_t errlen) {
-    char *p = qv_path(path), *g = dv_path(path), *p2 = qv_path(to), *g2 = dv_path(to); W5Lock l = {-1, -1}, m = {-1, -1}; int rc = lock_name(p, &l, err, errlen) || lock_name(g, &m, err, errlen) ? vu_classify(0, err) : VU_OK;      /* nor the programs and pages */
+    char *p = qv_path(path), *g = dv_path(path); W5Lock l = {-1, -1}, m = {-1, -1}; int rc = lock_name(p, &l, err, errlen) || lock_name(g, &m, err, errlen) ? vu_classify(0, err) : VU_OK;      /* nor the programs and pages */
     if (!rc && !vt_alone(path)) rc = vu_fail(err, errlen, VU_E_BUSY, "%s: somebody reads it", path);      /* a writer under the new name would not see them */
     if (!rc && !(rc = mv_with(path, to, 0, err, errlen)) && !(rc = mv_programs(path, to, 0, err, errlen))) {
-        if ((rc = mv_programs(path, to, 1, err, errlen))) mv_back(p, p2);
+        for (int k = 1; k <= DV_SORTS && !rc; k++) rc = mv_programs(path, to, k, err, errlen);
+        if (rc) mv_back_all(path, to);
         else {
             hst_close(path); (void)mv_with(path, to, 1, err, errlen);
             MvVer ver; rc = mv_ver_go(&ver, path, to, err, errlen);
             if (!rc) rc = mv_name(path, to, err, errlen);
             else mv_ver_free(&ver);
             if (ver.lku) mv_ver_end(&ver, path, to, !rc);
-            if (rc) { mv_back(p, p2); mv_back(g, g2); (void)mv_with(path, to, 3, NULL, 0); }
+            if (rc) { mv_back_all(path, to); (void)mv_with(path, to, 3, NULL, 0); }
             else {
-                v9_unlink(p); v9_unlink(g);
+                v9_unlink(p); dv_unlink(path);
                 (void)mv_with(path, to, 2, NULL, 0);
                 char *a = vu_dir_of(path), *b = vu_dir_of(to); v9_fsync_dir(b); if (strcmp(a, b)) v9_fsync_dir(a); free(a); free(b);
             }
         }
     }
-    w5box_unlock(&m); w5box_unlock(&l); free(p); free(g); free(p2); free(g2); return rc;
+    w5box_unlock(&m); w5box_unlock(&l); free(p); free(g); return rc;
 }
 static int mv_go(const char *path, const char *to, char *err, size_t errlen) {
     VU_ERR; VHead h; V9Stat st, was; char e[300];

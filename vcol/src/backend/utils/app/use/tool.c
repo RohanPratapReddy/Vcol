@@ -1,5 +1,5 @@
 /* tool.c: part of use.c. What the languages reach as tasks (porting/tools/connect, utils/partitions/sets.h), for pages: seals, keys and signatures, sets of files, folders as one table, trees, graphs and state machines,
- * live copies, files by age, many files at once, add-ons.
+ * live copies, files by age, many files at once, add-ons, the uid of a file, descriptions beside a file, its log.
  *
  * Nothing here has a logic of its own. The words are those of the engine; every file in them is {"folder","path"}, and folder and path of the question are the file it is about. A key or a password goes in and never
  * comes back: a new pair is written into files, a .key file is never shown (wap_viewable), and only the public part has a fingerprint in the answer. {"do":"can"} says what there is and what of it changes something. */
@@ -15,7 +15,7 @@ static const WuTool wt_tools[] = {
     WT_SET_("list", RG_SELECT, 0, WT_NO, NULL, 0), WT_SET_("read", RG_SELECT, 0, WT_NO, NULL, 0), WT_SET_("where", RG_SELECT, 0, WT_NO, NULL, 0), WT_SET_("export", RG_SELECT, WT_CHANGE | WT_LONG, WT_NEW, "to", 1),
     WT_SET_("create", RG_CREATE, WT_CHANGE, WT_NO, NULL, 0), WT_SET_("write", RG_ALL, WT_CHANGE | WT_LONG, WT_IN, "from", 0), WT_SET_("pack", RG_ALL, WT_CHANGE | WT_LONG, WT_NO, NULL, 0), WT_SET_("append", WU_CHANGE, WT_CHANGE | WT_LONG, WT_IN, "from", 0),
     WT_SET_("update", WU_CHANGE, WT_CHANGE | WT_LONG, WT_IN, "from", 0), WT_SET_("delete", WU_CHANGE, WT_CHANGE | WT_LONG, WT_NO, NULL, 0), WT_SET_("limits", RG_ALL, WT_CHANGE, WT_NO, NULL, 0), WT_SET_("clean", RG_ALL, WT_CHANGE | WT_LONG, WT_NO, NULL, 0),
-    WT_SET_("rotate", RG_ALL, WT_CHANGE | WT_LONG, WT_NO, NULL, 0), WT_SET_("rebuild", RG_ALL, WT_CHANGE | WT_LONG, WT_NO, NULL, 0),
+    WT_SET_("rebuild", RG_ALL, WT_CHANGE | WT_LONG, WT_NO, NULL, 0),
 #define WT_DIR_(of_, what_, need_, flags_) {of_, what_, need_, WU_DIR, flags_, WT_NO, NULL, 0}
     WT_DIR_("folder", "list", RG_SELECT, 0), WT_DIR_("folder", "read", RG_SELECT, WT_LONG), WT_DIR_("folder", "add", RG_ALL, WT_CHANGE | WT_LONG), WT_DIR_("folder", "remove", RG_ALL, WT_CHANGE), WT_DIR_("folder", "compact", RG_ALL, WT_CHANGE | WT_LONG),
     WT_DIR_("folder", "vacuum", RG_ALL, WT_CHANGE | WT_LONG), WT_DIR_("folder", "files", RG_SELECT, WT_LONG), WT_DIR_("age", "tidy", RG_ALL, WT_CHANGE | WT_LONG),
@@ -27,6 +27,10 @@ static const WuTool wt_tools[] = {
     WT_READ_("machine", "next"), WT_READ_("machine", "doubts"),
     {"graphs", "in", RG_SELECT, WU_THERE, WT_CHANGE | WT_LONG, WT_NEW, "path", 1}, {"graphs", "out", RG_SELECT, WU_THERE, WT_CHANGE | WT_LONG, WT_NEW, "to", 1}, {"graphs", "of", RG_SELECT, WU_THERE, WT_CHANGE | WT_LONG, WT_NEW, "path", 1},
     {"graphs", "tree", RG_SELECT, WU_THERE, WT_CHANGE | WT_LONG, WT_NEW, "path", 1},
+    WT_READ_("identity", "show"), {"identity", "new", RG_ALL, WU_THERE, WT_CHANGE, WT_NO, NULL, 0},
+    WT_READ_("descriptions", "list"), WT_READ_("descriptions", "get"), {"descriptions", "save", WU_CHANGE, WU_THERE, WT_CHANGE, WT_NO, NULL, 0}, {"descriptions", "drop", WU_CHANGE, WU_THERE, WT_CHANGE, WT_NO, NULL, 0},
+    WT_READ_("filelog", "state"), {"filelog", "list", RG_ALL, WU_THERE, 0, WT_NO, NULL, 0}, {"filelog", "on", RG_ALL, WU_THERE, WT_CHANGE, WT_NO, NULL, 0}, {"filelog", "off", RG_ALL, WU_THERE, WT_CHANGE, WT_NO, NULL, 0},
+    {"filelog", "discard", RG_ALL, WU_THERE, WT_CHANGE, WT_NO, NULL, 0},      /* the list says what others did: for who may do everything */
     WT_READ_("copies", "status"), {"copies", "init", RG_ALL, WU_THERE, WT_CHANGE | WT_BOSS, WT_NO, NULL, 0}, {"copies", "promote", RG_ALL, WU_THERE, WT_CHANGE | WT_BOSS, WT_NO, NULL, 0}, {"copies", "leave", RG_ALL, WU_THERE, WT_CHANGE | WT_BOSS, WT_NO, NULL, 0},
     {"addons", "list", 0, 0, WT_NONE | WT_BOSS, WT_NO, NULL, 0}, {"addons", "table", 0, 0, WT_NONE | WT_BOSS, WT_NO, NULL, 0}, {"addons", "test", 0, 0, WT_NONE | WT_BOSS | WT_LONG, WT_NO, NULL, 0}, {"addons", "off", 0, 0, WT_NONE | WT_BOSS | WT_CHANGE, WT_NO, NULL, 0}};
 #undef WT_READ_
@@ -117,9 +121,9 @@ static int wu_tool(WuAsk *q, WJBuf *out) {
     }
     if (rc) { free(path); free(other); return rc; }
     if (sign && !pair) { rc = wt_sign(q, path, other, out); free(path); free(other); return rc; }
-    WJBuf w = {NULL, 0, 0}; const int graph = !strcmp(t->of, "graphs"), copies = !strcmp(t->of, "copies"), age = !strcmp(t->of, "age"), many = !strcmp(t->of, "many");
+    WJBuf w = {NULL, 0, 0}; const int graph = !strcmp(t->of, "graphs"), copies = !strcmp(t->of, "copies"), age = !strcmp(t->of, "age"), many = !strcmp(t->of, "many"), flog = !strcmp(t->of, "filelog");
     const int replaces = (seal && !pair) || graph || (set && wu_is(q, "export"));      /* the others know no such word */
-    rc = wu_words(q, &w, seal ? replaces ? " key own to " : " replace key own to " : set ? replaces ? " files " : " files replace " : age ? " do rules " : graph ? " nodes " : " replace ", " path pub out from with edges parents socket paths ");
+    rc = wu_words(q, &w, seal ? replaces ? " key own to " : " replace key own to " : set ? replaces ? " files " : " files replace " : age ? " do rules " : graph ? " nodes " : " replace ", flog ? " path " : " path pub out from with edges parents socket paths ");      /* from and to of a log are times */
     if (!rc && !seal && t->other && wu_has(q, "to")) rc = vu_fail(WU_ERR(q), VU_E_PERM, "'to' is not said by a page: files are named with folder and path");
     const char *as = pair ? "key" : graph && !wu_is(q, "out") ? wu_is(q, "in") ? "from" : wu_is(q, "of") ? "edges" : "parents" : "path";
     if (!rc && path) wu_q(&w, as, path);
@@ -132,7 +136,8 @@ static int wu_tool(WuAsk *q, WJBuf *out) {
     vu_s(&w, "}");
     if (!rc) {
         int (*const go)(const char *, uint64_t, WJBuf *, char *, size_t) = seal ? vcol_seal : set ? vcol_partitions : age ? vcol_tidy : many ? vcol_files : graph ? vcol_graphs : copies ? vcol_replica :
-            !strcmp(t->of, "folder") ? vcol_folder : !strcmp(t->of, "tree") ? vcol_nodes : !strcmp(t->of, "machine") ? vcol_machine : !strcmp(t->of, "addons") ? vcol_addon_do : vcol_about;      /* about, and the pair of sign */
+            !strcmp(t->of, "folder") ? vcol_folder : !strcmp(t->of, "tree") ? vcol_nodes : !strcmp(t->of, "machine") ? vcol_machine : !strcmp(t->of, "addons") ? vcol_addon_do :
+            !strcmp(t->of, "identity") ? vcol_identity : !strcmp(t->of, "descriptions") ? vcol_notes : flog ? vcol_filelog : vcol_about;      /* about, and the pair of sign */
         if ((t->flags & WT_CHANGE) && path && t->how == WU_THERE) whb_lend(q, path);
         if (!(rc = go((const char *)w.p, w.n, out, WU_ERR(q)))) wu_mute(q->a, out);
     }

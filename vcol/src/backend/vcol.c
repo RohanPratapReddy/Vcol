@@ -94,6 +94,10 @@ static int nested_right(const uint8_t *p, uint64_t n, char *err, size_t errlen);
 /* ---- tables of several segments: locks, changes, versions, conversions */
 #include "internal.h"
 #include "utils/config/config.h"
+#include "utils/filelog/filelog.h"
+#include "utils/identity/identity.h"
+#include "utils/notes/notes.h"
+static int flg_check(const char *log, char *err, size_t errlen);      /* utils/filelog/filelog.c */
 #include "utils/autosave/autosave.h"
 #include "utils/package/package.h"
 #include "utils/nested/nested.h"
@@ -169,6 +173,8 @@ static int nested_right(const uint8_t *p, uint64_t n, char *err, size_t errlen);
 #include "utils/blocks/blocks.c"                  /* formulas, filters, lookups and charts for a frontend like a spreadsheet */
 #include "utils/find.c"                          /* pages of tables in many files: conditions and order */
 #include "utils/dataset/dataset.c"                /* descriptions, summaries, inputs, sheets and pages of a file */
+#include "utils/identity/identity.c"              /* which file it is */
+#include "utils/filelog/filelog.c"                /* what was done with a file, and how that went */
 #include "utils/partitions/sets.c"               /* tables cut into many files, as commands */
 #include "utils/history/history.c"                    /* what was done to a file, beside it */
 /* ---- viewers and editors for files that are no tables: each uses those above it */
@@ -198,6 +204,7 @@ static int nested_right(const uint8_t *p, uint64_t n, char *err, size_t errlen);
 #include "fs/side.c"
 #include "fs/people.c"
 #include "fs/fs.c"
+#include "utils/notes/notes.c"                    /* what people say about archives, versions and file systems: uses all three */
 #include "fs/jobs.c"
 #include "utils/nested/nested.c"                      /* Vcol files that lie in others */
 #include "fs/mount/mount.c"

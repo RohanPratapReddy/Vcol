@@ -71,6 +71,10 @@ def main():
         assert [["drop", "rename"][k] in e["ops"] for k, e in enumerate(vcol.history(many)["entries"][:2])] == [True, True], vcol.history(many)
         assert len(vcol.history(many, kind="drop", who=None)["entries"]) == 1
         assert vcol.history(many, "off")["on"] is False
+        same = vcol.identity(many)
+        assert len(same["uid"]) == 128 and same["kind"] == "data", same
+        assert vcol.filelog(many, "on")["on"] and vcol.filelog(many, "discard")["exists"] is False
+        assert vcol.descriptions(many, "save", revision=0, objects=[{"kind": "keep", "name": "k", "text": {"days": 3}}])["numbers"] == [1] and vcol.descriptions(many)["of"] == "versions"
         assert vcol.config(d, "check")["wrong"] == 0 and any(f["name"].startswith("many.") for f in vcol.config(many)["files"]), vcol.config(many)
         disk, note = os.path.join(d, "disk.vcol"), os.path.join(d, "note.md")
         vcol.FileSystem.make(disk)

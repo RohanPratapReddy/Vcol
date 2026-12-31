@@ -10,7 +10,6 @@ typedef int plk_parser_part_of_vcol_c;
 #else
 #include "lookups.h"
 
-#define PLK_HEAD_LEN 144u
 #define PLK_DIR_LEN 32u
 #define PLK_REC_HEAD 32u                                              /* "PLOG" | CRC | state | time | length of the payload */
 #define PLK_ITEM_HEAD 24u                                             /* section u32 | what u32 | row or length so far u64 | length u64 */
@@ -36,9 +35,8 @@ static inline int plk_in(uint64_t off, uint64_t len, uint64_t total) { return of
 static inline uint32_t plk_row_width(uint32_t sec, uint32_t w) { return sec == PLK_SEC_SLOTS ? 1u << w : plk_width_of[sec]; }
 
 /* ---- the fields of every row, for a big endian machine: > 0 a number of that many bytes, < 0 that many bytes as they are, 0 the end */
-static const int8_t plk_f_head[] = {-48, 8, 8, 8, 8, 8, 8, -32, 4, 1, 1, 2, 4, 4, 0};
 static const int8_t plk_f_dir[] = {4, 4, 8, 8, 8, 0};
-static const int8_t plk_f_files[] = {-64, 8, 8, 8, -32, 4, 4, 8, 8, 8, 4, 4, 8, 0};
+static const int8_t plk_f_files[] = {-64, -64, 8, 8, 8, -32, 4, 4, 8, 8, 8, 4, 4, 8, 0};
 static const int8_t plk_f_tables[] = {4, 4, 8, 8, 8, 4, 4, 8, 4, 4, 4, 4, 0};
 static const int8_t plk_f_columns[] = {4, 4, 4, 4, 8, 4, 4, 0};
 static const int8_t plk_f_sets[] = {4, 4, 4, 4, 4, 4, 0};
@@ -88,7 +86,7 @@ typedef struct {
     PlkSec sec[PLK_SECTIONS];                                         /* 1 .. 11 */
     PlkRot *rot; uint32_t nrot;
     uint64_t records;
-    uint32_t crc;                                                     /* of the last record; the first record begins with bytes 96 .. 99 of the header */
+    uint32_t crc;                                                     /* of the last record; the first record begins with the first 4 bytes of head.sha */
     uint64_t end;                                                     /* the file is whole up to here: base, its ECC, the whole records and theirs */
     uint8_t chain[32], before[32];                                    /* hash of all whole records; the same without the last one. Of each: SHA-256(what it was | record), 32 zero bytes at first */
     uint8_t *seal; uint64_t seal_n, seal_at;                          /* NULL: the last record is no seal, so the set is not sealed. seal_at: where that record begins */
@@ -209,14 +207,121 @@ static int plk_text_ok(const uint8_t *s, uint64_t n) { for (uint64_t i = 0; i < 
 
 /* ================================================================ detecting */
 
-int plk_sniff(const uint8_t *p, uint64_t n) {
-    static const char magic[16] = PLK_MAGIC;                          /* the 4 bytes behind it are zero */
-    if (!p || n < 32 || memcmp(p, magic, 16)) return 0;
+/* p: n bytes, 56 are enough. 1: a lookup file of this sort, 0: something else, -1: one of a later version */
+static int lku_sniff(const uint8_t *p, uint64_t n, int sort) {
+    if (!p || n < 56) return 0;
+    if (vcol_hdr_magic_ok(p)) return p[VCOL_OFF_SORT] != sort ? 0 : !vcol_hdr_version_ok(p + VCOL_HDR_MAGIC_LEN) ? -1 : !p[VCOL_OFF_FLAGS] && p[VCOL_OFF_STATE] == (VCOL_S_NEW | VCOL_S_GROWS | VCOL_S_IDENT) && p[VCOL_OFF_MAY] == VCOL_MAY_ALL && !p[54] && !p[55];
+    static const char ptn[16] = PLK_MAGIC, ver[16] = "vcol.ver.lku";      /* the older form. The 4 bytes behind the name are zero */
+    if (memcmp(p, sort == VCOL_SORT_PARTS ? ptn : ver, 16)) return 0;
     const uint8_t *v = p + 16;                                        /* vDDDD.DDDD.DDDDD */
     if (v[0] != 'v' || v[5] != '.' || v[10] != '.') return 0;
     for (int k = 1; k < 16; k++) if (k != 5 && k != 10 && (v[k] < '0' || v[k] > '9')) return 0;
     const int major = (v[1] - '0') * 1000 + (v[2] - '0') * 100 + (v[3] - '0') * 10 + (v[4] - '0');
     return major == 1 ? 1 : major > 1 ? -1 : 0;
+}
+int plk_sniff(const uint8_t *p, uint64_t n) { return lku_sniff(p, n, VCOL_SORT_PARTS); }
+
+/* ================================================================ the header of both kinds of lookup files */
+
+static int lku_zero(const uint8_t *b, uint32_t a, uint32_t z) { for (; a < z; a++) if (b[a]) return 0; return 1; }
+/* b: n bytes from the start of the file, PLK_OFF_DIR when it has so many; lku_sniff said 1. -> NULL, or what is wrong */
+static const char *lku_head_get(const uint8_t *b, uint64_t n, PlkHead *h) {
+    memset(h, 0, sizeof *h);
+    h->old = !vcol_hdr_magic_ok(b);
+    if (h->old) {
+        if (n < PLK_OLD_HEAD) return "too short for a lookup file";
+        memcpy(h->set, b + 32, 16); h->state = pgen_get64(b + 48); h->time = (int64_t)pgen_get64(b + 56); h->base_len = pgen_get64(b + 64);
+        h->next_part = pgen_get64(b + 72); h->limit_bytes = pgen_get64(b + 80); h->limit_rows = pgen_get64(b + 88);
+        memcpy(h->sha, b + 96, 32); h->sections = plk_g32(b + 128); h->width = b[132]; h->h = b[133]; h->zero = (uint16_t)(b[134] | b[135] << 8); h->flags = plk_g32(b + 136); h->ecc = plk_g32(b + 140);
+        return NULL;
+    }
+    if (n < PLK_OFF_DIR) return "too short for a lookup file";
+    uint8_t d[32];
+    hdr_digest(b, VCOL_HDR_SIDE, d);
+    if (!SUMS_OFF && memcmp(d, b + VCOL_OFF_HDR_SHA, 32)) return "its header is damaged (its SHA-256 is wrong)";
+    if (lku_zero(b, VCOL_OFF_UID, VCOL_OFF_PLACE) || !lku_zero(b, VCOL_OFF_TYPES, VCOL_OFF_HDR_SHA) || !lku_zero(b, VCOL_OFF_HDR_ECC, VCOL_OFF_UID) || !lku_zero(b, VCOL_OFF_PLACE, VCOL_OFF_SIDE) ||
+        !lku_zero(b, VCOL_OFF_SIDE + 48, PLK_OFF_OWN) || !lku_zero(b, PLK_OFF_OWN + 56, PLK_OFF_DIR)) return "its header has no uid, or something where nothing may be";
+    const uint8_t *o = b + PLK_OFF_OWN;
+    const uint64_t dir = pgen_get64(b + VCOL_OFF_SIDE + 16), dl = pgen_get64(b + VCOL_OFF_SIDE + 24), at = pgen_get64(b + VCOL_OFF_SIDE + 32), len = pgen_get64(b + VCOL_OFF_SIDE + 40);
+    memcpy(h->uid, b + VCOL_OFF_UID, VCOL_UID_LEN); memcpy(h->sha, b + VCOL_OFF_HDR_SHA, 32);
+    h->state = pgen_get64(b + VCOL_OFF_SIDE); h->time = (int64_t)pgen_get64(b + VCOL_OFF_SIDE + 8);
+    memcpy(h->set, o, 16); h->next_part = pgen_get64(o + 16); h->limit_bytes = pgen_get64(o + 24); h->limit_rows = pgen_get64(o + 32);
+    h->sections = plk_g32(o + 40); h->width = o[44]; h->h = o[45]; h->zero = (uint16_t)(o[46] | o[47] << 8); h->flags = plk_g32(o + 48); h->ecc = plk_g32(o + 52);
+    if (dir != PLK_OFF_DIR || dl != (uint64_t)h->sections * PLK_DIR_LEN || at != dir + dl || at + len < at) return "the places of its directory and its sections are not right";
+    h->base_len = at + len;
+    return NULL;
+}
+static inline uint32_t lku_dir_at(const PlkHead *h) { return h->old ? PLK_OLD_HEAD : PLK_OFF_DIR; }
+/* base: all base_len bytes. Are the digests over it right? */
+static int lku_base_ok(const uint8_t *base, const PlkHead *h) {
+    uint8_t d[32];
+    if (SUMS_OFF) return 1;
+    if (h->old) {
+        static const uint8_t zero[32];
+        Sha sh;
+        sha_init_big(&sh);
+        sha_update(&sh, base, 96); sha_update(&sh, zero, 32); sha_update(&sh, base + 128, h->base_len - 128);
+        sha_final(&sh, d);
+        return !memcmp(d, base + 96, 32);
+    }
+    const uint64_t at = PLK_OFF_DIR + (uint64_t)h->sections * PLK_DIR_LEN;
+    v9_sha256(base + PLK_OFF_OWN, at - PLK_OFF_OWN, d);
+    if (memcmp(d, base + VCOL_OFF_META_SHA, 32)) return 0;
+    v9_sha256(base + at, h->base_len - at, d);
+    return !memcmp(d, base + VCOL_OFF_DATA_SHA, 32);
+}
+/* o: a base whose directory and sections stand already, all else zero. h->uid zeros: it gets a new one. 0, or -1: no random numbers */
+static int lku_head_put(uint8_t *o, PlkHead *h, int sort) {
+    const uint64_t dl = (uint64_t)h->sections * PLK_DIR_LEN, at = PLK_OFF_DIR + dl;
+    memcpy(o, VCOL_HDR_MAGIC, VCOL_HDR_MAGIC_LEN); memcpy(o + VCOL_HDR_MAGIC_LEN, VCOL_HDR_VERSION, VCOL_HDR_VERSION_LEN);
+    o[VCOL_OFF_STATE] = VCOL_S_NEW | VCOL_S_GROWS | VCOL_S_IDENT; o[VCOL_OFF_MAY] = VCOL_MAY_ALL; o[VCOL_OFF_SORT] = (uint8_t)sort;
+    memcpy(o + VCOL_OFF_UID, h->uid, VCOL_UID_LEN);
+    pgen_put64(o + VCOL_OFF_SIDE, h->state); pgen_put64(o + VCOL_OFF_SIDE + 8, (uint64_t)h->time); pgen_put64(o + VCOL_OFF_SIDE + 16, PLK_OFF_DIR); pgen_put64(o + VCOL_OFF_SIDE + 24, dl);
+    pgen_put64(o + VCOL_OFF_SIDE + 32, at); pgen_put64(o + VCOL_OFF_SIDE + 40, h->base_len - at);
+    uint8_t *w = o + PLK_OFF_OWN;
+    memcpy(w, h->set, 16); pgen_put64(w + 16, h->next_part); pgen_put64(w + 24, h->limit_bytes); pgen_put64(w + 32, h->limit_rows);
+    plk_p32(w + 40, h->sections); w[44] = h->width; w[45] = h->h; plk_p32(w + 48, h->flags); plk_p32(w + 52, h->ecc);
+    v9_sha256(w, at - PLK_OFF_OWN, o + VCOL_OFF_META_SHA); v9_sha256(o + at, h->base_len - at, o + VCOL_OFF_DATA_SHA);
+    if (hdr_uid_make(o, VCOL_HDR_SIDE)) return -1;
+    memcpy(h->uid, o + VCOL_OFF_UID, VCOL_UID_LEN);
+    hdr_digest(o, VCOL_HDR_SIDE, o + VCOL_OFF_HDR_SHA);
+    return 0;
+}
+/* the header of the lookup file at path. 1: it is one of this sort */
+static int lku_peek(const char *path, int sort, PlkHead *h) {
+    uint8_t b[PLK_OFF_DIR]; V9Stat st;
+    const int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+    if (fd < 0) return 0;
+    uint64_t n = v9_fstat(fd, &st) ? 0 : (uint64_t)st.st_size;
+    if (n > sizeof b) n = sizeof b;
+    const int ok = n && !fec_read_all(fd, b, n, 0) && lku_sniff(b, n, sort) == 1 && !lku_head_get(b, n, h);
+    v9_close_fd(fd);
+    return ok;
+}
+/* rows of files of the older form, 168 bytes, as those of today: without a uid */
+static void lku_files_up(uint8_t *to, const uint8_t *from, uint64_t rows) {
+    for (; rows; rows--, to += sizeof(PlkFile), from += PLK_OLD_FILE) { memcpy(to, from, 64); memset(to + 64, 0, VCOL_UID_LEN); memcpy(to + 64 + VCOL_UID_LEN, from + 64, PLK_OLD_FILE - 64); }
+}
+/* the payload of a record behind a base of the older form, with rows of today; files: the number of that section. free(). What is not right in it stays so, for the one who lays it over */
+static uint8_t *lku_log_up(const uint8_t *p, uint64_t n, uint32_t files, uint64_t *out) {
+    uint8_t *o = (uint8_t *)box_xmalloc((size_t)(n + n / 2 + 64));    /* 232 for 168: less than half more */
+    uint64_t at = 0, to = 0;
+    while (n - at >= PLK_ITEM_HEAD) {
+        const uint32_t what = plk_g32(p + at + 4);
+        const uint64_t row = pgen_get64(p + at + 8), len = pgen_get64(p + at + 16), room = n - at - PLK_ITEM_HEAD;
+        if (len > room || PLK_UP8(len) > room) break;
+        if (plk_g32(p + at) == files && (what == PLK_WHAT_PUT || what == PLK_WHAT_ADD) && len % PLK_OLD_FILE == 0 && (what == PLK_WHAT_PUT || row % PLK_OLD_FILE == 0)) {
+            const uint64_t rows = len / PLK_OLD_FILE;
+            memcpy(o + to, p + at, 8);
+            pgen_put64(o + to + 8, what == PLK_WHAT_PUT ? row : row / PLK_OLD_FILE * sizeof(PlkFile)); pgen_put64(o + to + 16, rows * sizeof(PlkFile));
+            lku_files_up(o + to + PLK_ITEM_HEAD, p + at + PLK_ITEM_HEAD, rows);
+            to += PLK_ITEM_HEAD + rows * sizeof(PlkFile);
+        } else { memcpy(o + to, p + at, (size_t)(PLK_ITEM_HEAD + PLK_UP8(len))); to += PLK_ITEM_HEAD + PLK_UP8(len); }
+        at += PLK_ITEM_HEAD + PLK_UP8(len);
+    }
+    memcpy(o + to, p + at, (size_t)(n - at));
+    *out = to + (n - at);
+    return o;
 }
 
 /* ================================================================ ECC (section 22): the size of it, and making it. Mending is recovery's */
@@ -395,7 +500,7 @@ static int plk_check(const PlkState *s, int base, char *err, size_t errlen) {
     /* ---- header */
     if (h->flags & ~PLK_HEAD_FLAGS_KNOWN) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "lookup file: flags 0x%x in its header that this program does not know", h->flags);
     if (h->ecc != 0 && h->ecc != 20 && h->ecc != 50 && h->ecc != 80) return PLK_BAD("lookup file: ECC level %u (only 0, 20, 50, 80)", h->ecc);
-    if (h->zero) return PLK_BAD("lookup file: bytes 134 .. 135 of its header are not zero");
+    if (h->zero) return PLK_BAD("lookup file: two bytes of its header are not zero");
     if (nf >= PLK_NONE32 || nt >= PLK_NONE32 || nc >= PLK_NONE32 || ns >= PLK_NONE32 || nti >= PLK_NONE32 || ng >= PLK_NONE32 || nn >= PLK_NONE32)
         return vu_fail(err, errlen, VU_E_LIMIT, "lookup file: more rows than an index of 32 bits can name");
 
@@ -651,7 +756,7 @@ static int plk_apply(PlkState *s, const uint8_t *pay, uint64_t n, int commit, in
             memcpy(s->seal, b, (size_t)len);
             continue;
         }
-        if (what == PLK_WHAT_ROTATE) {
+        if (what == PLK_WHAT_ROTATE && s->head.old) {
             if (sec != PLK_SEC_FILES || len != 64 || row >= s->sec[PLK_SEC_FILES].rows) return PLK_BAD("lookup file: a rotation in the log names no file");
             uint32_t k = 0;
             while (k < s->nrot && s->rot[k].file != row) k++;
@@ -729,7 +834,11 @@ static int plk_read_log(Plk *p, uint64_t size, char *err, size_t errlen) {
         const uint64_t state = pgen_get64(b + at + 8);
         if (state != s->head.state + 1) { rc = PLK_BAD("%s: log record at %llu has state %llu after %llu", p->path, (unsigned long long)(p->log_at + at), (unsigned long long)state, (unsigned long long)s->head.state); break; }
         plk_seal_drop(s);
-        if ((rc = plk_apply(s, b + at + PLK_REC_HEAD, r - PLK_REC_HEAD, 0, &files, err, errlen))) break;
+        {
+            uint64_t up = r - PLK_REC_HEAD; uint8_t *own = s->head.old ? lku_log_up(b + at + PLK_REC_HEAD, up, PLK_SEC_FILES, &up) : NULL;
+            rc = plk_apply(s, own ? own : b + at + PLK_REC_HEAD, up, 0, &files, err, errlen); free(own);
+            if (rc) break;
+        }
         plk_chain(s, b + at, r, p->log_at + at);
         s->head.state = state; s->head.time = (int64_t)pgen_get64(b + at + 16);
         s->crc = plk_g32(b + at + 4);
@@ -764,23 +873,22 @@ static int plk_read_log(Plk *p, uint64_t size, char *err, size_t errlen) {
 static int plk_load(Plk *p, int flags, char *err, size_t errlen) {
     PlkState *s = &p->st;
     V9Stat st;
-    uint8_t hb[PLK_HEAD_LEN];
+    uint8_t hb[PLK_OFF_DIR];
     if (v9_fstat(p->fd, &st)) return VU_SYS(p->path);
     if (!V9_ISREG(st.st_mode)) return vu_fail(err, errlen, VU_E_ARG, "%s: not a file", p->path);
-    const uint64_t size = (uint64_t)st.st_size;
-    if (size < PLK_HEAD_LEN) return PLK_BAD("%s: too short for a lookup file", p->path);
+    const uint64_t size = (uint64_t)st.st_size, hn = size < sizeof hb ? size : sizeof hb;
+    if (size < PLK_OLD_HEAD) return PLK_BAD("%s: too short for a lookup file", p->path);
     errno = 0;
-    if (fec_read_all(p->fd, hb, sizeof hb, 0)) return errno ? VU_SYS(p->path) : PLK_BAD("%s: it got shorter while it was read", p->path);
-    const int v = plk_sniff(hb, sizeof hb);
-    if (v < 0) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a lookup file of version %.16s: a later program wrote it", p->path, (const char *)hb + 16);
+    if (fec_read_all(p->fd, hb, hn, 0)) return errno ? VU_SYS(p->path) : PLK_BAD("%s: it got shorter while it was read", p->path);
+    const int v = plk_sniff(hb, hn);
+    if (v < 0) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a lookup file of a later version: a later program wrote it", p->path);
     if (!v && vcol_hdr_prefix_ok(hb) && hdr_enc(hb) == VCOL_F_ENC_ALL) return vu_fail(err, errlen, VU_E_PERM, "%s: sealed, and its structure is hidden: it opens only with the key", p->path);
     if (!v) return PLK_BAD("%s: no lookup file (*.ptn.lku)", p->path);
-    memcpy(&s->head, hb, sizeof hb);
-    plk_swap(plk_f_head, (uint8_t *)&s->head, 1, PLK_HEAD_LEN);
     PlkHead *h = &s->head;
+    { const char *no = lku_head_get(hb, hn, h); if (no) return PLK_BAD("%s: %s", p->path, no); }
     if (h->ecc != 0 && h->ecc != 20 && h->ecc != 50 && h->ecc != 80) return PLK_BAD("%s: ECC level %u (only 0, 20, 50, 80)", p->path, h->ecc);
     if (!h->sections || h->sections > PLK_SECTIONS - 1) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: %u sections, this program knows %u", p->path, h->sections, PLK_SECTIONS - 1);
-    const uint64_t dir_end = PLK_HEAD_LEN + (uint64_t)h->sections * PLK_DIR_LEN;
+    const uint64_t dir_end = lku_dir_at(h) + (uint64_t)h->sections * PLK_DIR_LEN;
     if (h->base_len < dir_end || h->base_len % 8 || h->base_len > size) return PLK_BAD("%s: the length of its base (%llu) does not fit the file (%llu bytes)", p->path, (unsigned long long)h->base_len, (unsigned long long)size);
     const uint64_t ecc = plk_ecc_size(h->base_len, h->ecc);
     if (ecc == UINT64_MAX || ecc > size - h->base_len) return PLK_BAD("%s: it was cut off: the ECC of its base is not whole", p->path);
@@ -798,17 +906,8 @@ static int plk_load(Plk *p, int flags, char *err, size_t errlen) {
         if (fec_read_all(p->fd, p->copy, h->base_len, 0)) return errno ? VU_SYS(p->path) : PLK_BAD("%s: it got shorter while it was read", p->path);
         base = p->copy;
     }
-    if (memcmp(base, hb, sizeof hb)) return vu_fail(err, errlen, VU_E_CONFLICT, "%s: it changed while it was opened", p->path);
-    /* SHA-256 of the base, its 32 bytes as zero */
-    {
-        static const uint8_t zero[32];
-        uint8_t d[32];
-        Sha sh;
-        sha_init_big(&sh);
-        sha_update(&sh, base, 96); sha_update(&sh, zero, 32); sha_update(&sh, base + 128, h->base_len - 128);
-        sha_final(&sh, d);
-        if (!SUMS_OFF && memcmp(d, base + 96, 32)) return PLK_BAD("%s: its base is damaged (its SHA-256 is wrong)%s", p->path, h->ecc ? ": recovery can mend it from its ECC" : "");
-    }
+    if (memcmp(base, hb, (size_t)(hn < h->base_len ? hn : h->base_len))) return vu_fail(err, errlen, VU_E_CONFLICT, "%s: it changed while it was opened", p->path);
+    if (!lku_base_ok(base, h)) return PLK_BAD("%s: its base is damaged (its SHA-256 is wrong)%s", p->path, h->ecc ? ": recovery can mend it from its ECC" : "");
     /* directory: sections by rising number, each at the next multiple of 8, nothing but zeros between them, of rows of their width */
     if (h->width > 3) return PLK_BAD("%s: a file index of width code %u (only 0 .. 3)", p->path, h->width);
     uint64_t at = PLK_UP8(dir_end);
@@ -816,12 +915,13 @@ static int plk_load(Plk *p, int flags, char *err, size_t errlen) {
     for (uint64_t k = dir_end; k < at; k++) if (base[k]) return PLK_BAD("%s: bytes between its directory and its sections are not zero", p->path);
     for (uint32_t k = 0; k < h->sections; k++) {
         PlkDir d;
-        memcpy(&d, base + PLK_HEAD_LEN + (uint64_t)k * PLK_DIR_LEN, sizeof d);
+        memcpy(&d, base + lku_dir_at(h) + (uint64_t)k * PLK_DIR_LEN, sizeof d);
         plk_swap(plk_f_dir, (uint8_t *)&d, 1, PLK_DIR_LEN);
         if (d.section <= last || d.section >= PLK_SECTIONS) return vu_fail(err, errlen, d.section >= PLK_SECTIONS ? VU_E_UNSUPPORTED : VU_E_CORRUPT, "%s: section %u %s", p->path, d.section,
                                                                     d.section >= PLK_SECTIONS ? "is not known to this program" : "does not stand in order");
         last = d.section;
-        const uint32_t w = plk_row_width(d.section, h->width);
+        const int up = h->old && d.section == PLK_SEC_FILES;
+        const uint32_t w = up ? PLK_OLD_FILE : plk_row_width(d.section, h->width);
         if (d.row_bytes != w || d.off != at || !plk_in(d.off, d.len, h->base_len) || d.rows != d.len / w || d.len % w)
             return PLK_BAD("%s: section %s is not where, or not as long as, its entry says", p->path, plk_names[d.section]);
         const uint64_t next = PLK_UP8(d.off + d.len);
@@ -830,9 +930,10 @@ static int plk_load(Plk *p, int flags, char *err, size_t errlen) {
         PlkSec *t = &s->sec[d.section];
         t->rows = d.rows; t->bytes = d.len;
         t->p = (uint8_t *)base + d.off;                               /* not written: a change makes its own copy first */
+        if (up) { t->bytes = t->cap = d.rows * sizeof(PlkFile); t->p = (uint8_t *)box_xmalloc((size_t)t->bytes + 1); t->own = 1; lku_files_up(t->p, base + d.off, d.rows); }
 #ifdef PLK_BIG_ENDIAN
         plk_own(t, 0);
-        plk_swap(plk_fields(d.section, h->width), t->p, t->rows, w);
+        plk_swap(plk_fields(d.section, h->width), t->p, t->rows, plk_row_width(d.section, h->width));
 #endif
         at = next;
     }
@@ -923,7 +1024,7 @@ uint64_t plk_size(const Plk *p) { return p->st.end; }
 void plk_base_of(const Plk *p, PlkBase *b) {
     const PlkState *s = &p->st;
     memset(b, 0, sizeof *b);
-    memcpy(b->set, s->head.set, 16);
+    memcpy(b->set, s->head.set, 16); memcpy(b->uid, s->head.uid, VCOL_UID_LEN);
     b->state = s->head.state; b->time = s->head.time;
     b->next_part = s->head.next_part; b->limit_bytes = s->head.limit_bytes; b->limit_rows = s->head.limit_rows;
     b->flags = s->head.flags; b->ecc = s->head.ecc;
@@ -938,9 +1039,7 @@ void plk_base_of(const Plk *p, PlkBase *b) {
 static int plk_base_bytes(const PlkBase *b, uint8_t **out, uint64_t *len, char *err, size_t errlen) {
     PlkState s;
     memset(&s, 0, sizeof s);
-    memcpy(s.head.magic, PLK_MAGIC, sizeof PLK_MAGIC - 1);
-    memcpy(s.head.version, PLK_VERSION, 16);
-    memcpy(s.head.set, b->set, 16);
+    memcpy(s.head.set, b->set, 16); memcpy(s.head.uid, b->uid, VCOL_UID_LEN);
     s.head.state = b->state ? b->state : 1;
     s.head.time = b->time ? b->time : vu_now_ms();
     s.head.next_part = b->next_part; s.head.limit_bytes = b->limit_bytes; s.head.limit_rows = b->limit_rows;
@@ -961,7 +1060,7 @@ static int plk_base_bytes(const PlkBase *b, uint8_t **out, uint64_t *len, char *
     if (rc) { plk_state_free(&s); return rc; }
     /* where everything goes */
     PlkDir dir[PLK_SECTIONS];
-    uint64_t at = PLK_UP8(PLK_HEAD_LEN + (uint64_t)(PLK_SECTIONS - 1) * PLK_DIR_LEN);
+    uint64_t at = PLK_OFF_DIR + (uint64_t)(PLK_SECTIONS - 1) * PLK_DIR_LEN;
     for (uint32_t k = 1; k < PLK_SECTIONS; k++) {
         dir[k].section = k; dir[k].row_bytes = plk_row_width(k, s.head.width);
         dir[k].off = at; dir[k].len = s.sec[k].bytes; dir[k].rows = s.sec[k].rows;
@@ -972,26 +1071,23 @@ static int plk_base_bytes(const PlkBase *b, uint8_t **out, uint64_t *len, char *
     for (uint32_t k = 1; k < PLK_SECTIONS; k++) {
         if (dir[k].len) memcpy(o + dir[k].off, s.sec[k].p, (size_t)dir[k].len);
         plk_swap(plk_fields(k, s.head.width), o + dir[k].off, dir[k].rows, dir[k].row_bytes);
-        memcpy(o + PLK_HEAD_LEN + (uint64_t)(k - 1) * PLK_DIR_LEN, &dir[k], PLK_DIR_LEN);
-        plk_swap(plk_f_dir, o + PLK_HEAD_LEN + (uint64_t)(k - 1) * PLK_DIR_LEN, 1, PLK_DIR_LEN);
+        memcpy(o + PLK_OFF_DIR + (uint64_t)(k - 1) * PLK_DIR_LEN, &dir[k], PLK_DIR_LEN);
+        plk_swap(plk_f_dir, o + PLK_OFF_DIR + (uint64_t)(k - 1) * PLK_DIR_LEN, 1, PLK_DIR_LEN);
     }
-    memcpy(o, &s.head, PLK_HEAD_LEN);
-    plk_swap(plk_f_head, o, 1, PLK_HEAD_LEN);
-    memset(o + 96, 0, 32);
-    v9_sha256(o, at, o + 96);
+    rc = lku_head_put(o, &s.head, VCOL_SORT_PARTS);
     plk_state_free(&s);
+    if (rc) { free(o); return vu_fail(err, errlen, VU_E_IO, "no random bytes for a uid"); }
     *out = o; *len = at;
     return VU_OK;
 }
 int plk_write(const char *path, const PlkBase *b, char *err, size_t errlen) {
     VU_ERR;
     if (b->ecc != PLK_ECC_DEFAULT && b->ecc != 0 && b->ecc != 20 && b->ecc != 50 && b->ecc != 80) return vu_fail(err, errlen, VU_E_ARG, "ECC level %u: only 0, 20, 50, 80", b->ecc);
-    V9Stat st;
+    V9Stat st; PlkBase own;
     if (!v9_stat(path, &st)) {                                        /* only a lookup file of the same set is replaced */
-        uint8_t hb[PLK_HEAD_LEN];
-        int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
-        const int ok = fd >= 0 && !fec_read_all(fd, hb, sizeof hb, 0) && plk_sniff(hb, sizeof hb) == 1 && !memcmp(hb + 32, b->set, 16);
-        if (fd >= 0) v9_close_fd(fd);
+        PlkHead was;
+        const int ok = lku_peek(path, VCOL_SORT_PARTS, &was) && !memcmp(was.set, b->set, 16);
+        if (ok && lku_zero(b->uid, 0, VCOL_UID_LEN)) { own = *b; memcpy(own.uid, was.uid, VCOL_UID_LEN); b = &own; }
         if (!ok) return vu_fail(err, errlen, VU_E_EXISTS, "%s: there is a file of that name that is no lookup file of this set", path);
     }
     uint8_t *base = NULL;
@@ -1104,10 +1200,6 @@ void plk_log_head(PlkLog *l, uint64_t next_part, uint64_t limit_bytes, uint64_t 
     uint8_t *o = plk_log_item(l, PLK_SEC_HEAD, PLK_WHAT_PUT, 0, 24);
     pgen_put64(o, next_part); pgen_put64(o + 8, limit_bytes); pgen_put64(o + 16, limit_rows);
 }
-void plk_log_rotation(PlkLog *l, uint64_t file, const uint8_t salt[32], const uint8_t hash[32]) {
-    uint8_t *o = plk_log_item(l, PLK_SEC_FILES, PLK_WHAT_ROTATE, file, 64);
-    memcpy(o, salt, 32); memcpy(o + 32, hash, 32);
-}
 int plk_log_seal(PlkLog *l, const uint8_t *seal, uint64_t n) {
     if (l->items || !n || n > PLK_SEAL_MOST) return VU_E_ARG;
     memcpy(plk_log_item(l, PLK_SEC_HEAD, PLK_WHAT_SEAL, 0, n), seal, (size_t)n);
@@ -1119,11 +1211,22 @@ int plk_commit(Plk *p, PlkLog *l, char *err, size_t errlen) {
     if (!p->writer) { plk_log_free(l); return vu_fail(err, errlen, VU_E_ARG, "%s: not opened for changes", p->path); }
     if (!l->items) { plk_log_free(l); return VU_OK; }
     if (p->st.seal && !seal_pass) { plk_log_free(l); return vu_fail(err, errlen, VU_E_PERM, SEAL_SAYS, p->path); }
+    if (p->st.head.old && plk_g32(l->p + 4) == PLK_WHAT_SEAL) { plk_log_free(l); return vu_fail(err, errlen, VU_E_CONFLICT, "%s: a lookup file of the older form is written anew before it is sealed", p->path); }
     PlkState t;
     plk_state_clone(&p->st, &t);
     rc = plk_apply(&t, l->p, l->n, 1, &files, err, errlen);
     if (!rc && files) plk_slots_make(&t);
     if (!rc) rc = plk_check(&t, 0, err, errlen);
+    if (p->st.head.old) {                                             /* the change goes into a new base in the form of today, in one step */
+        plk_log_free(l);
+        if (!rc && t.nrot) rc = vu_fail(err, errlen, VU_E_BUSY, "%s: file %llu was getting a new salt when a program was stopped, and is not here. Put it back first", p->path, (unsigned long long)t.rot[0].file);
+        if (rc) { plk_state_free(&t); return rc; }
+        t.head.state = p->st.head.state + 1; t.head.time = vu_now_ms();
+        plk_ix_drop(p);
+        plk_state_adopt(&p->st, &t);
+        if ((rc = plk_rewrite(p, err, errlen)) && p->fd >= 0) { char e2[300]; plk_unload(p); if (plk_load(p, p->flags, e2, sizeof e2)) p->writer = 0; }      /* as it stands on the disk */
+        return rc;
+    }
     const uint64_t total = PLK_REC_HEAD + l->n, e = rc ? 0 : plk_ecc_size(total, t.head.ecc);
     if (!rc && e == UINT64_MAX) rc = vu_fail(err, errlen, VU_E_LIMIT, "%s: one change too large for its ECC", p->path);
     uint8_t *rec = NULL;
@@ -1161,10 +1264,7 @@ int plk_commit(Plk *p, PlkLog *l, char *err, size_t errlen) {
     return VU_OK;
 }
 
-#undef PLK_HEAD_LEN
-#undef PLK_DIR_LEN
 #undef PLK_REC_HEAD
-#undef PLK_ITEM_HEAD
 #undef PLK_LOG_MOST
 #undef PLK_REWRITE_AT
 #undef PLK_SEAL_MOST

@@ -108,6 +108,7 @@ public final class SmokeJava {
         must(String.valueOf(Workers.history("list", at("many.vcol"), Map.of())).contains("switched on"), "its list");
         must(String.valueOf(Workers.history("off", at("many.vcol"), Map.of())).contains("on=false, exists=true"), "switched off");
         must(String.valueOf(Workers.config("check", at("many.vcol"), Map.of())).contains("wrong=0"), "what belongs to the data");
+        must(String.valueOf(Workers.identity("show", at("many.vcol"))).contains("kind=data") && String.valueOf(Workers.filelog("state", at("many.vcol"), Map.of())).contains("on=false") && String.valueOf(Workers.descriptions("list", at("many.vcol"), Map.of())).contains("of=versions"), "which file, its log, its descriptions");
         Workers.pack("pack", Map.of("what", List.of(at("many.vcol")), "to", at("many.pkg.vcol")));
         must(String.valueOf(Workers.pack("check", Map.of("path", at("many.pkg.vcol")))).contains("wrong=0"), "a package");
         must(String.valueOf(Workers.autosave("set", Map.of("path", at("many.vcol"), "after_ms", 4000))).contains("after_ms=4000") && String.valueOf(Workers.autosave("reset", Map.of("path", at("many.vcol")))).contains("own=false"), "when changes are saved");

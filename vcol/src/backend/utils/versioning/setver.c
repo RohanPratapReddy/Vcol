@@ -16,7 +16,7 @@ static int vvs_save_facts(const char *path, PlkFile *f, char *err, size_t errlen
     Sha s;
     plk_chain_now(p, chain);
     f->size = f->end = plk_size(p); f->gen = h->state; f->flags = 0;
-    memcpy(f->hash, h->sha, 32);
+    memcpy(f->hash, h->sha, 32); memcpy(f->uid, h->uid, VCOL_UID_LEN);
     pgen_put64(b, h->state);
     sha_init_big(&s); sha_update(&s, h->sha, 32); sha_update(&s, chain, 32); sha_update(&s, b, 8); sha_final(&s, f->end_hash);
     f->tail_crc = v5_crc(0, f->end_hash, 32);

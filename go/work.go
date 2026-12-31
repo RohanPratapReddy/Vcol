@@ -297,6 +297,22 @@ func Files(ctx context.Context, command map[string]any) (json.RawMessage, error)
 	return asked(ctx, "files", map[string]any{"command": command})
 }
 
+// Identity: Which file it is, whatever it is called: path; "do": "show", or "new": one of two copies made by hand becomes a file of its own. Commands and answers: utils/identity/identity.h.
+func Identity(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "identity", map[string]any{"command": command})
+}
+
+// Filelog: What was done with a file and how that went: path; "do": "on", "off", "state", "list" (limit, level, from, to), "flush" or "discard". Commands and answers: utils/filelog/filelog.h.
+func Filelog(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "filelog", map[string]any{"command": command})
+}
+
+// Descriptions: What people say about an archive, versions or a file system: path, of; "do": "list" (check), "get" (number), "save" (revision, objects) or "drop" (revision, numbers).
+// Commands and answers: utils/notes/notes.h.
+func Descriptions(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "descriptions", map[string]any{"command": command})
+}
+
 func asked(ctx context.Context, op string, options map[string]any) (json.RawMessage, error) {
 	t, err := Work(op, options)
 	if err != nil {
@@ -350,7 +366,7 @@ func History(ctx context.Context, do, path string, options map[string]any) (json
 }
 
 // Partitions works with tables cut into many files, by rows, by columns or both. path is the lookup file of the set, NAME.ptn.lku. do "write" (table; rows or from; split, column_sets),
-// "append", "update" (start), "delete" (ids, or start and count), "read" (columns, ids or start and count), "export" (to), "where", "pack" (files: all their tables into one file of the set), "list", "create", "limits", "clean", "rotate" or
+// "append", "update" (start), "delete" (ids, or start and count), "read" (columns, ids or start and count), "export" (to), "where", "pack" (files: all their tables into one file of the set), "list", "create", "limits", "clean" or
 // "rebuild". Options and answers: utils/partitions/sets.h. Work("partitions", ..) is the same as a task.
 func Partitions(ctx context.Context, do, path string, options map[string]any) (json.RawMessage, error) {
 	o := map[string]any{}

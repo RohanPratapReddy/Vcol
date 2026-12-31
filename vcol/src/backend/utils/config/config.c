@@ -1,8 +1,10 @@
 /* config.c: see config.h. Part of vcol.c, right behind the locks (utils/os/os.c). Commands: ask.c */
 #include "config.h"
 
-enum { VCF_PLK = 1, VCF_VVL, VCF_QV, VCF_DV, VCF_HIST, VCF_SIG, VCF_DB, VCF_OTHER = 255 };
-static const struct { const char *end; uint8_t kind, own; } vcf_ends[] = {{".ptn.lku", VCF_PLK, 1}, {".ver.lku", VCF_VVL, 1}, {".qvcol", VCF_QV, 0}, {".dvcol", VCF_DV, 0}, {".vcol.hist", VCF_HIST, 1}, {".vcol.sig", VCF_SIG, 0}, {".vcol.db", VCF_DB, 0}};
+enum { VCF_PLK = 1, VCF_VVL, VCF_QV, VCF_DV, VCF_HIST, VCF_SIG, VCF_DB, VCF_AV, VCF_BV, VCF_FV, VCF_LOG, VCF_OTHER = 255 };
+static const struct { const char *end; uint8_t kind, own; } vcf_ends[] = {{".ptn.lku", VCF_PLK, 1}, {".ver.lku", VCF_VVL, 1}, {".qvcol", VCF_QV, 0}, {".dvcol", VCF_DV, 0}, {".vcol.hist", VCF_HIST, 1}, {".vcol.sig", VCF_SIG, 0}, {".vcol.db", VCF_DB, 0}, {".avcol", VCF_AV, 0}, {".vvcol", VCF_BV, 0}, {".fvcol", VCF_FV, 0}, {".vcol.log", VCF_LOG, 1}};
+#define VCF_WHOLE(k) (((k) >= VCF_HIST && (k) <= VCF_DB) || (k) == VCF_LOG)      /* the name of the data stands in it with its ending: sales.vcol.hist, but sales.dvcol */
+static int vcf_lists(int kind) { return kind == VCF_QV || kind == VCF_DV || (kind >= VCF_AV && kind <= VCF_FV); }      /* a list of objects with repair bytes: it can mend itself, and refuses what is wrong */
 #define VCF_SAVE ".vcol.save"                                         /* when a file is saved by itself (utils/autosave). In the list it is of the kind "other": every version keeps such a file as it is */
 #define VCF_NAME "Config.vcol"
 #define VCF_PAGE 4096ull
@@ -277,7 +279,7 @@ static int vcf_alone(const char *cfg, VcfBusy *b) {
 
 #define VCF_MOST_NAMES 10000                                          /* more files of a folder are not looked at */
 /* Lookup files say themselves which files are theirs, and a folder has their name; a signature speaks about bytes, not about a file: these are found by their names alone, and have no uid */
-static int vcf_by_uid(uint8_t kind) { return kind == VCF_QV || kind == VCF_DV || kind == VCF_HIST || kind == VCF_DB; }
+static int vcf_by_uid(uint8_t kind) { return vcf_lists(kind) || kind == VCF_HIST || kind == VCF_DB || kind == VCF_LOG; }
 static int vcf_no_uid(const uint8_t *u) { for (int k = 0; k < VCOL_UID_LEN; k++) if (u[k]) return 0; return 1; }
 static const char *vcf_end(uint8_t kind) { for (size_t k = 0; k < sizeof vcf_ends / sizeof *vcf_ends; k++) if (vcf_ends[k].kind == kind) return vcf_ends[k].end; return ""; }
 /* the uid of a data file. 1: it has one. 0: there is no such file, it is from before there were uids, nobody can see it because all of it is encrypted, or it is a replica */
@@ -296,7 +298,7 @@ static char *vcf_data(const char *cfg, const char *name, uint8_t uid[VCOL_UID_LE
     const uint8_t kind = vcf_kind(name, NULL); V9Stat st;
     memset(uid, 0, VCOL_UID_LEN);
     if (!vcf_by_uid(kind)) return NULL;
-    const size_t d = (size_t)(vcf_last(cfg) - cfg), cut = strlen(name) - strlen(vcf_end(kind)); const int whole = kind >= VCF_HIST;      /* sales.vcol.hist: the name of the data stands in it */
+    const size_t d = (size_t)(vcf_last(cfg) - cfg), cut = strlen(name) - strlen(vcf_end(kind)); const int whole = VCF_WHOLE(kind);      /* sales.vcol.hist: the name of the data stands in it */
     char *p = (char *)edit_xmalloc(d + cut + 12); memcpy(p, cfg, d); memcpy(p + d, name, cut); strcpy(p + d + cut, ".vcol");
     if (whole) p[d + cut + 5] = 0;                                    /* ".vcol" is what the ending began with */
     if (!vfi_disk_stat(p, &st) && V9_ISREG(st.st_mode)) { (void)vcf_uid_of(p, uid); return p; }
@@ -349,8 +351,8 @@ static void vcf_name_free(const char *cfg, VcfEnt *e, uint32_t *n, uint32_t no, 
         while (z < *n && (z == me || (strcmp(e[z].name, e[me].name) && (e[z].kind != e[me].kind || vcf_no_uid(e[me].uid) || memcmp(e[z].uid, e[me].uid, VCOL_UID_LEN))))) z++;
         if (z == *n) return;
         if (vcf_no_uid(e[z].uid) || !memcmp(e[z].uid, e[me].uid, VCOL_UID_LEN) || !vcf_uid_here(cfg, e[z].uid, NULL, &data)) { memmove(e + z, e + z + 1, (*n - z - 1) * sizeof *e); (*n)--; continue; }
-        const char *end = vcf_end(e[z].kind); const size_t m = strlen(data) - (e[z].kind >= VCF_HIST ? 0 : 5); char *name = (char *)edit_xmalloc(strlen(data) + 48);
-        memcpy(name, data, m); strcpy(name + m, e[z].kind >= VCF_HIST ? end + 5 : end);
+        const char *end = vcf_end(e[z].kind); const size_t m = strlen(data) - (VCF_WHOLE(e[z].kind) ? 0 : 5); char *name = (char *)edit_xmalloc(strlen(data) + 48);
+        memcpy(name, data, m); strcpy(name + m, VCF_WHOLE(e[z].kind) ? end + 5 : end);
         if (!strcmp(name, e[me].name) || turn > 5) snprintf(name + m, 47, "-%u%s", e[z].no, end);      /* two copies of one file: a name that nobody has */
         free(data); e[z].name = own[(*nown)++] = name; no = e[z].no;
     }
@@ -601,12 +603,12 @@ static int vcf_share(const char *cfg, const uint8_t was[VCOL_UID_LEN], const cha
     uint8_t now[VCOL_UID_LEN], other[VCOL_UID_LEN]; char **tmp = (char **)edit_xcalloc(((size_t)s->n + 1) * sizeof *tmp); char err[500]; const int own = vcf_uid_of(data, now);
     for (uint32_t k = 0; k < s->n && !rc; k++) {
         const VcfEnt *e = &s->e[k]; int more = 0;
-        if (!vcf_by_uid(e->kind)) continue;
+        if (!vcf_by_uid(e->kind) || e->kind == VCF_LOG) continue;      /* a log speaks about the other file */
         if (vcf_no_uid(e->uid)) { char *d = vcf_data(cfg, e->name, other); const int mine = d && !strcmp(d, data); free(d); if (!mine) continue; }      /* of a replica, or from before there were uids: under its name */
         else if (memcmp(e->uid, was, VCOL_UID_LEN)) continue;
         else for (uint32_t z = 0; z < s->n && !more; z++) if (s->e[z].kind == e->kind && vcf_no_uid(s->e[z].uid)) { char *d = vcf_data(cfg, s->e[z].name, other); more = d && !strcmp(d, data); free(d); }
         if (more) continue;                                          /* it has its own */
-        name[m] = (char *)edit_xmalloc(n + 24); memcpy(name[m], base, e->kind >= VCF_HIST ? n : stem); strcpy(name[m] + (e->kind >= VCF_HIST ? n : stem), e->kind >= VCF_HIST ? vcf_end(e->kind) + 5 : vcf_end(e->kind));
+        name[m] = (char *)edit_xmalloc(n + 24); memcpy(name[m], base, VCF_WHOLE(e->kind) ? n : stem); strcpy(name[m] + (VCF_WHOLE(e->kind) ? n : stem), VCF_WHOLE(e->kind) ? vcf_end(e->kind) + 5 : vcf_end(e->kind));
         if (vcf_kind(name[m], NULL) != e->kind) { free(name[m]); continue; }      /* a file with no ending has no history */
         int fd = vcf_entry_fd(cfg, e->name); uint64_t len = e->len; V9Stat so;
         if (fd >= 0 && own && (tmp[m] = tmp_name(data, "side"))) {   /* what says inside which data it is about, says the new uid from now on */
@@ -760,7 +762,7 @@ static Vcw *vcw_whole(const char *cfg, const char *name) {
         const int fd = ok ? vfi_disk_open(cfg, O_RDONLY) : -1;
         if (ok) { ok = fd >= 0 && !v9_fstat(fd, &s2) && s2.st_ino == st.st_ino && vgd_raw(fd, w->mem, e->len, e->place) == (int64_t)e->len; no = errno ? errno : EIO; }
         if (fd >= 0) v9_close_fd(fd);
-        if (ok && !e->own) { v9_sha256(w->mem, (size_t)e->len, sha); if (memcmp(sha, e->sha, 32)) { ok = t > 3 && (e->kind == VCF_QV || e->kind == VCF_DV); no = EBADMSG; } }      /* these two can mend themselves, and refuse what is wrong */
+        if (ok && !e->own) { v9_sha256(w->mem, (size_t)e->len, sha); if (memcmp(sha, e->sha, 32)) { ok = t > 3 && vcf_lists(e->kind); no = EBADMSG; } }      /* these two can mend themselves, and refuse what is wrong */
         if (ok && e->own) { ok = vcf_get(cfg, &z, NULL, &s2) == 1 && s2.st_ino == st.st_ino && z->gen <= s->gen + 1; no = EBUSY; }
         if (ok) { w->len = w->done = e->len; vcf_st(s->id, e, &st, e->len, &w->st); }
         vcf_let(s); vcf_let(z);

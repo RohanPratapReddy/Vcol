@@ -21,34 +21,18 @@ extern "C" {
 #define VVL_NONE32 0xFFFFFFFFu
 #define VVL_NONE 0xFFFFFFFFFFFFFFFFull                                /* "all bits 1" */
 
-typedef struct {
-    char magic[16];
-    char version[16];
-    uint8_t family[16];
-    uint64_t state;                                                   /* one more with every record */
-    int64_t time;                                                     /* of it, ms since 1970 */
-    uint64_t base_len;
-    uint64_t next_version;                                            /* \                                 */
-    uint64_t most_diffs;                                              /*  | section 0 of the log: 72 .. 95 */
-    uint64_t most_percent;                                            /* /                                 */
-    uint8_t sha[32];                                                  /* SHA-256 of the base, these 32 bytes as zero */
-    uint32_t sections;
-    uint8_t width, h;                                                 /* of the hash table, as in *.ptn.lku */
-    uint16_t zero;
-    uint32_t flags;                                                   /* 0 */
-    uint32_t ecc;                                                     /* 0, 20, 50, 80 */
-} VvlHead;
+typedef PlkHead VvlHead;                                              /* family, next_version, most_diffs, most_percent; flags 0 */
 
 enum { VVL_SEC_HEAD = 0, VVL_SEC_SLOTS, VVL_SEC_BRANCHES, VVL_SEC_FILES, VVL_SEC_VERSIONS, VVL_SEC_LABELS, VVL_SEC_CHANGES, VVL_SEC_TEXTS, VVL_SECTIONS };
 
-/* files: PlkFile. id: bytes 288 .. 319 of a version file (VvlId); gen, end_hash, tail_crc, name: as for partitions.
+/* files: PlkFile. id: bytes 320 .. 351 of a version file (VvlId); gen, end_hash, tail_crc, name: as for partitions.
  *   tiles     diffs that are laid over it directly (removed ones do not count)
  *   current   VVL_F_DIFF: file index of the file it is laid over, always a smaller one, so there is no circle; VVL_F_COPY: of the current file; else VVL_NONE */
 enum {
     VVL_F_CONTAINER = 1, VVL_F_DB = 2, VVL_F_SEALED = 4, VVL_F_REMOVED = 8, VVL_F_COPY = 32,      /* as in *.ptn.lku */
     VVL_F_DIFF = 64,
     VVL_F_SET = 128,                                                  /* the row stands for a set of partition files: name = its *.ptn.lku */
-    VVL_F_PLAIN = 256,                                                /* an ordinary file without the 64 bytes at 256: its id stands only here */
+    VVL_F_PLAIN = 256,                                                /* an ordinary file, a copy with the uid of the data: its id stands only here */
     VVL_F_WORK = 512                                                  /* a working file: it changes. Size, end hash and generation are those of the last commit */
 };
 #define VVL_F_KNOWN 1007u
@@ -111,7 +95,6 @@ enum { VVL_C_NEW = 1, VVL_C_GONE = 2, VVL_C_RENAMED = 4, VVL_C_RULES = 8 };
 #define VVL_C_KNOWN 15u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(VvlHead) == 144 && offsetof(VvlHead, next_version) == 72 && offsetof(VvlHead, sha) == 96 && offsetof(VvlHead, ecc) == 140, "header of a version lookup file");
 _Static_assert(sizeof(VvlVersion) == 112 && offsetof(VvlVersion, note_off) == 72 && offsetof(VvlVersion, second) == 96, "versions");
 _Static_assert(sizeof(VvlBranch) == 96 && offsetof(VvlBranch, forward) == 48 && offsetof(VvlBranch, name_off) == 72 && offsetof(VvlBranch, flags) == 84, "branches");
 _Static_assert(sizeof(VvlLabel) == 40 && offsetof(VvlLabel, time) == 24 && sizeof(VvlChange) == 64 && offsetof(VvlChange, name_off) == 48, "labels, changes");
@@ -153,7 +136,7 @@ int vvl_counts_verify(const Vvl *p, char *err, size_t errlen);        /* counts 
 /* ================================================================ writing */
 
 typedef struct {
-    uint8_t family[16];
+    uint8_t family[16], uid[VCOL_UID_LEN];
     uint64_t state; int64_t time;                                     /* 0: 1, now */
     uint64_t next_version, most_diffs, most_percent;
     uint32_t ecc;

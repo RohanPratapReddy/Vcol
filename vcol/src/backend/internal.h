@@ -149,8 +149,8 @@ static int enums_clash(const uint8_t *ab, const uint64_t *ae, const int64_t *an,
 static int enum_ask(W5Many *s, uint32_t col, const SubCol *u, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, WJBuf *ask, char *err, size_t errlen);
 
 /* ---- the 64 bytes of a partition file (vcol.h, VCOL_STAMP_LEN) and its extension record "vcol.part" (part NULL: none). For utils/partitions, not installed */
-typedef struct { uint8_t salt[32], id[32]; const uint8_t *part; uint64_t part_len; } W5Stamp;
-/* a new partition file, or a whole new one in the place of path. The id must be whole and of kind 1. Changes, folds and joins keep salt and id; w5_write on that path does not */
+typedef struct { uint8_t id[32]; const uint8_t *part; uint64_t part_len; } W5Stamp;
+/* a new partition file, or a whole new one in the place of path. The id must be whole and of kind 1. Changes, folds and joins keep its uid and the id; w5_write on that path does not */
 int w5_write_stamped(const char *path, const W5In *in, uint32_t n, const W5Write *w, const W5Stamp *stamp, char *err, size_t errlen);
 /* a new file with a table list. "vcol.part" of each table stands in the ext of its own settings (W5TableIn.w); part of the stamp is not used */
 int w5_write_tables_stamped(const char *path, const W5TableIn *tables, uint32_t n, const W5Write *w, const W5Stamp *stamp, char *err, size_t errlen);
@@ -171,6 +171,7 @@ static int side_moved(int kind, int fd, uint64_t n, const uint8_t uid[VCOL_UID_L
 static int rp_twin(const char *file);                                 /* utils/replication/replication.c: it has the uid of another file */
 static int id_beside(const char *a, const char *b);                   /* utils/perms/perms.c: both in one folder */
 static int id_other(const char *src, const char *tmp, char *err, size_t errlen);
+static int id_give(const char *src, const char *tmp, int set, char *err, size_t errlen);
 
 /* ---- table/edit.c, table/convert.c */
 static inline int edit_fail(char *err, size_t errlen, const char *f, ...);

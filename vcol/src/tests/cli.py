@@ -436,6 +436,49 @@ def history(v):
     assert int(v.rows("sql", "h.vcol.hist", "SELECT count(*) AS n FROM files")[0]["n"]) == 2
 
 
+def beside(v):
+    """which file it is, what was done with it, what people say about it"""
+    v("init", "s.vcol")
+    v("sql", "s.vcol", "CREATE TABLE p (id int, name text)")
+    of = lambda f: dict((r["what"], r["value"]) for r in v.rows("id", f))
+    first = of("s.vcol")
+    assert len(first["uid"]) == 128 and first["kind"] == "data", first
+    shutil.copyfile(v.path("s.vcol"), v.path("t.vcol"))
+    assert of("t.vcol")["uid"] == first["uid"]
+    v("id", "new", "t.vcol")
+    assert of("t.vcol")["uid"] != first["uid"] == of("s.vcol")["uid"]
+    v("id", "old", "t.vcol", code=USAGE)
+    v("id", "gone.vcol", code=NOTFOUND)
+    v("filelog", "s.vcol", code=NOTFOUND)
+    assert "vcol filelog s.vcol on" in v.err, v.err
+    v("filelog", "s.vcol", "on")
+    v("sql", "s.vcol", "INSERT INTO p VALUES (1, 'very private')")
+    v("sql", "s.vcol", "INSERT INTO unknown_table VALUES (1)", code=(USAGE, FAIL, NOTFOUND, DATA))
+    text = v("filelog", "s.vcol", "--json")
+    assert "command" in text and "refused" in text and "private" not in text and "unknown_table" not in text, text
+    n = len(v.rows("filelog", "s.vcol"))
+    assert n >= 1 and len(v.rows("filelog", "s.vcol", "--limit", "1")) == 1
+    v("filelog", "s.vcol", "sing", code=USAGE)
+    v("filelog", "s.vcol", "discard", code=USAGE)
+    v("filelog", "s.vcol", "discard", "--yes")
+    v("filelog", "s.vcol", code=NOTFOUND)
+    os.mkdir(v.path("in"))
+    v.write("in/plan.txt", "do it")
+    v("archive", "b.vcol", "pack", "in")
+    v("describe", "b.vcol", "set", "entry", "plan.txt", '{"title":"The plan"}')
+    v("describe", "b.vcol", "set", "entry", "plan.txt", '{"title":"The plan, again"}')
+    v("describe", "b.vcol", "set", "entry", "gone.txt", "{}")
+    assert [(r["number"], r["name"]) for r in v.rows("describe", "b.vcol")] == [(1, "plan.txt"), (2, "gone.txt")]
+    assert "again" in v("describe", "b.vcol", "get", "1")
+    assert [r["name"] for r in v.rows("describe", "b.vcol", "--check", code=NONE)] == ["gone.txt"]
+    v("describe", "b.vcol", "drop", "2")
+    v("describe", "b.vcol", "--check")
+    v("describe", "b.vcol", "set", "entry", "x", "no json", code=USAGE)
+    v("describe", "b.vcol", "set", "song", "x", "{}", code=USAGE)
+    v("mv", "b.vcol", "c.vcol")
+    assert "again" in v("describe", "c.vcol", "get", "1")
+
+
 def pages(v):
     """summaries, inputs, sheets and pages beside a file: listed, checked, and along with copies, moves, backups and replicas"""
     def ask(f, code=OK, **command):
@@ -2222,7 +2265,7 @@ def main():
     os.environ["VCOL_CONFIG_DIR"] = os.path.join(base, "conf")  # what is approved here is no business of this account
     os.mkdir(os.environ["VCOL_CONFIG_DIR"], 0o700)
     only = os.environ.get("ONLY", "").split()
-    tests = [t for t in (usage, look, change, database, queries, autosave, unfinished, history, pages, config, packages, nested, texts, alone, convert, spreadsheet, looks, packed, several, options, documents, machines, replicas, trees_graphs, safety, rescue, together, work, archive, branches, viewers, version_bytes, search, app_of, parted_versions, data_files, permissions, network, network_users, sealed, users, terminal, kept_triggers, many_files, how_far, tui_starts) if not only or t.__name__ in only]
+    tests = [t for t in (usage, look, change, database, queries, autosave, unfinished, history, beside, pages, config, packages, nested, texts, alone, convert, spreadsheet, looks, packed, several, options, documents, machines, replicas, trees_graphs, safety, rescue, together, work, archive, branches, viewers, version_bytes, search, app_of, parted_versions, data_files, permissions, network, network_users, sealed, users, terminal, kept_triggers, many_files, how_far, tui_starts) if not only or t.__name__ in only]
     assert not set(only) - {t.__name__ for t in tests}, "there is no test %s" % (set(only) - {t.__name__ for t in tests})
     bad = 0
 

@@ -63,7 +63,7 @@ static uint64_t parts_blobs(W5Many *s) {                             /* the same
     return 0;
 }
 static uint64_t parts_may(const W5In *in, uint32_t n, const W5Write *w, uint64_t unit) {
-    if (!n || in[0].rows < 2 || w->safe || w->hashes || w->cluster_by || w->order || w->collection || w->fec_pct || w->budget > 0 || w5_sink || (w5_head && w5_head->stamped)) return 0;
+    if (!n || in[0].rows < 2 || w->safe || w->hashes || w->cluster_by || w->order || w->collection || w->fec_pct || w->budget > 0 || w5_sink || (w5_head && hdr_in_set(w5_head))) return 0;
     for (uint32_t q = 0; q < w->next; q++) if (w->ext[q].name_len == 9 && !memcmp(w->ext[q].name, "vcol.part", 9)) return 0;      /* a file of a set: its lookup file counts segments */
     if (w->partition_rows >= 1ull << 31) return 0;                   /* "layout": "contiguous" */
     uint64_t raw = 1;
@@ -388,7 +388,7 @@ out:
 /* fold_go, when some pieces can stay. -> 0 done, 1: it has to be the whole table, -1. *sp is closed on 0. first, tail: the history that stays, from this entry of the log on */
 static int parts_fold(const char *path, W5Many **sp, const W5Write *given, uint32_t first, int tail, const WJBuf *scopes, const VHead *head, uint8_t pct, char *err, size_t errlen) {
     W5Many *s = *sp;
-    if (given->cluster_by || given->safe || w5_name_from || vt_plain(path) || head->stamped || !s->gseg || s->ngroups != 1 || s->gn[0] < 2 || sf_is(s)) return 1;
+    if (given->cluster_by || given->safe || w5_name_from || vt_plain(path) || hdr_in_set(head) || !s->gseg || s->ngroups != 1 || s->gn[0] < 2 || sf_is(s)) return 1;
     uint8_t *one; uint64_t *view, *live, *ids = NULL;
     IdMap m; memset(&m, 0, sizeof m);
     Files f = {0};

@@ -7,8 +7,7 @@ typedef int vvl_parser_part_of_vcol_c;
 #else
 #include "lookups.h"
 
-#define VVL_HEAD_LEN 144u
-#define VVL_DIR_LEN 32u
+#define VVL_DIR_LEN PLK_DIR_LEN
 #define VVL_REC_HEAD 32u
 #define VVL_ITEM_HEAD 24u
 #define VVL_MOST (4ull << 30)
@@ -22,7 +21,6 @@ static const uint32_t vvl_width_of[VVL_SECTIONS] = {24, 0, sizeof(VvlBranch), si
 static inline uint32_t vvl_row_width(uint32_t sec, uint32_t w) { return sec == VVL_SEC_SLOTS ? 1u << w : vvl_width_of[sec]; }
 
 /* ---- the fields of every row for a big endian machine, as in the other parser */
-static const int8_t vvl_f_head[] = {-48, 8, 8, 8, 8, 8, 8, -32, 4, 1, 1, 2, 4, 4, 0};
 static const int8_t vvl_f_versions[] = {8, 8, 8, 8, 8, 8, 8, 4, 4, 8, 8, 4, 4, 4, 4, 8, 8, 0};
 static const int8_t vvl_f_branches[] = {4, 4, 8, 8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 8, 0};
 static const int8_t vvl_f_labels[] = {8, 8, 4, 4, 8, 8, 0};
@@ -98,24 +96,17 @@ int vvl_name_ok(const char *s, size_t n) {
     }
     return !digits;
 }
-static int vvl_sniff(const uint8_t *p) {                              /* 32 bytes. 1, 0, -1: of a later version */
-    static const char magic[16] = VVL_MAGIC;
-    if (memcmp(p, magic, 16) || p[16] != 'v' || p[21] != '.' || p[26] != '.') return 0;
-    for (int k = 1; k < 16; k++) if (k != 5 && k != 10 && (p[16 + k] < '0' || p[16 + k] > '9')) return 0;
-    const int major = (p[17] - '0') * 1000 + (p[18] - '0') * 100 + (p[19] - '0') * 10 + (p[20] - '0');
-    return major == 1 ? 1 : major > 1 ? -1 : 0;
-}
 int vvl_detect(const char *path, char *err, size_t errlen) {
     VU_ERR;
-    uint8_t b[32];
+    uint8_t b[56];
     V9Stat st;
     int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY), rc = 0;
     if (fd < 0) return VU_SYS(path);
     if (v9_fstat(fd, &st)) rc = VU_SYS(path);
-    else if (V9_ISREG(st.st_mode) && (uint64_t)st.st_size >= VVL_HEAD_LEN) {
+    else if (V9_ISREG(st.st_mode) && (uint64_t)st.st_size >= PLK_OLD_HEAD) {
         errno = 0;
         if (fec_read_all(fd, b, sizeof b, 0)) rc = errno ? VU_SYS(path) : 0;
-        else if ((rc = vvl_sniff(b)) < 0) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a version lookup file of version %.16s: a later program wrote it", path, (const char *)b + 16);
+        else if ((rc = lku_sniff(b, sizeof b, VCOL_SORT_VERSIONS)) < 0) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a version lookup file of a later version: a later program wrote it", path);
     }
     v9_close_fd(fd);
     return rc;
@@ -411,7 +402,11 @@ static int vvl_read_log(Vvl *p, const uint8_t *b, uint64_t n, char *err, size_t 
         if (!r || e == UINT64_MAX || e > n - at - r) break;
         const uint64_t state = pgen_get64(b + at + 8);
         if (state != s->head.state + 1) { rc = VVL_BAD("%s: log record at %llu has state %llu after %llu", p->path, VVL_U(p->log_at + at), VVL_U(state), VVL_U(s->head.state)); break; }
-        if ((rc = vvl_apply(s, b + at + VVL_REC_HEAD, r - VVL_REC_HEAD, 0, &files, err, errlen))) break;
+        {
+            uint64_t up = r - VVL_REC_HEAD; uint8_t *own = s->head.old ? lku_log_up(b + at + VVL_REC_HEAD, up, VVL_SEC_FILES, &up) : NULL;
+            rc = vvl_apply(s, own ? own : b + at + VVL_REC_HEAD, up, 0, &files, err, errlen); free(own);
+            if (rc) break;
+        }
         s->head.state = state; s->head.time = (int64_t)pgen_get64(b + at + 16);
         s->crc = plk_g32(b + at + 4);
         s->records++;
@@ -446,45 +441,37 @@ static int vvl_load(Vvl *p, char *err, size_t errlen) {
     if (!V9_ISREG(st.st_mode)) return vu_fail(err, errlen, VU_E_ARG, "%s: not a file", p->path);
     const uint64_t size = (uint64_t)st.st_size;
     p->dev = (uint64_t)st.st_dev; p->ino = (uint64_t)st.st_ino;
-    if (size < VVL_HEAD_LEN) return VVL_BAD("%s: too short for a version lookup file", p->path);
+    if (size < PLK_OLD_HEAD) return VVL_BAD("%s: too short for a version lookup file", p->path);
     if (size > VVL_MOST) return vu_fail(err, errlen, VU_E_LIMIT, "%s: %llu bytes are too many for a version lookup file", p->path, VVL_U(size));
     f = (uint8_t *)malloc((size_t)size);
     if (!f) return vu_fail(err, errlen, VU_E_FULL, "%s: out of memory", p->path);
     errno = 0;
     int rc = VU_OK;
     if (fec_read_all(p->fd, f, size, 0)) { rc = errno ? VU_SYS(p->path) : vu_fail(err, errlen, VU_E_CONFLICT, "%s: it got shorter while it was read", p->path); goto out; }
-    const int v = vvl_sniff(f);
-    if (v < 0) { rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a version lookup file of version %.16s: a later program wrote it", p->path, (const char *)f + 16); goto out; }
+    const int v = lku_sniff(f, size, VCOL_SORT_VERSIONS);
+    if (v < 0) { rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a version lookup file of a later version: a later program wrote it", p->path); goto out; }
     if (!v) { rc = VVL_BAD("%s: no version lookup file (*.ver.lku)", p->path); goto out; }
-    memcpy(&s->head, f, VVL_HEAD_LEN);
-    plk_swap(vvl_f_head, (uint8_t *)&s->head, 1, VVL_HEAD_LEN);
     VvlHead *h = &s->head;
+    { const char *no = lku_head_get(f, size, h); if (no) { rc = VVL_BAD("%s: %s", p->path, no); goto out; } }
     if (h->ecc != 0 && h->ecc != 20 && h->ecc != 50 && h->ecc != 80) { rc = VVL_BAD("%s: ECC level %u (only 0, 20, 50, 80)", p->path, h->ecc); goto out; }
     if (!h->sections || h->sections > VVL_SECTIONS - 1) { rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: %u sections, this program knows %u", p->path, h->sections, VVL_SECTIONS - 1); goto out; }
-    const uint64_t dir_end = VVL_HEAD_LEN + (uint64_t)h->sections * VVL_DIR_LEN;
+    const uint64_t dir_end = lku_dir_at(h) + (uint64_t)h->sections * VVL_DIR_LEN;
     if (h->base_len < dir_end || h->base_len % 8 || h->base_len > size) { rc = VVL_BAD("%s: the length of its base does not fit the file", p->path); goto out; }
     const uint64_t ecc = plk_ecc_size(h->base_len, h->ecc);
     if (ecc == UINT64_MAX || ecc > size - h->base_len) { rc = VVL_BAD("%s: it was cut off: the ECC of its base is not whole", p->path); goto out; }
     p->log_at = h->base_len + ecc;
-    {
-        static const uint8_t zero[32];
-        uint8_t d[32];
-        Sha sh;
-        sha_init_big(&sh);
-        sha_update(&sh, f, 96); sha_update(&sh, zero, 32); sha_update(&sh, f + 128, h->base_len - 128);
-        sha_final(&sh, d);
-        if (!SUMS_OFF && memcmp(d, f + 96, 32)) { rc = VVL_BAD("%s: its base is damaged (its SHA-256 is wrong)%s", p->path, h->ecc ? ": recovery can mend it from its ECC" : ""); goto out; }
-    }
+    if (!lku_base_ok(f, h)) { rc = VVL_BAD("%s: its base is damaged (its SHA-256 is wrong)%s", p->path, h->ecc ? ": recovery can mend it from its ECC" : ""); goto out; }
     if (h->width > 3) { rc = VVL_BAD("%s: a file index of width code %u (only 0 .. 3)", p->path, h->width); goto out; }
     uint64_t at = VVL_UP8(dir_end);
     uint32_t last = 0;
     for (uint32_t k = 0; k < h->sections; k++) {
         PlkDir d;
-        memcpy(&d, f + VVL_HEAD_LEN + (uint64_t)k * VVL_DIR_LEN, sizeof d);
+        memcpy(&d, f + lku_dir_at(h) + (uint64_t)k * VVL_DIR_LEN, sizeof d);
         plk_swap(plk_f_dir, (uint8_t *)&d, 1, VVL_DIR_LEN);
         if (d.section <= last || d.section >= VVL_SECTIONS) { rc = vu_fail(err, errlen, d.section >= VVL_SECTIONS ? VU_E_UNSUPPORTED : VU_E_CORRUPT, "%s: section %u is not known, or does not stand in order", p->path, d.section); goto out; }
         last = d.section;
-        const uint32_t w = vvl_row_width(d.section, h->width);
+        const int up = h->old && d.section == VVL_SEC_FILES;
+        const uint32_t w = up ? PLK_OLD_FILE : vvl_row_width(d.section, h->width);
         if (d.row_bytes != w || d.off != at || !plk_in(d.off, d.len, h->base_len) || d.len % w || d.rows != d.len / w || VVL_UP8(d.off + d.len) > h->base_len)
             { rc = VVL_BAD("%s: section %s is not where, or not as long as, its entry says", p->path, vvl_names[d.section]); goto out; }
         at = VVL_UP8(d.off + d.len);
@@ -492,8 +479,9 @@ static int vvl_load(Vvl *p, char *err, size_t errlen) {
         if (!d.len) continue;
         PlkSec *t = &s->sec[d.section];
         t->p = f + d.off; t->bytes = d.len; t->rows = d.rows;
-        plk_own(t, 0);
-        plk_swap(vvl_fields(d.section, h->width), t->p, t->rows, w);
+        if (up) { t->bytes = t->cap = d.rows * sizeof(PlkFile); t->p = (uint8_t *)box_xmalloc((size_t)t->bytes); t->own = 1; lku_files_up(t->p, f + d.off, d.rows); }
+        else plk_own(t, 0);
+        plk_swap(vvl_fields(d.section, h->width), t->p, t->rows, vvl_row_width(d.section, h->width));
     }
     if (at != h->base_len) { rc = VVL_BAD("%s: its base is longer than its sections", p->path); goto out; }
     char e[400];
@@ -621,9 +609,7 @@ int vvl_counts_verify(const Vvl *p, char *err, size_t errlen) {
 static int vvl_base_bytes(const VvlBase *b, uint8_t **out, uint64_t *len, char *err, size_t errlen) {
     VvlState s;
     memset(&s, 0, sizeof s);
-    memcpy(s.head.magic, VVL_MAGIC, sizeof VVL_MAGIC - 1);
-    memcpy(s.head.version, VVL_VERSION, 16);
-    memcpy(s.head.family, b->family, 16);
+    memcpy(s.head.family, b->family, 16); memcpy(s.head.uid, b->uid, VCOL_UID_LEN);
     s.head.state = b->state ? b->state : 1;
     s.head.time = b->time ? b->time : vu_now_ms();
     s.head.next_version = b->next_version; s.head.most_diffs = b->most_diffs; s.head.most_percent = b->most_percent;
@@ -641,7 +627,7 @@ static int vvl_base_bytes(const VvlBase *b, uint8_t **out, uint64_t *len, char *
     if (!rc) {
         vvl_count_put(&s, NULL);                                      /* on a copy of the rows: those of b stay */
         PlkDir dir[VVL_SECTIONS];
-        uint64_t at = VVL_UP8(VVL_HEAD_LEN + (uint64_t)(VVL_SECTIONS - 1) * VVL_DIR_LEN);
+        uint64_t at = PLK_OFF_DIR + (uint64_t)(VVL_SECTIONS - 1) * VVL_DIR_LEN;
         for (uint32_t k = 1; k < VVL_SECTIONS; k++) {
             dir[k].section = k; dir[k].row_bytes = vvl_row_width(k, s.head.width);
             dir[k].off = at; dir[k].len = s.sec[k].bytes; dir[k].rows = s.sec[k].rows;
@@ -650,17 +636,13 @@ static int vvl_base_bytes(const VvlBase *b, uint8_t **out, uint64_t *len, char *
         s.head.base_len = at;
         uint8_t *o = (uint8_t *)box_xcalloc((size_t)at);
         for (uint32_t k = 1; k < VVL_SECTIONS; k++) {
-            uint8_t *d = o + VVL_HEAD_LEN + (uint64_t)(k - 1) * VVL_DIR_LEN;
+            uint8_t *d = o + PLK_OFF_DIR + (uint64_t)(k - 1) * VVL_DIR_LEN;
             if (dir[k].len) memcpy(o + dir[k].off, s.sec[k].p, (size_t)dir[k].len);
             plk_swap(vvl_fields(k, s.head.width), o + dir[k].off, dir[k].rows, dir[k].row_bytes);
             memcpy(d, &dir[k], VVL_DIR_LEN);
             plk_swap(plk_f_dir, d, 1, VVL_DIR_LEN);
         }
-        memcpy(o, &s.head, VVL_HEAD_LEN);
-        plk_swap(vvl_f_head, o, 1, VVL_HEAD_LEN);
-        memset(o + 96, 0, 32);
-        v9_sha256(o, at, o + 96);
-        *out = o; *len = at;
+        if (lku_head_put(o, &s.head, VCOL_SORT_VERSIONS)) { free(o); rc = vu_fail(err, errlen, VU_E_IO, "no random bytes for a uid"); } else { *out = o; *len = at; }
     }
     vvl_state_free(&s);
     free(keep);
@@ -668,13 +650,12 @@ static int vvl_base_bytes(const VvlBase *b, uint8_t **out, uint64_t *len, char *
 }
 int vvl_write(const char *path, const VvlBase *b, char *err, size_t errlen) {
     VU_ERR;
-    V9Stat st;
+    V9Stat st; VvlBase own;
     if (b->ecc != 0 && b->ecc != 20 && b->ecc != 50 && b->ecc != 80) return vu_fail(err, errlen, VU_E_ARG, "ECC level %u: only 0, 20, 50, 80", b->ecc);
     if (!v9_stat(path, &st)) {                                        /* only one of the same family is replaced */
-        uint8_t hb[VVL_HEAD_LEN];
-        int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
-        const int ok = fd >= 0 && !fec_read_all(fd, hb, sizeof hb, 0) && vvl_sniff(hb) == 1 && !memcmp(hb + 32, b->family, 16);
-        if (fd >= 0) v9_close_fd(fd);
+        VvlHead was;
+        const int ok = lku_peek(path, VCOL_SORT_VERSIONS, &was) && !memcmp(was.family, b->family, 16);
+        if (ok && lku_zero(b->uid, 0, VCOL_UID_LEN)) { own = *b; memcpy(own.uid, was.uid, VCOL_UID_LEN); b = &own; }
         if (!ok) return vu_fail(err, errlen, VU_E_EXISTS, "%s: there is a file of that name that is no lookup file of this family", path);
     }
     uint8_t *base = NULL;
@@ -706,7 +687,7 @@ int vvl_rewrite(Vvl *p, char *err, size_t errlen) {
     const VvlState *s = &p->st;
     VvlBase b;
     memset(&b, 0, sizeof b);
-    memcpy(b.family, s->head.family, 16);
+    memcpy(b.family, s->head.family, 16); memcpy(b.uid, s->head.uid, VCOL_UID_LEN);
     b.state = s->head.state; b.next_version = s->head.next_version; b.most_diffs = s->head.most_diffs; b.most_percent = s->head.most_percent; b.ecc = s->head.ecc;
     b.files = vvl_files(p, &b.nfiles); b.versions = vvl_versions(p, &b.nversions); b.branches = vvl_branches(p, &b.nbranches); b.labels = vvl_labels(p, &b.nlabels);
     b.changes = vvl_changes(p, &b.nchanges); b.texts = s->sec[VVL_SEC_TEXTS].p; b.ntexts = s->sec[VVL_SEC_TEXTS].bytes;
@@ -751,6 +732,15 @@ int vvl_commit(Vvl *p, PlkLog *l, char *err, size_t errlen) {
     rc = vvl_apply(&t, l->p, l->n, 1, &files, err, errlen);
     if (!rc && files) vvl_slots_make(&t);
     if (!rc && !(rc = vvl_check(&t, 0, err, errlen))) vvl_count_put(&t, l);      /* one commit can move several branches away from their primes */
+    if (p->st.head.old) {                                             /* the change goes into a new base in the form of today, in one step */
+        plk_log_free(l);
+        if (rc) { vvl_state_free(&t); return rc; }
+        t.head.state = p->st.head.state + 1; t.head.time = vu_now_ms();
+        vvl_state_free(&p->st);
+        p->st = t;
+        if ((rc = vvl_rewrite(p, err, errlen)) && p->fd >= 0) { char e2[300]; vvl_state_free(&p->st); if (vvl_load(p, e2, sizeof e2)) p->writer = 0; }      /* as it stands on the disk */
+        return rc;
+    }
     const uint64_t total = VVL_REC_HEAD + l->n, e = rc ? 0 : plk_ecc_size(total, t.head.ecc);
     if (!rc && e == UINT64_MAX) rc = vu_fail(err, errlen, VU_E_LIMIT, "%s: one change too large for its ECC", p->path);
     uint8_t *rec = NULL;
@@ -781,7 +771,8 @@ int vvl_commit(Vvl *p, PlkLog *l, char *err, size_t errlen) {
     return VU_OK;
 }
 
-#undef VVL_HEAD_LEN
+#undef PLK_DIR_LEN
+#undef PLK_ITEM_HEAD
 #undef VVL_DIR_LEN
 #undef VVL_REC_HEAD
 #undef VVL_ITEM_HEAD

@@ -38,7 +38,7 @@ static void hdr_digest(const uint8_t *h, uint64_t n, uint8_t out[32]) {
     sha_final(&s, out);
 }
 /* The key hash of partition files and versions (SPEC of the lookup files, 01 section 6): what the file is, not what it may do or how long it is. n as u64 follows. root: the id of a database file, or NULL.
- * salt 0: the salt counts as zero */
+ * salt 0: the salt, or the uid, counts as zero */
 static void hdr_key_hash(const uint8_t *h, uint64_t n, const uint8_t root[16], int salt, uint8_t out[32]) {
     uint8_t b[VCOL_HDR_SIDE], len[8];
     const uint32_t at = vcol_hdr_at(h);
@@ -46,6 +46,7 @@ static void hdr_key_hash(const uint8_t *h, uint64_t n, const uint8_t root[16], i
     b[VCOL_OFF_STATE] &= (uint8_t)~(VCOL_S_GROWS | VCOL_S_NO_INNER); b[VCOL_OFF_MAY] = 0;
     memset(b + VCOL_OFF_TYPES, 0, VCOL_HDR_PREFIX_LEN - VCOL_OFF_TYPES);
     if (!salt && vcol_hdr_stamped(h)) memset(b + VCOL_OFF_SALT, 0, VCOL_SALT_LEN);
+    if (!salt && vcol_hdr_ident(h)) memset(b + VCOL_OFF_UID, 0, VCOL_UID_LEN);
     Sha s;
     sha_init_big(&s);
     sha_update(&s, b, at);
@@ -63,7 +64,7 @@ static const char *hdr_ident_wrong(const uint8_t *h) {
     if (!vcol_hdr_ident(h)) return NULL;
     uint8_t is = 0, rest = 0;
     for (int k = 0; k < VCOL_UID_LEN; k++) is |= h[VCOL_OFF_UID + k];
-    for (int k = VCOL_OFF_PLACE; k < VCOL_HDR_BLOCK; k++) rest |= h[k];
+    for (int k = VCOL_OFF_PLACE + (vcol_hdr_placed(h) ? VCOL_PART_ID_LEN : 0); k < VCOL_HDR_BLOCK; k++) rest |= h[k];      /* the id itself: hdr_id_ok */
     if (vcol_hdr_beside(h)) {
         uint8_t of = 0;
         for (int k = 0; k < VCOL_UID_LEN; k++) of |= h[VCOL_OFF_OF + k];
@@ -119,6 +120,10 @@ static int hdr_types_in(const uint8_t *a, const uint8_t *b) { for (int k = 0; k 
  * is one. ident: it has one; its uid is made when these are zeros. fresh: the settings of the writer say what may be done with it */
 typedef struct { uint8_t flags, state, may; int stamped; uint8_t stamp[VCOL_STAMP_LEN]; int ident, fresh; uint8_t uid[VCOL_UID_LEN]; int history; uint8_t hist[VCOL_HDR_PREFIX_LEN], of[VCOL_UID_LEN]; } VHead;      /* history: hist holds a prefix whose own fields are kept */
 static const VHead hdr_plain = {.may = VCOL_MAY_ALL}, hdr_whole = {.may = VCOL_MAY_ALL, .ident = 1, .fresh = 1};      /* whole: a new file, not a part of one */
+/* a file of a set, or a version: stamp + VCOL_SALT_LEN is its id. stamped: in the older form, with a salt before it */
+static inline int hdr_in_set(const VHead *k) { return !k->history && (k->flags & VCOL_F_PARTITION || k->state & VCOL_S_VERSION); }
+/* the head of a new file of a set, or of a new version */
+static VHead hdr_set_new(uint8_t flags, uint8_t state, const uint8_t id[VCOL_PART_ID_LEN]) { VHead k = {.flags = flags, .state = state, .may = VCOL_MAY_ALL, .ident = 1}; memcpy(k.stamp + VCOL_SALT_LEN, id, VCOL_PART_ID_LEN); return k; }
 /* the fields that only a history has, from one prefix into another */
 static void hdr_history_copy(uint8_t *h, const uint8_t *from) {
     memcpy(h + VCOL_OFF_SORT, from + VCOL_OFF_SORT, VCOL_OFF_SIZE - VCOL_OFF_SORT);
@@ -143,8 +148,11 @@ static uint32_t hdr_new(uint8_t *h, const VHead *k) {
     h[VCOL_OFF_STATE] = (uint8_t)(VCOL_S_NEW | (k->state & (VCOL_S_VERSION | VCOL_S_DIFF | VCOL_S_NO_INNER)));
     h[VCOL_OFF_MAY] = k->may;
     if (k->history) { h[VCOL_OFF_STATE] |= VCOL_S_GROWS; hdr_history_copy(h, k->hist); }
-    if (vcol_hdr_stamped(h)) memcpy(h + VCOL_OFF_SALT, k->stamp, VCOL_STAMP_LEN);
-    else if (k->ident) { h[VCOL_OFF_STATE] |= VCOL_S_IDENT; memcpy(h + VCOL_OFF_UID, k->uid, VCOL_UID_LEN); if (k->history) memcpy(h + VCOL_OFF_OF, k->of, VCOL_UID_LEN); }      /* sets and families of versions still have salt and id */
+    if (k->ident) {
+        h[VCOL_OFF_STATE] |= VCOL_S_IDENT; memcpy(h + VCOL_OFF_UID, k->uid, VCOL_UID_LEN);
+        if (k->history) memcpy(h + VCOL_OFF_OF, k->of, VCOL_UID_LEN);
+        if (vcol_hdr_placed(h)) memcpy(h + VCOL_OFF_PLACE, k->stamp + VCOL_SALT_LEN, VCOL_PART_ID_LEN);
+    } else if (vcol_hdr_stamped(h)) memcpy(h + VCOL_OFF_SALT, k->stamp, VCOL_STAMP_LEN);      /* a file from before: it keeps its form */
     return vcol_hdr_at(h);
 }
 /* no repair bytes: the rule for the size holds all the same */
@@ -251,7 +259,8 @@ static int hdr_head_fd(int fd, VHead *o) {
     o->stamped = vcol_hdr_stamped(h); o->ident = vcol_hdr_ident(h);
     memset(o->of, 0, VCOL_UID_LEN); if (o->ident && o->history) memcpy(o->of, h + VCOL_OFF_OF, VCOL_UID_LEN);
     if (o->ident) memcpy(o->uid, h + VCOL_OFF_UID, VCOL_UID_LEN); else memset(o->uid, 0, VCOL_UID_LEN);
-    if (o->stamped) memcpy(o->stamp, h + VCOL_OFF_SALT, VCOL_STAMP_LEN); else memset(o->stamp, 0, VCOL_STAMP_LEN);
+    memset(o->stamp, 0, VCOL_STAMP_LEN);
+    if (o->stamped) memcpy(o->stamp, h + VCOL_OFF_SALT, VCOL_STAMP_LEN); else if (vcol_hdr_placed(h)) memcpy(o->stamp + VCOL_SALT_LEN, h + VCOL_OFF_PLACE, VCOL_PART_ID_LEN);
     return 1;
 }
 static int hdr_head(const char *path, VHead *o) {

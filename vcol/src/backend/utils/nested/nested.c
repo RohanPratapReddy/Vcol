@@ -356,7 +356,7 @@ static int na_file(NsAll *a, const char *file, const char *place, uint32_t level
         if (use == 6) { Pkg *p = NULL; char *folder = NULL;
             if (!(r = pk_open(file, &p, err, sizeof err)) && !(r = pk_mount(file, &folder, NULL, err, sizeof err))) for (uint32_t k = 0; k < p->n && !r; k++) {
                 int member = 0;                                       /* a file of a set is no value by itself: it is looked at here, too */
-                if (p->e[k].kind == PK_DATA) { uint8_t h[HDR_READ]; uint64_t got = 0; char *q = vu_path(folder, p->e[k].name); memset(h, 0, sizeof h); if (!(r = ns_head(q, h, &got, err, sizeof err))) member = got == HDR_READ && vcol_hdr_stamped(h) && !(h[VCOL_OFF_STATE] & VCOL_S_VERSION); free(q); if (r) break; if (!member) na_name(a, p->e[k].name); }
+                if (p->e[k].kind == PK_DATA) { uint8_t h[HDR_READ]; uint64_t got = 0; char *q = vu_path(folder, p->e[k].name); memset(h, 0, sizeof h); if (!(r = ns_head(q, h, &got, err, sizeof err))) member = got == HDR_READ && vcol_hdr_prefix_ok(h) && vcol_hdr_placed(h) && !(h[VCOL_OFF_STATE] & VCOL_S_VERSION); free(q); if (r) break; if (!member) na_name(a, p->e[k].name); }
                 r = p->e[k].kind == PK_CONF || member ? pk_check_one(p, &p->e[k], folder, 0, err, sizeof err) : pk_digest(p, &p->e[k], -1, err, sizeof err);      /* what lies in a Config.vcol is no step of a place: it is looked at here */
             }
             if (folder) vfi_unmount(folder);

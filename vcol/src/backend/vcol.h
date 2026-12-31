@@ -17,8 +17,8 @@
  *   144..175  SHA-256 of the metadata        176..207  digest of the data (SPEC.md 19.2.1)
  *   208..255  start and size of the repair bytes of the header, of the metadata, of the data, u64 each. Start + size of the last one is always the size of the file
  * Of a file that grows (VCOL_S_GROWS), and of one whose structure is encrypted, 88..111 (56..111) and 144..207 are zero, and of the first also 208..255.
- *   256..319  in a partition file and in a version file: salt 32 | id 32. The salt can be changed without touching anything else, so no digest covers it
- *   256..383  in every other new file of data (51, VCOL_S_IDENT): uid 64 | zeros 64
+ *   256..319  in a partition file and in a version file from before 2026-12-31: salt 32 | id 32. No digest covers the salt
+ *   256..383  in every new file of data (51, VCOL_S_IDENT): uid 64 | id in a set of partitions or a family of versions 32, else zeros | zeros 32
  * Files beside the data (.qvcol, .dvcol, .vcol.hist; SPEC.md 19.2) have bytes 0..255 as well. 50 is 0, 52 is 0xFF; the types are the kinds of the objects, the rows the objects, the metadata their list. Behind
  *   256..511  own uid 64 | zeros 64 | uid of the data 64 | revision | milliseconds | start and size of the list | start and size of the contents | zeros 16. The digest covers bytes 0..511
  *   256..319  for data without a uid: id of the database 16 | revision | milliseconds | the places. The digest covers bytes 0..319
@@ -50,7 +50,7 @@
 #define VCOL_PART_ID_LEN   32
 #define VCOL_STAMP_LEN     (VCOL_SALT_LEN + VCOL_PART_ID_LEN)
 #define VCOL_HDR_FIRST     (VCOL_HDR_PREFIX_LEN + VCOL_STAMP_LEN)      /* one read of so many bytes has the prefix and the block behind it */
-/* A file with an identity (byte 51, bit 5) has 128 bytes there instead: a uid that it keeps for ever (utils/os/uid.c), then its place in a set or family (none yet: zeros), then zeros. */
+/* A file with an identity (byte 51, bit 5) has 128 bytes there instead: a uid that it keeps for ever (utils/os/uid.c), then its place in a set or family (32 bytes, form as at VCOL_OFF_PART_ID; else zeros), then zeros. */
 #define VCOL_OFF_UID       256
 #define VCOL_UID_LEN       64
 #define VCOL_OFF_PLACE     320
@@ -99,6 +99,12 @@
 #define VCOL_SORT_CONFIG   4                /* Config.vcol. Not read by this release, like the next two */
 #define VCOL_SORT_PACKAGE  5                /* NAME.pkg.vcol */
 #define VCOL_SORT_PART     6                /* a part of a package */
+#define VCOL_SORT_PARTS    7                /* *.ptn.lku */
+#define VCOL_SORT_VERSIONS 8                /* *.ver.lku */
+#define VCOL_SORT_ARCHIVE  9                /* NAME.avcol: what people say about an archive (utils/notes), a list of objects as in a .dvcol */
+#define VCOL_SORT_BRANCHES 10               /* NAME.vvcol: about versions and branches, the same */
+#define VCOL_SORT_FILES    11               /* NAME.fvcol: about a file system, the same */
+#define VCOL_SORT_LOG      12               /* NAME.vcol.log: what was done with one file, and what went wrong (utils/filelog) */
 #define VCOL_HIST_WIDTH    54               /* bytes of the index: 1, 2, 4, 8 */
 #define VCOL_HIST_USE      55               /* of what: 0 dataset, 1 database, 2 versions, 3 file system, 4 archive, 5 partition set */
 #define VCOL_HIST_MOST     56               /* most entries, 0: 2^64 */
@@ -165,25 +171,32 @@ static inline const char *vcol_hdr_wrong(const uint8_t *p) {
     if (p[VCOL_OFF_SORT] == VCOL_SORT_CONFIG) return "this file holds what belongs to the data of its folder (Config.vcol), not data: vcol config shows it";
     if (p[VCOL_OFF_SORT] == VCOL_SORT_PACKAGE) return "this is a package (.pkg.vcol): vcol pkg list shows what is in it";
     if (p[VCOL_OFF_SORT] == VCOL_SORT_PART) return "this is a part of a package: vcol pkg list shows what is in it, when all parts are in one folder";
+    if (p[VCOL_OFF_SORT] >= VCOL_SORT_ARCHIVE && p[VCOL_OFF_SORT] <= VCOL_SORT_FILES) return "this file holds descriptions (.avcol, .vvcol, .fvcol), not data: open the .vcol beside it";
+    if (p[VCOL_OFF_SORT] == VCOL_SORT_LOG) return "this file is the log of a file (*.vcol.log), not data: open the .vcol beside it";
+    if (p[VCOL_OFF_SORT] == VCOL_SORT_PARTS) return "this file is the lookup table of a set of partition files (*.ptn.lku), not data";
+    if (p[VCOL_OFF_SORT] == VCOL_SORT_VERSIONS) return "this file is the lookup table of versions (*.ver.lku), not data: open the .vcol beside it";
     if (vcol_hdr_history(p)) return f == VCOL_F_DB && (s & ~VCOL_S_IDENT) == (VCOL_S_NEW | VCOL_S_GROWS) && (p[54] == 1 || p[54] == 2 || p[54] == 4 || p[54] == 8) && p[55] <= 5 ? NULL : "bad header of a history";
     if (!(s & VCOL_S_NEW) || s >> 6 || p[53] || p[54] || p[55]) return "bad header";
-    if ((f & VCOL_F_ENC) == 2 || (s & VCOL_S_IDENT && (f & VCOL_F_PARTITION || s & VCOL_S_VERSION))) return "the file is of a kind that this release does not know";
+    if ((f & VCOL_F_ENC) == 2) return "the file is of a kind that this release does not know";
     if ((f & (VCOL_F_ARCHIVE | VCOL_F_FS) && !(f & VCOL_F_DB)) || (f & VCOL_F_ARCHIVE && f & VCOL_F_FS) || (s & VCOL_S_DIFF && !(s & VCOL_S_VERSION)) || (f & VCOL_F_PARTITION && s & VCOL_S_VERSION) || (f & VCOL_F_LOG && f & (VCOL_F_DB | VCOL_F_PARTITION))) return "bad header: flags that do not go together";
     return NULL;
 }
 static inline int vcol_hdr_prefix_ok(const uint8_t *p) { return !vcol_hdr_wrong(p); }
 /* p: 56 bytes. Is this a file with a list of objects, of this sort: PROGRAMS or DATASET? */
 static inline int vcol_hdr_objects(const uint8_t *p, int sort) {
-    return vcol_hdr_magic_ok(p) && vcol_hdr_version_ok(p + VCOL_HDR_MAGIC_LEN) && !p[VCOL_OFF_FLAGS] && (p[VCOL_OFF_STATE] == VCOL_S_NEW || (p[VCOL_OFF_STATE] == (VCOL_S_NEW | VCOL_S_IDENT) && (sort == VCOL_SORT_PROGRAMS || sort == VCOL_SORT_DATASET))) && p[VCOL_OFF_MAY] == VCOL_MAY_ALL && p[VCOL_OFF_SORT] == sort && !p[54] && !p[55];
+    return vcol_hdr_magic_ok(p) && vcol_hdr_version_ok(p + VCOL_HDR_MAGIC_LEN) && !p[VCOL_OFF_FLAGS] && (p[VCOL_OFF_STATE] == VCOL_S_NEW || (p[VCOL_OFF_STATE] == (VCOL_S_NEW | VCOL_S_IDENT) && (sort == VCOL_SORT_PROGRAMS || sort == VCOL_SORT_DATASET || (sort >= VCOL_SORT_ARCHIVE && sort <= VCOL_SORT_FILES)))) && p[VCOL_OFF_MAY] == VCOL_MAY_ALL && p[VCOL_OFF_SORT] == sort && !p[54] && !p[55];
 }
 static inline int vcol_hdr_programs(const uint8_t *p) { return vcol_hdr_objects(p, VCOL_SORT_PROGRAMS); }
 static inline int vcol_hdr_packed(const uint8_t *p) { return vcol_hdr_objects(p, VCOL_SORT_PACKAGE) || vcol_hdr_objects(p, VCOL_SORT_PART); }      /* a package, or a part of one */
-static inline int vcol_hdr_listed(const uint8_t *p) { return vcol_hdr_programs(p) || vcol_hdr_objects(p, VCOL_SORT_DATASET) || vcol_hdr_packed(p); }
+static inline int vcol_hdr_listed(const uint8_t *p) { return vcol_hdr_programs(p) || vcol_hdr_objects(p, VCOL_SORT_DATASET) || vcol_hdr_objects(p, VCOL_SORT_ARCHIVE) || vcol_hdr_objects(p, VCOL_SORT_BRANCHES) || vcol_hdr_objects(p, VCOL_SORT_FILES) || vcol_hdr_packed(p); }
 /* p: a prefix that is right. Do salt and id stand behind it, or an identity? */
 static inline int vcol_hdr_ident(const uint8_t *p) { return (p[VCOL_OFF_STATE] & VCOL_S_IDENT) != 0; }
 static inline int vcol_hdr_stamped(const uint8_t *p) { return !vcol_hdr_ident(p) && (p[VCOL_OFF_FLAGS] & VCOL_F_PARTITION || p[VCOL_OFF_STATE] & VCOL_S_VERSION); }
 /* a file about the data beside it */
-static inline int vcol_hdr_beside(const uint8_t *p) { return p[VCOL_OFF_SORT] >= VCOL_SORT_PROGRAMS && p[VCOL_OFF_SORT] <= VCOL_SORT_DATASET; }
+static inline int vcol_hdr_beside(const uint8_t *p) { return (p[VCOL_OFF_SORT] >= VCOL_SORT_PROGRAMS && p[VCOL_OFF_SORT] <= VCOL_SORT_DATASET) || (p[VCOL_OFF_SORT] >= VCOL_SORT_PARTS && p[VCOL_OFF_SORT] <= VCOL_SORT_LOG); }
+/* a file of a set of partitions, or a version: it has an id of 32 bytes, at vcol_hdr_id_at */
+static inline int vcol_hdr_placed(const uint8_t *p) { return !p[VCOL_OFF_SORT] && (p[VCOL_OFF_FLAGS] & VCOL_F_PARTITION || p[VCOL_OFF_STATE] & VCOL_S_VERSION); }
+static inline uint32_t vcol_hdr_id_at(const uint8_t *p) { return vcol_hdr_ident(p) ? VCOL_OFF_PLACE : VCOL_OFF_PART_ID; }
 /* bytes between the prefix and what follows */
 static inline uint32_t vcol_hdr_more(const uint8_t *p) { return vcol_hdr_ident(p) ? vcol_hdr_beside(p) ? VCOL_SIDE_LEN : VCOL_IDENT_LEN : vcol_hdr_stamped(p) ? VCOL_STAMP_LEN : 0; }
 /* where the header of the image begins: B */

@@ -1003,6 +1003,27 @@ def tools(d):                            # seals, keys, sets, folders as one tab
     Use(p, "graphs", "g.vcol")("out", to="g2.graphml")
     assert os.path.exists(at("g2.graphml"))
     assert Use(p, "addons")("list") is not None
+    # which file it is, what is said about it, its log
+    x = Use(p, "identity", "a.vcol")
+    u = x("show")
+    assert len(u["uid"]) == 128 and u["kind"] == "data" and u["path"] == "a.vcol", u
+    shutil.copy(at("a.vcol"), at("twin.vcol"))
+    y = Use(p, "identity", "twin.vcol")
+    assert y("show")["uid"] == u["uid"] and y("new")["uid"] != u["uid"] and x("show")["uid"] == u["uid"]
+    os.mkdir(at("paper"))
+    put(at("paper/one.txt"), b"one")
+    Use(p, "archive", "paper.vcol")("pack", to="paper")
+    n = Use(p, "descriptions", "paper.vcol")
+    refused(Use(p, "descriptions", "a.vcol"), "list", of="files")        # a table is no file system
+    assert n("list", of="archive")["objects"] == []
+    r = n("save", of="archive", revision=0, objects=[{"kind": "search", "name": "big ones", "text": {"title": "Big ones"}}])
+    assert r["revision"] == 1 and n("get", of="archive", number=r["numbers"][0])["text"] == {"title": "Big ones"}, r
+    refused(n, "save", of="archive", revision=0, objects=[{"kind": "search", "name": "late"}])
+    refused(n, "list", of="archive", path=at("a.vcol"))
+    assert n("drop", of="archive", revision=1, numbers=r["numbers"])["revision"] == 2
+    g = Use(p, "filelog", "a.vcol")
+    assert not g("state")["on"] and g("on")["on"] and g("list", **{"from": 0})["whole"]
+    assert not g("off")["on"] and not g("discard")["exists"]
     fails(-14, lambda: Use(p, "seal", "a.vcol")("melt"))
     assert not [n for n in os.listdir(at("")) if n.endswith((".tmp", ".new"))]
     s.end()

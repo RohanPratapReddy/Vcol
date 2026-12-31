@@ -9,7 +9,7 @@ Numbers are little-endian. "Refused" means that a reader does not use the file. 
 ## Diagram
 
 ```text
-| header 144 | directory | sections | repair bytes | log record | repair bytes | ..     NAME.ver.lku
+| 512 bytes | own 64 | directory | sections | repair bytes | log record | repair bytes | ..     NAME.ver.lku
 | complete version |  <-  | diff |  <-  | diff |                                        NAME.versions/
 ```
 
@@ -28,26 +28,23 @@ The lookup file lies in the [`Config.vcol`](../config-vcol.md) of the folder. On
 
 It has the same form as that of a [set of partitions](partition-sets.md): header, directory, sections, repair bytes, log. "None" is a number with all bits 1.
 
-### Header, 144 bytes
+### Header
+
+As in a [set of partitions](partition-sets.md#header), with 8 at 53 and these own fields:
 
 | offset | size | field | |
 |---|---|---|---|
-| 0 | 16 | `magic` | `vcol.ver.lku`, then 4 zero bytes |
-| 16 | 16 | `version` | `v0001.0000.00000` |
-| 32 | 16 | `family` | id of the family: random, the same in all its versions |
-| 48 | 8 | `state` | one more with every record |
-| 56 | 8 | `time` | time of it, ms since 1970 |
-| 64 | 8 | `base_len` | length of the base |
-| 72 | 8 | `next_version` | next version number; numbers are never given twice |
-| 80 | 8 | `most_diffs` | most diffs in a row |
-| 88 | 8 | `most_percent` | most bytes of diffs in a row, in percent of the complete file |
-| 96 | 32 | `sha` | SHA-256 of the base, these 32 bytes as zero |
-| 128 | 4 | `sections` | number of entries in the directory |
-| 132 | 1 | `width` | as in a set of partitions |
-| 133 | 1 | `h` | the hash table has 2^h slots |
-| 134 | 2 | `zero` | 0 |
-| 136 | 4 | `flags` | 0 |
-| 140 | 4 | `ecc` | level of the repair bytes: 0, 20, 50, 80 |
+| 512 | 16 | `family` | id of the family: random, the same in all its versions |
+| 528 | 8 | `next_version` | next version number; numbers are never given twice |
+| 536 | 8 | `most_diffs` | most diffs in a row |
+| 544 | 8 | `most_percent` | most bytes of diffs in a row, in percent of the complete file |
+| 552 | 4 | `sections` | number of entries in the directory |
+| 556 | 1+1+2 | `width`, `h` | as in a set of partitions; 0 |
+| 560 | 4 | `flags` | 0 |
+| 564 | 4 | `ecc` | level of the repair bytes: 0, 20, 50, 80 |
+| 568 | 8 | | 0 |
+
+An older one begins with `vcol.ver.lku` and a header of 144 bytes. It is read as before; the first change writes it anew in this form.
 
 ### Sections
 
@@ -55,7 +52,7 @@ It has the same form as that of a [set of partitions](partition-sets.md): header
 |---|---|---|
 | 1 | slots | 1, 2, 4 or 8 |
 | 2 | branches | 96 |
-| 3 | files | 168 |
+| 3 | files | 232 |
 | 4 | versions | 112 |
 | 5 | labels | 40 |
 | 6 | changes | 64 |
@@ -82,26 +79,27 @@ It has the same form as that of a [set of partitions](partition-sets.md): header
 
 Flags: 1 protected, 2 closed, 4 its working file is complete, 8 opened when none is named, 16 a stash, 32 removed. Versions that came by a merge count too.
 
-### Files, 168 bytes
+### Files, 232 bytes
 
 | offset | size | field | |
 |---|---|---|---|
 | 0 | 32 | `hash` | header hash: the digest of the header of the file ([Header](header.md#header)) |
-| 32 | 32 | `id` | bytes 288 .. 319 of a version file, below |
-| 64 | 8 | `size` | size of the file |
-| 72 | 8 | `end` | logical end: without signature and repair bytes |
-| 80 | 8 | `gen` | generation in its trailer; 0: one image alone |
-| 88 | 32 | `end_hash` | hash of its end |
-| 120 | 4 | `tail_crc` | CRC-32 of the 72 bytes before the logical end |
-| 124 | 4 | `flags` | below |
-| 128 | 8 | `state` | state of the family when it changed last |
-| 136 | 8 | `time` | time of that, ms since 1970 |
-| 144 | 8 | `name_off` | last known name in *texts*, relative to the folder; only a hint |
-| 152 | 4 | `name_len` | its length |
-| 156 | 4 | `tiles` | number of diffs that are laid over it directly |
-| 160 | 8 | `current` | flag 64: index of the file it is laid over, always a smaller one; flag 32: of the current file; else none |
+| 32 | 32 | `id` | id of a version file, below |
+| 64 | 64 | `uid` | which file it is; zeros: a file from before there were uids |
+| 128 | 8 | `size` | size of the file |
+| 136 | 8 | `end` | logical end: without signature and repair bytes |
+| 144 | 8 | `gen` | generation in its trailer; 0: one image alone |
+| 152 | 32 | `end_hash` | hash of its end |
+| 184 | 4 | `tail_crc` | CRC-32 of the 72 bytes before the logical end |
+| 188 | 4 | `flags` | below |
+| 192 | 8 | `state` | state of the family when it changed last |
+| 200 | 8 | `time` | time of that, ms since 1970 |
+| 208 | 8 | `name_off` | last known name in *texts*, relative to the folder; only a hint |
+| 216 | 4 | `name_len` | its length |
+| 220 | 4 | `tiles` | number of diffs that are laid over it directly |
+| 224 | 8 | `current` | flag 64: index of the file it is laid over, always a smaller one; flag 32: of the current file; else none |
 
-Flags: 1 container, 2 database file, 4 sealed, 8 removed, 32 a copy, 64 a diff, 128 a set of partitions, 256 an ordinary file without salt and id, 512 a working file.
+Flags: 1 container, 2 database file, 4 sealed, 8 removed, 32 a copy, 64 a diff, 128 a set of partitions, 256 an ordinary file without an id, 512 a working file.
 
 ### Versions, 112 bytes
 
@@ -156,17 +154,18 @@ Flags: 1 complete, 2 diff, 4 checkpoint, 8 removed, 16 keep, 32 merge.
 
 Optional: what a version changed.
 
-## The id of a diff, bytes 256 to 319
+## The id of a diff
 
-| offset | size | field |
+32 bytes at 320 of its header, behind its uid. In a file from before there were uids: at 288, behind a salt.
+
+| in the id | size | field |
 |---|---|---|
-| 256 | 32 | salt: random |
-| 288 | 8 | version number |
-| 296 | 16 | id of the family |
-| 312 | 1 | kind of the dataset: 1 table, 2 database, 3 set of partition files |
-| 313 | 1 | form of these 64 bytes: 1 |
-| 314 | 2 | 0 |
-| 316 | 4 | CRC-32 of bytes 288 .. 315 |
+| 0 | 8 | version number |
+| 8 | 16 | id of the family |
+| 24 | 1 | kind of the dataset: 1 table, 2 database, 3 set of partition files |
+| 25 | 1 | form of these bytes: 1 |
+| 26 | 2 | 0 |
+| 28 | 4 | CRC-32 of the 28 bytes before |
 
 A complete version is an ordinary copy without these bytes. Its record stands beside it, in `NAME.versions/<number>.about`.
 
@@ -178,7 +177,7 @@ An extension record of the file ([Metadata](metadata.md)), flags 0, in every dif
 |---:|---:|---|
 | 0 | 4 | `VER5` |
 | 4 | 4 | flags: 1 complete, 2 diff, 32 merge |
-| 8 | 8 | version number; 0 in a diff, where only the id at 288 has it |
+| 8 | 8 | version number; 0 in a diff, where only the id has it |
 | 16 | 8 | first parent; all bits 1: none |
 | 24 | 8 | second parent, of a merge; all bits 1: none |
 | 32 | 64 | diff: key of the file it is laid over; complete: 0 |

@@ -41,7 +41,7 @@ static char *vvr_lku_of(const char *path) {
 static void vvr_drop_file(const char *path) {                         /* a file of our own, that no row names, and what stands beside it */
     static const char *const more[] = {"", ".db", ".lease"};
     for (size_t k = 0; k < sizeof more / sizeof *more; k++) { char *x = vvr_cat(path, more[k], ""); v9_unlink(x); free(x); }
-    char *q = qv_path(path), *p = dv_path(path); v9_unlink(q); v9_unlink(p); free(q); free(p);
+    char *q = qv_path(path); v9_unlink(q); free(q); dv_unlink(path);
     tmp_beside(path);
 }
 static char *vvr_tmp(const Vvr *v, const char *kind) { char *a = vvr_cat(v->dir, v->sub, "/new"), *t = tmp_name(a, kind); free(a); return t; }
@@ -630,11 +630,8 @@ static int vvr_save(Vvr *v, const VvrSave *o, uint64_t *number, char *err, size_
         a.kind = v->kind;
         if ((!o->root && (rc = vvr_chain(v, parent, &a, err, errlen))) || (rc = vvd_chain_open(&o->content, 1, o->d, &c, err, errlen))) goto out;
         if (!full) {
-            uint8_t stamp[VCOL_STAMP_LEN];
-            uint64_t rows = 0;
-            for (uint32_t k = 0; k < c.st.n; k++) rows += c.st.t[k].rows;
-            if ((rc = vpt_salt_new(below.size, rows, c.st.n, stamp, err, errlen))) goto out;
-            vvl_id_put(&id, stamp + 32);
+            uint8_t stamp[VCOL_PART_ID_LEN];
+            vvl_id_put(&id, stamp);
             rc = vvd_make(&a, &c, tmp, stamp, &ver, o->force, &to, err, errlen);
             if (rc < 0) goto out;
             same = rc == VVD_NOTHING;
@@ -800,7 +797,7 @@ static int vvr_point(Vvr *v, uint32_t branch, uint64_t version, int lose, char *
         vvl_log_put(&r.l, VVL_SEC_BRANCHES, branch, &b, sizeof b);
         if (path) {
             PlkFile w = vvl_files(v->p, NULL)[b.work];
-            w.size = next.size; w.end = next.end; w.gen = next.gen; w.tail_crc = next.tail_crc; memcpy(w.hash, next.hash, 32); memcpy(w.end_hash, next.end_hash, 32);
+            w.size = next.size; w.end = next.end; w.gen = next.gen; w.tail_crc = next.tail_crc; memcpy(w.hash, next.hash, 32); memcpy(w.uid, next.uid, VCOL_UID_LEN); memcpy(w.end_hash, next.end_hash, 32);
             w.flags = (w.flags & ~3u) | (next.flags & 3u); w.state = vvl_head(v->p)->state + 1; w.time = vu_now_ms();
             vvl_log_put(&r.l, VVL_SEC_FILES, b.work, &w, sizeof w);
         }

@@ -101,6 +101,21 @@ public final class Workers {
     public static Object addon(String what, Map<String, ?> options) { return asked("addon", what, null, options); }
     /** Many files at the same time: "check", "verify", "digest" or "count"; paths, or path (a folder) with pattern. See porting/tools/connect/parts.h. It waits. */
     public static Object files(String what, Map<String, ?> options) { return asked("files", what, null, options); }
+    /** Which file it is, whatever it is called. what: "show", or "new": one of two copies made by hand becomes a file of its own. See utils/identity/identity.h. It waits. */
+    public static Object identity(String what, String path) { return beside("identity", what, path, Map.of()); }
+
+    /** What was done with a file and how that went. what: "on", "off", "state", "list" (limit, level, from, to), "flush" or "discard". See utils/filelog/filelog.h. It waits. */
+    public static Object filelog(String what, String path, Map<String, ?> options) { return beside("filelog", what, path, options); }
+
+    /** What people say about an archive, versions or a file system. what: "list" (of, check), "get" (number), "save" (revision, objects) or "drop" (revision, numbers). See utils/notes/notes.h. It waits. */
+    public static Object descriptions(String what, String path, Map<String, ?> options) { return beside("descriptions", what, path, options); }
+
+    private static Object beside(String op, String what, String path, Map<String, ?> options) {
+        Map<String, Object> o = new LinkedHashMap<>(options);
+        o.put("path", path);
+        return asked(op, what, null, o);
+    }
+
     private static Object asked(String op, String what, String path, Map<String, ?> options) {
         Map<String, Object> o = new LinkedHashMap<>(options);
         if (what != null) o.put("do", what);
@@ -137,7 +152,7 @@ public final class Workers {
         return start("history", o).join();
     }
     /** Tables cut into many files, by rows, by columns or both. path: the lookup file of the set, NAME.ptn.lku. what: "write" (table; rows or from; split, column_sets), "append", "update" (start),
-     *  "delete" (ids, or start and count), "read" (columns, ids or start and count), "export" (to), "where", "pack" (files: all their tables into one file of the set), "list", "create", "limits", "clean", "rotate" or "rebuild".
+     *  "delete" (ids, or start and count), "read" (columns, ids or start and count), "export" (to), "where", "pack" (files: all their tables into one file of the set), "list", "create", "limits", "clean" or "rebuild".
      *  Options and answers: utils/partitions/sets.h. It waits; start("partitions", ..) does not. */
     public static Object partitions(String what, String path, Map<String, ?> options) {
         Map<String, Object> o = new LinkedHashMap<>(options);

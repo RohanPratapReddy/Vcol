@@ -9,13 +9,13 @@ Numbers are little-endian. "Refused" means that a reader does not use the file. 
 ## Diagram
 
 ```text
-| header 144 | directory | sections | repair bytes | log record | repair bytes | log record | ..
-|<------------- base ------------->|
+| 512 bytes | own fields 64 | directory | sections | repair bytes | log record | repair bytes | log record | ..
+|<-------------------- base -------------------->|
 ```
 
 ## Order in the file
 
-A set of partitions is one lookup file `NAME.ptn.lku` and the files that hold the data. Every one of these is a complete `.vcol` file with salt and id in bytes 256 .. 319 ([Header](header.md)). The lookup file says which rows and columns stand in which file.
+A set of partitions is one lookup file `NAME.ptn.lku` and the files that hold the data. Every one of these is a complete `.vcol` file with a uid and an id in its header ([Header](header.md#header)). The lookup file says which rows and columns stand in which file.
 
 - Bytes on the disk are the structs in memory: every field stands at a multiple of its width, and no row has holes. So the file can be mapped and used in place.
 - The base is never changed in place. Changes go into the log.
@@ -23,24 +23,31 @@ A set of partitions is one lookup file `NAME.ptn.lku` and the files that hold th
 
 ## Header
 
+The first 512 bytes are those of [a file beside the data](header.md#header), with 7 at 53 and bits 0, 1 and 5 at 51.
+
 | offset | size | field | |
 |---|---|---|---|
-| 0 | 16 | `magic` | `vcol.ptn.lku`, then 4 zero bytes |
-| 16 | 16 | `version` | `v0001.0000.00000`. A reader takes `v0001.*` |
-| 32 | 16 | `set` | id of the set: random, the same in all its files |
-| 48 | 8 | `state` | state of the base: one more with every change of the set |
-| 56 | 8 | `time` | time of it, ms since 1970 |
-| 64 | 8 | `base_len` | length of the base: its repair bytes begin here, then the log |
-| 72 | 8 | `next_part` | next partition number; numbers are never given twice |
-| 80 | 8 | `limit_bytes` | a new file begins above so many bytes; 0: no limit |
-| 88 | 8 | `limit_rows` | the same in rows |
-| 96 | 32 | `sha` | SHA-256 of the base, these 32 bytes as zero |
-| 128 | 4 | `sections` | number of entries in the directory |
-| 132 | 1 | `width` | of a file index: 0, 1, 2, 3 for 1, 2, 4, 8 bytes |
-| 133 | 1 | `h` | the hash table has 2^h slots |
-| 134 | 2 | `zero` | 0 |
-| 136 | 4 | `flags` | 1: old values are to be gone at once |
-| 140 | 4 | `ecc` | level of the repair bytes in percent: 0, 20, 50, 80 |
+| 112 | 32 | digest | SHA-256 of bytes 0 .. 511, these 32 as zero |
+| 144 | 32 | digest | SHA-256 of bytes 512 up to the end of the directory |
+| 176 | 32 | digest | SHA-256 of the sections |
+| 256 | 64 | uid | of this lookup file |
+| 384 | 64 | | 0: the set is known by its id |
+| 448 | 8+8 | state, time | state of the base, one more with every change of the set; time of it, ms since 1970 |
+| 464 | 8+8 | | start (576) and size of the directory |
+| 480 | 8+8 | | start and size of the sections. Their end is the end of the base: repair bytes begin there, then the log |
+| 512 | 16 | `set` | id of the set: random, the same in all its files |
+| 528 | 8 | `next_part` | next partition number; numbers are never given twice |
+| 536 | 8 | `limit_bytes` | a new file begins above so many bytes; 0: no limit |
+| 544 | 8 | `limit_rows` | the same in rows |
+| 552 | 4 | `sections` | number of entries in the directory |
+| 556 | 1 | `width` | of a file index: 0, 1, 2, 3 for 1, 2, 4, 8 bytes |
+| 557 | 1 | `h` | the hash table has 2^h slots |
+| 558 | 2 | | 0 |
+| 560 | 4 | `flags` | 1: old values are to be gone at once |
+| 564 | 4 | `ecc` | level of the repair bytes in percent: 0, 20, 50, 80 |
+| 568 | 8 | | 0 |
+
+*Older lookup files* begin with `vcol.ptn.lku` and a header of 144 bytes, and their rows of files have 168 bytes, without the uid. They are read as before; the first change writes the file anew in this form.
 
 ## Directory
 
@@ -51,7 +58,7 @@ One entry of 32 bytes for each section: section u32, bytes of one row u32 (1 for
 | number | section | bytes of a row |
 |---|---|---|
 | 1 | slots | 1, 2, 4 or 8 |
-| 2 | files | 168 |
+| 2 | files | 232 |
 | 3 | tables | 64 |
 | 4 | columns | 32 |
 | 5 | column sets | 24 |
@@ -64,26 +71,27 @@ One entry of 32 bytes for each section: section u32, bytes of one row u32 (1 for
 
 ### Slots
 
-A hash table from the 64 bytes of a key (header hash, then id) to a file index. A slot is 0 (empty) or the index + 1; at most half of the slots are used. The first slot to look at is the top `h` bits of number x `0x9E3779B97F4A7C15` modulo 2^64, with the number from the first 8 bytes of the id; when it is taken, the next one, and after the last one the first.
+A hash table from a file (header hash, then id) to its index. A slot is 0 (empty) or the index + 1; at most half of the slots are used. The first slot to look at is the top `h` bits of number x `0x9E3779B97F4A7C15` modulo 2^64, with the number from the first 8 bytes of the id; when it is taken, the next one, and after the last one the first.
 
-### Files, 168 bytes
+### Files, 232 bytes
 
 | offset | size | field | |
 |---|---|---|---|
 | 0 | 32 | `hash` | header hash: the digest of the header of the file ([Header](header.md#header)) |
-| 32 | 32 | `id` | partition id: bytes 288 .. 319 of the file |
-| 64 | 8 | `size` | size of the file |
-| 72 | 8 | `end` | logical end: without signature and repair bytes |
-| 80 | 8 | `gen` | generation in its trailer; 0: one image alone |
-| 88 | 32 | `end_hash` | hash of its end |
-| 120 | 4 | `tail_crc` | CRC-32 of the 72 bytes before the logical end |
-| 124 | 4 | `flags` | below |
-| 128 | 8 | `state` | state of the set when it changed last |
-| 136 | 8 | `time` | time of that, ms since 1970 |
-| 144 | 8 | `name_off` | last known name in *texts*, relative to the folder; only a hint |
-| 152 | 4 | `name_len` | its length |
-| 156 | 4 | `tiles` | number of its tiles; a copy has none |
-| 160 | 8 | `current` | flag 32: index of the current file; else none |
+| 32 | 32 | `id` | partition id ([Header](header.md#header)) |
+| 64 | 64 | `uid` | which file it is; zeros: a file from before there were uids |
+| 128 | 8 | `size` | size of the file |
+| 136 | 8 | `end` | logical end: without signature and repair bytes |
+| 144 | 8 | `gen` | generation in its trailer; 0: one image alone |
+| 152 | 32 | `end_hash` | hash of its end |
+| 184 | 4 | `tail_crc` | CRC-32 of the 72 bytes before the logical end |
+| 188 | 4 | `flags` | below |
+| 192 | 8 | `state` | state of the set when it changed last |
+| 200 | 8 | `time` | time of that, ms since 1970 |
+| 208 | 8 | `name_off` | last known name in *texts*, relative to the folder; only a hint |
+| 216 | 4 | `name_len` | its length |
+| 220 | 4 | `tiles` | number of its tiles; a copy has none |
+| 224 | 8 | `current` | flag 32: index of the current file; else none |
 
 Flags: 1 container, 2 database file, 4 sealed, 8 removed, 16 holds maps of groups, 32 a copy (an older state of another file).
 
@@ -201,7 +209,7 @@ A change is one record at the end of the file: 32 bytes, then its items.
 | field | type |
 |---|---|
 | `PLOG` | 4 bytes |
-| CRC-32 of the rest of the record, begun with the CRC of the record before (the first: bytes 96 .. 99 of the header) | u32 |
+| CRC-32 of the rest of the record, begun with the CRC of the record before (the first: bytes 112 .. 115 of the header) | u32 |
 | state | u64 |
 | time | i64 |
 | length of the items | u64 |
@@ -211,12 +219,12 @@ An item:
 | field | type |
 |---|---|
 | section | u32 |
-| what: 1 a row is put in place, 2 bytes come behind, 3 a new salt for a file begins, 4 a [seal](seals.md#sets-of-partitions) | u32 |
+| what: 1 a row is put in place, 2 bytes come behind, 4 a [seal](seals.md#sets-of-partitions) | u32 |
 | row number, or length so far | u64 |
 | length | u64 |
 | the bytes, padded with zeros to 8 | |
 
-- Section 0 is bytes 72 .. 95 of the header. The hash table is never in the log: readers make it anew.
+- Section 0 is bytes 528 .. 551, the next number and the limits. The hash table is never in the log: readers make it anew.
 - Reading ends at the last whole record. The next writer cuts off what a crash left behind it.
 - When the log is larger than 1 MiB and than a quarter of the base, the file is written anew beside the old one and takes its place in one step.
 

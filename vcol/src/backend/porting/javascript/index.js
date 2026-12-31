@@ -919,6 +919,12 @@ const blocks = (command, path) => work('blocks', { command, ...(path !== undefin
 const dataset = (what, path, o) => work('dataset', { path, command: { ...o, do: what } });
 /** What lies in the Config.vcol of a folder (path: it, or a file in it). what: 'list', 'check', 'out' (name, to), 'take' (name), 'drop' (name) or 'tidy'. See utils/config/config.h */
 const config = (what, path, o) => work('config', { path, command: { ...o, do: what } });
+/** Which file it is, whatever it is called. what: 'show' or 'new' (one of two copies made by hand becomes a file of its own). See utils/identity/identity.h */
+const identity = (what, path) => work('identity', { command: { do: what, path } });
+/** What was done with a file and how that went. what: 'on', 'off', 'state', 'list' (limit, level, from, to), 'flush' or 'discard'. See utils/filelog/filelog.h */
+const filelog = (what, path, o) => work('filelog', { command: { ...o, do: what, path } });
+/** What people say about an archive, versions or a file system. what: 'list' (of, check), 'get' (number), 'save' (revision, objects) or 'drop' (revision, numbers). See utils/notes/notes.h */
+const descriptions = (what, path, o) => work('descriptions', { command: { ...o, do: what, path } });
 /** NAME.pkg.vcol, data and all that belongs to them as one file. what: 'pack' (what, to, part, logs ..), 'list', 'check', 'unpack' (path, to) or 'join'. See utils/package/package.h */
 const pack = (what, o) => work('package', { command: { ...o, do: what } });
 /** A Vcol file that lies in another one. what: 'info', 'verify', 'open' (a name that everything that reads takes in this process) or 'close'; path, place ('files.data[7]'). See utils/nested/nested.h */
@@ -974,7 +980,7 @@ const tables = (what, path, o) => work('tables', { ...o, do: what, path });
  * first. See utils/history/history.h */
 const history = (what, path, o) => work('history', { ...o, do: what, path });
 /** Tables cut into many files, by rows, by columns or both. path: the lookup file of the set, NAME.ptn.lku. what: 'write' (table; rows or from; split, columnSets), 'append', 'update' (start),
- * 'delete' (ids, or start and count), 'read' (columns, ids or start and count), 'export' (to), 'where', 'pack' (files: all their tables into one file of the set), 'list', 'create', 'limits', 'clean', 'rotate' or 'rebuild'. See utils/partitions/sets.h */
+ * 'delete' (ids, or start and count), 'read' (columns, ids or start and count), 'export' (to), 'where', 'pack' (files: all their tables into one file of the set), 'list', 'create', 'limits', 'clean' or 'rebuild'. See utils/partitions/sets.h */
 const partitions = (what, path, o) => work('partitions', { ...o, do: what, path });
 /** How many threads and tasks there are, and how many may run now: that follows what others leave free. */
 work.state = () => parsed(native.work(WorkCall.State));
@@ -1122,5 +1128,5 @@ module.exports = {
   fecAdd, fecAddSync, fecVerify, fecVerifySync, fecRepair, fecRepairSync, keygen, keygenSync, sign, signSync, checkSignature, checkSignatureSync,
   signInside, signInsideSync, signRemove, signRemoveSync, seal, sealSync, unseal, unsealSync,
   importDump, importDumpSync, exportDump, exportDumpSync, backup, backupSync, isDatabase, isDatabaseSync,
-  log, audit, work, blocks, dataset, config, pack, nested, autosave, view, link, office, ffmpeg, search, seals, users, replica, folder, mount, lease, channel, tidy, nodes, far, machine, graphs, about, files, addon, excel, tables, history, partitions, permissions, permissionsSync, setPermissions, setPermissionsSync, version, capabilities, formatName, tableAddress,
+  log, audit, work, blocks, dataset, config, identity, filelog, descriptions, pack, nested, autosave, view, link, office, ffmpeg, search, seals, users, replica, folder, mount, lease, channel, tidy, nodes, far, machine, graphs, about, files, addon, excel, tables, history, partitions, permissions, permissionsSync, setPermissions, setPermissionsSync, version, capabilities, formatName, tableAddress,
 };

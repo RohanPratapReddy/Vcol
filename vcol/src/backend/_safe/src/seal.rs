@@ -83,13 +83,7 @@ impl SetSeal {
         need!(!keys.is_empty() || password.is_some(), no("the seal of a set means nothing without a key that is trusted"));
         let shut = if version(file) == 2 { Some(open_lookup(file, keys, password, limits)?) } else { None };
         let file = shut.as_ref().map_or(file, |s| &s.plain[..]);
-        need!(slice(file, 0, 16)? == b"vcol.ptn.lku\0\0\0\0" && slice(file, 16, 5)? == b"v0001", no("not a lookup file, or of a later version"));
-        let head = slice(file, 0, LOOKUP_HEAD)?;
-        let (state, base, level) = (u64_at(head, 48)?, u64_at(head, 64)?, u64::from(u32_at(head, 140)?));
-        let whole = slice(file, 0, base)?;
-        need!(base >= LOOKUP_HEAD && base % 8 == 0, odd());
-        let sha: Hash = Sha256::new().chain_update(&whole[..96]).chain_update([0; 32]).chain_update(&whole[128..]).finalize().into();
-        need!(sha[..] == head[96..128], odd());
+        let Lookup { state, base, level, set, sha } = Lookup::read(file)?;
         let mut at = base.checked_add(repair_len(base, level)?).filter(|&a| a <= file.len() as u64).ok_or_else(odd)?;
         // the log: every record has one state more than the one before it, and a CRC that goes on from that one's. The seal is alone in the last of them
         let (mut now, mut crc, mut chain, mut last) = (state, u32_at(&sha, 0)?, [0; 32], None);
@@ -127,13 +121,46 @@ impl SetSeal {
         b.own_parts()?;
         need!(sha256(list)[..] == st[128..160] && list.len() % LIST == 0, changed("the list of files was"));
         need!(sha[..] == st[96..128], changed("the lookup file was"));
-        need!(before[..] == st[64..96] && u64_at(st, 40)? == at && head[32..48] == st[224..240] && u64_at(st, 240)?.checked_add(1) == Some(now) && u64_at(st, 248)? == 0, changed("the log of the lookup file was"));
+        need!(before[..] == st[64..96] && u64_at(st, 40)? == at && set[..] == st[224..240] && u64_at(st, 240)?.checked_add(1) == Some(now) && u64_at(st, 248)? == 0, changed("the log of the lookup file was"));
         let seal = b.says(proven_by, unknown)?;
         need!(seal.number >= least, older(seal.number, least));
         Ok(SetSeal { seal, secret: shut.map(|s| Shared(s.secret)), files: list.chunks_exact(LIST).map(|x| hash_at(x, 8)).collect::<Result<_>>()? })
     }
 }
+/// What the first bytes of a lookup file `*.ptn.lku` say. `sha` stands for the whole base.
+struct Lookup {
+    state: u64,
+    base: u64,
+    level: u64,
+    set: [u8; 16],
+    sha: Hash,
+}
+impl Lookup {
+    fn read(file: &[u8]) -> Result<Self> {
+        let odd = || no("a damaged lookup file");
+        let id = |at: u64| -> Result<[u8; 16]> { Ok(slice(file, at, 16)?.try_into().unwrap_or_default()) };
+        if slice(file, 0, 16)? == b"vcol.ptn.lku\0\0\0\0" {
+            need!(slice(file, 16, 5)? == b"v0001", no("a lookup file of a later version"));
+            let base = u64_at(file, 64)?;
+            need!(base >= LOOKUP_HEAD && base % 8 == 0, odd());
+            let whole = slice(file, 0, base)?;
+            let sha: Hash = Sha256::new().chain_update(&whole[..96]).chain_update([0; 32]).chain_update(&whole[128..]).finalize().into();
+            need!(sha[..] == whole[96..128], odd());
+            return Ok(Lookup { state: u64_at(file, 48)?, base, level: u64::from(u32_at(file, 140)?), set: id(32)?, sha });
+        }
+        let first = slice(file, 0, LOOKUP_DIR)?;
+        need!(crate::prefix::lookup(first).is_ok(), no("not a lookup file, or of a later version"));
+        let (dir, long, at, len) = (u64_at(file, 464)?, u64_at(file, 472)?, u64_at(file, 480)?, u64_at(file, 488)?);
+        need!(dir == LOOKUP_DIR && long == u64::from(u32_at(file, 552)?) * 32 && at == dir + long, odd());
+        let base = at.checked_add(len).filter(|b| b % 8 == 0).ok_or_else(odd)?;
+        need!(sha256(slice(file, 512, at - 512)?)[..] == first[144..176] && sha256(slice(file, at, len)?)[..] == first[176..208], odd());
+        Ok(Lookup { state: u64_at(file, 448)?, base, level: u64::from(u32_at(file, 564)?), set: id(512)?, sha: hash_at(file, 112)? })
+    }
+}
+/// The header of a lookup file from before 2026-12-31.
 const LOOKUP_HEAD: u64 = 144;
+/// Where the directory begins in one of today.
+const LOOKUP_DIR: u64 = 576;
 const RECORD_HEAD: u64 = 32;
 const ITEM_HEAD: u64 = 24;
 const LIST: usize = 40;

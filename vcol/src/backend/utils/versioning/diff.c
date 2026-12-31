@@ -1274,9 +1274,9 @@ static void vvd_come(VvdList *l, int what, uint32_t ti, uint32_t col, const uint
     for (uint64_t q = 0, z; q < n; q = z) { for (z = q + 1; z < n && rows[z] == rows[q] + (z - q); z++) { } vvd_ent(vvd_group(l, 0, what, 0, ti, col), 0, 0, rows[q], z - q); }
 }
 enum { VVD_NOTHING = 1, VVD_TOO_MUCH = 2 };
-/* what leads from the top of a to the top of b: into a new diff file at path (NULL: only counted). *to: the state of b, with what changed; vvd_state_free. stamp: bytes 256 .. 319.
+/* what leads from the top of a to the top of b: into a new diff file at path (NULL: only counted). *to: the state of b, with what changed; vvd_state_free. stamp: its id; bytes 256 .. 319.
  * -> VU_OK, VVD_NOTHING: there is no difference, VVD_TOO_MUCH: more than should be laid over: make a complete version. force: also when nothing is different */
-static int vvd_make_go(const VvdChain *a, const VvdChain *b, const char *path, const uint8_t stamp[64], const VvdVer *ver, int force, VvdState *to, char *err, size_t errlen) {
+static int vvd_make_go(const VvdChain *a, const VvdChain *b, const char *path, const uint8_t stamp[VCOL_PART_ID_LEN], const VvdVer *ver, int force, VvdState *to, char *err, size_t errlen) {
     const VvdState *sa = vvd_top(a), *sb = vvd_top(b);
     VvdList list = {0};
     Vdb *out = NULL;
@@ -1394,7 +1394,7 @@ static int vvd_make_go(const VvdChain *a, const VvdChain *b, const char *path, c
     return rc ? rc : big ? VVD_TOO_MUCH : any || force ? VU_OK : VVD_NOTHING;
 }
 static uint64_t vvd_rows_of(const VvdState *s) { uint64_t n = 0; for (uint32_t k = 0; k < s->n; k++) if (!s->t[k].parts) n += s->t[k].rows; return n; }
-static int vvd_make(const VvdChain *a, const VvdChain *b, const char *path, const uint8_t stamp[64], const VvdVer *ver, int force, VvdState *to, char *err, size_t errlen) {
+static int vvd_make(const VvdChain *a, const VvdChain *b, const char *path, const uint8_t stamp[VCOL_PART_ID_LEN], const VvdVer *ver, int force, VvdState *to, char *err, size_t errlen) {
     V9Part tell; v9_part_begin(&tell, "comparing", vvd_rows_of(vvd_top(a)) + vvd_rows_of(vvd_top(b)));
     const int rc = vvd_make_go(a, b, path, stamp, ver, force, to, err, errlen);
     v9_part_end(&tell);

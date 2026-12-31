@@ -246,7 +246,7 @@ Tables cut into many files.
 vcol partitions WHAT SET.ptn.lku [TABLE [FILE]]
 ```
 
-WHAT: list, create, add, pack, append, update, delete, read, export, where, limits, clean, rotate, rebuild
+WHAT: list, create, add, pack, append, update, delete, read, export, where, limits, clean, rebuild
 
 ```text
 vcol partitions add    sales.ptn.lku orders orders.csv --rows 1M              files of a million rows; makes the set when it is not there
@@ -285,7 +285,6 @@ FILE: .vcol, .csv, .jsonl or .xlsx. Every file of a set is a whole .vcol file. A
 | `--limit-rows N` | create, add, limits, rebuild: an append begins a new file after so many rows |
 | `--limit-bytes SIZE` | the same by size |
 | `--ecc PERCENT` | create, add, rebuild: error correction of the lookup file: 0, 20, 50 or 80 (50) |
-| `--file N` | rotate: only this file |
 | `--folders N` | look for moved files so many folders deep |
 | `--force` | replace the file when it exists |
 

@@ -38,15 +38,18 @@ static W5Write opts(void) { W5Write w; w5_write_defaults(&w); w.level = 1; w.thr
 static void stamp_new(W5Stamp *s, int kind) {
     PtnId d;
     memset(s, 0, sizeof *s); memset(&d, 0, sizeof d);
-    for (int k = 0; k < 32; k++) s->salt[k] = (uint8_t)rnd();
     for (int k = 0; k < 16; k++) d.set[k] = (uint8_t)rnd();
     d.number = rnd(); d.kind = (uint8_t)kind; d.version = PTN_ID_VERSION;
     OK(!ptn_id_put(&d, s->id, e, sizeof e), "an id");
 }
 static int has(const char *p, const W5Stamp *s) {
     uint8_t b[VCOL_STAMP_LEN];
-    return stamp_of(p, b) == 1 && !memcmp(b, s->salt, 32) && !memcmp(b + 32, s->id, 32);
+    return stamp_of(p, b) == 1 && !memcmp(b + VCOL_SALT_LEN, s->id, 32);
 }
+static uint8_t uid_was[VCOL_UID_LEN];                                 /* what uid_keep saw last */
+static int uid_keep(const char *p) { VHead k; if (hdr_head(p, &k) <= 0 || !k.ident || lku_zero(k.uid, 0, VCOL_UID_LEN)) return 0; memcpy(uid_was, k.uid, VCOL_UID_LEN); return 1; }
+static int uid_same(const char *p) { VHead k; return hdr_head(p, &k) > 0 && k.ident && !memcmp(k.uid, uid_was, VCOL_UID_LEN); }
+static int uid_other(const char *p) { return !id_give(p, p, 1, e, sizeof e) && !uid_same(p) && uid_keep(p); }
 static int shows(W5Many *m) {                                         /* 1: exactly the wanted rows */
     if (!m || w5set_rows(m) != rows) return 0;
     W5Val a, b;
@@ -102,17 +105,15 @@ static void t_header(void) {
     fresh(p, 1000, &s, 0);
     b = t_get(p, &n);
     OK(good(p) && checker(p) && has(p, &s), "a partition file");
-    OK(b[50] == VCOL_F_PARTITION && !memcmp(b + VCOL_OFF_SALT, s.salt, 32) && !memcmp(b + VCOL_OFF_PART_ID, s.id, 32) && r64(b + VCOL_HDR_FIRST + VCOL_B_LEN) == n && !(r64(b + VCOL_HDR_FIRST + VCOL_B_HLEN) % 8), "the places of its fields");
-    for (uint32_t at = 50; at < VCOL_HDR_FIRST; at++) {
-        if (at >= VCOL_OFF_SALT && at < VCOL_OFF_PART_ID) continue;
+    OK(b[50] == VCOL_F_PARTITION && b[51] == (VCOL_S_NEW | VCOL_S_IDENT) && !memcmp(b + VCOL_OFF_PLACE, s.id, 32) && uid_keep(p) && !memcmp(b + VCOL_OFF_UID, uid_was, VCOL_UID_LEN) && r64(b + VCOL_HDR_BLOCK + VCOL_B_LEN) == n && !(r64(b + VCOL_HDR_BLOCK + VCOL_B_HLEN) % 8), "the places of its fields");
+    for (uint32_t at = 50; at < VCOL_HDR_BLOCK; at++) {
         const uint8_t bit = (uint8_t)(1u << rnd() % 8);
         b[at] ^= bit; t_put(p, b, n);
         OK(refused(p), "byte %u is wrong", at);
         b[at] ^= bit;
     }
-    for (int k = 0; k < 32; k++) b[VCOL_OFF_SALT + k] = (uint8_t)rnd();
     t_put(p, b, n);
-    OK(good(p) && checker(p), "a new salt touches nothing else");
+    OK(uid_other(p) && has(p, &s) && good(p) && checker(p), "a new uid touches nothing else");
     free(b);
     /* what cannot be a partition file */
     b = t_get(a, &n);
@@ -136,11 +137,12 @@ static void t_changes(uint8_t fec) {
     name_of(p, "change.vcol");
     stamp_new(&s, VCOL_KIND_IMAGE);
     fresh(p, 700, &s, fec);
+    OK(uid_keep(p), "a uid");
     for (int k = 0; k < 40; k++) {                                    /* small ones: table/join.c makes larger segments of them */
         const uint64_t was = rows, n = 1 + rnd() % 30;
         t_more(n); t_two(in, want_id + was, want_x + was, n);
         OK(!w5_append_stamped(p, in, 2, &w, NULL, 0, NULL, e, sizeof e), "append %d", k);
-        OK(has(p, &s), "after append %d", k);
+        OK(has(p, &s) && uid_same(p), "after append %d", k);
     }
     OK(good(p), "after the appends");
     for (int k = 0; k < 6; k++) {
@@ -153,9 +155,9 @@ static void t_changes(uint8_t fec) {
             t_two(in, want_id + at, want_x + at, n);
             OK(!w5_update(p, at, in, 2, &w, e, sizeof e), "update");
         }
-        OK(has(p, &s) && good(p), "after change %d", k);
+        OK(has(p, &s) && uid_same(p) && good(p), "after change %d", k);
     }
-    OK(!w5_compact(p, &w, e, sizeof e) && has(p, &s) && good(p) && checker(p), "after a fold");
+    OK(!w5_compact(p, &w, e, sizeof e) && has(p, &s) && uid_same(p) && good(p) && checker(p), "after a fold");
     if (w5_fec_pct(p)) { uint32_t n = 9; OK(!w5_fec_verify(p, &n, e, sizeof e) && !n, "its error correction fits"); }
     t_two(in, want_id, want_x, rows);
     OK(!w5_write(p, in, 2, &w, e, sizeof e) && good(p) && !has(p, &s), "w5_write makes a new, normal file");
@@ -173,10 +175,8 @@ static void t_repair(uint64_t many) {
     stamp_new(&s, VCOL_KIND_IMAGE);
     fresh(p, many, &s, 40);
     OK(!w5_fec_verify(p, &bad, e, sizeof e) && !bad && good(p), "new");
-    for (int k = 0; k < 32; k++) s.salt[k] = (uint8_t)rnd();
-    poke(p, VCOL_OFF_SALT, s.salt, 32);
     bad = 9;
-    OK(!w5_fec_verify(p, &bad, e, sizeof e) && !bad && good(p), "a new salt is no damage");
+    OK(uid_keep(p) && uid_other(p) && !w5_fec_verify(p, &bad, e, sizeof e) && !bad && good(p), "a new uid is no damage");
     uint8_t *b = t_get(p, &n);
     const uint64_t end = t_end(p);
     const uint64_t at[] = {0, 50, 55, 90, 119, 130, 300, end / 2, end - 1};
@@ -185,7 +185,7 @@ static void t_repair(uint64_t many) {
         poke(p, at[k], &x, 1);
         OK(!w5_fec_repair(p, 1, &bad, e, sizeof e) && bad, "repair of byte %llu", (unsigned long long)at[k]);
         uint64_t m; uint8_t *c = t_get(p, &m);
-        OK(m == n && !memcmp(b, c, n), "byte %llu: the file is as it was, with the new salt", (unsigned long long)at[k]);
+        OK(m == n && !memcmp(b, c, n), "byte %llu: the file is as it was, with the new uid", (unsigned long long)at[k]);
         t_put(p, b, n); free(c);
     }
     free(b); remove(p);
@@ -239,16 +239,15 @@ static void t_signed(void) {
     W5SafeOpt o = {.keys = keys, .nkeys = 1};
     for (int k = 0; k < 4; k++) {
         W5Many *m = w5set_open_safe(p, &o, got, e, sizeof e);
-        OK(m && !strcmp(fp, got) && shows(m) && has(p, &s), "opened with the key, salt %d", k);
+        OK(m && !strcmp(fp, got) && shows(m) && has(p, &s), "opened with the key, %d", k);
         if (m) w5set_close(m);
-        for (int z = 0; z < 32; z++) s.salt[z] = (uint8_t)rnd();
-        poke(p, VCOL_OFF_SALT, s.salt, 32);
+        OK(uid_keep(p) && !id_give(p, p, 1, e, sizeof e) && uid_same(p), "what is signed keeps its uid");
     }
     PtnId d;
     OK(!ptn_id_get(s.id, &d, e, sizeof e), "its id");
     d.number++;
     OK(!ptn_id_put(&d, s.id, e, sizeof e), "another id, a good one");
-    poke(p, VCOL_OFF_PART_ID, s.id, 32);
+    poke(p, VCOL_OFF_PLACE, s.id, 32);
     W5Many *m = w5set_open_safe(p, &o, got, e, sizeof e);
     OK(!m, "the id is signed");
     if (m) w5set_close(m);
@@ -349,15 +348,11 @@ static void t_set(int how, int db) {
     OK(!vpt_write_table(s, "t", in, 2, &cut, &w, &table, e, sizeof e), "write, cut %d", how);
     OK(vpt_files(s) >= 4 && set_shows(s, table), "read, cut %d, database %d", how, db);
     for (uint64_t f = 0; f < vpt_files(s); f++) {
-        uint8_t a[VCOL_STAMP_LEN], b[VCOL_STAMP_LEN];
-        const char *p = vpt_file_path(s, f);
-        OK(p && stamp_of(p, a) == 1, "file %llu is a partition file", (unsigned long long)f);
-        if (!p) continue;
-        OK(!vpt_rotate(s, f, e, sizeof e) && vpt_file_state(s, f) == VPT_F_GOOD, "a new salt for file %llu", (unsigned long long)f);
-        p = vpt_file_path(s, f);
-        OK(p && stamp_of(p, b) == 1 && memcmp(a, b, 32) && !memcmp(a + 32, b + 32, 32), "another salt, the same id");
+        uint8_t a[VCOL_STAMP_LEN]; uint64_t nf = 0;
+        const char *p = vpt_file_path(s, f); const PlkFile *r = vpt_frows(s, &nf);
+        OK(p && stamp_of(p, a) == 1 && vpt_file_state(s, f) == VPT_F_GOOD, "file %llu is a partition file", (unsigned long long)f);
+        OK(p && !uid_same(p) && uid_keep(p) && f < nf && !memcmp(r[f].uid, uid_was, VCOL_UID_LEN), "the lookup file knows its uid");
     }
-    OK(set_shows(s, table), "read after new salts");
     vpt_close(s); s = NULL;
     const VptOpen o = {VPT_WRITE, 0};
     if (vpt_open(lku, &o, &s, e, sizeof e)) { OK(0, "open again"); return; }
@@ -370,7 +365,14 @@ static void t_set(int how, int db) {
     for (int k = 0; k < 9; k++) want_id[100 + k] = -k;
     t_two(in, want_id + 100, want_x + 100, 9);
     OK(!vpt_update(s, table, 100, in, 1, &w, e, sizeof e) && set_shows(s, table), "update");
-    vpt_close(s); s = NULL;
+    {                                                                 /* somebody copies a file of the set: the copy keeps the uid until the next writer sees it */
+        char from[700], to[720], *cp = NULL; uint64_t cur = 0;
+        snprintf(from, sizeof from, "%s", vpt_file_path(s, 0)); snprintf(to, sizeof to, "%.600s.copy.vcol", from); vpt_close(s); s = NULL;
+        OK(uid_keep(from) && !vu_copy(from, to, VU_CREATE, e, sizeof e) && uid_same(to), "a copy of a file of the set: %s", e);
+        OK(!vpt_open(lku, &o, &s, e, sizeof e) && set_shows(s, table) && vpt_copy(s, 0, (const char **)&cp, &cur) == 1 && cur == 0 && uid_same(from) && !uid_same(to), "it becomes a file of its own");
+        if (!s) return;
+        vpt_close(s); s = NULL; v9_unlink(to);
+    }
     /* the lookup file is lost */
     remove(lku);
     OK(!vpt_rebuild(again, NULL, e, sizeof e), "made again from the files");
@@ -764,9 +766,9 @@ static void t_commands(const char *split, const char *more) {
             uint32_t at = 0; uint64_t gone = 0;
             for (uint32_t k = 0; k < m; k++) { const uint64_t id = rnd() % n; at += (uint32_t)sprintf(t + at, "%s%llu", k ? "," : "", (unsigned long long)id); gone += live[id]; live[id] = 0; }
             left -= gone; snprintf(want, sizeof want, "{\"rows\":%llu}", (unsigned long long)gone); OK(!ask("{\"do\":\"delete\",\"path\":\"%s\",\"table\":\"t\",\"ids\":[%s]}", lku, t) && !strcmp((char *)said.p, want), "delete: %s, not %s", (char *)said.p, want);
-        } else {                                                     /* rows by number, and by id in any order */
+        } else {                                                     /* rows by number, and by id in any order, some of them twice */
             const int by = (int)(rnd() % 2); uint64_t ids[30]; uint32_t c = 0, at = 0;
-            if (by) for (uint32_t k = 0; k < m; k++) { const uint64_t id = rnd() % n; at += (uint32_t)sprintf(t + at, "%s%llu", k ? "," : "", (unsigned long long)id); if (live[id]) ids[c++] = id; }
+            uint64_t last = 0; if (by) for (uint32_t k = 0; k < m; k++) { const uint64_t id = last = k % 5 == 1 ? last : k % 5 == 2 && last + 2 < n ? last + 2 : rnd() % n; at += (uint32_t)sprintf(t + at, "%s%llu", k ? "," : "", (unsigned long long)id); if (live[id]) ids[c++] = id; }
             else { uint64_t no = 0; for (uint64_t k = 0; k < n && c < m; k++) if (live[k] && no++ >= a) ids[c++] = k; }
             const int rc = by ? ask("{\"do\":\"read\",\"path\":\"%s\",\"table\":\"t\",\"ids\":[%s]}", lku, t) : ask("{\"do\":\"read\",\"path\":\"%s\",\"table\":\"t\",\"start\":%llu,\"count\":%u}", lku, (unsigned long long)a, m);
             WJBuf w1 = {0}; char one[200]; snprintf(one, sizeof one, "{\"rows\":%llu,\"ids\":[", (unsigned long long)left); vu_s(&w1, one);
@@ -774,9 +776,10 @@ static void t_commands(const char *split, const char *more) {
             vu_s(&w1, "],\"data\":[");
             for (uint32_t k = 0; k < c; k++) { char v[40]; snprintf(v, sizeof v, x[ids[k]] == (double)(int64_t)x[ids[k]] ? "%.1f" : "%.10g", x[ids[k]]); snprintf(one, sizeof one, "%s{\"id\":%llu,\"kind\":", k ? "," : "", (unsigned long long)ids[k]); vu_s(&w1, one); if (kind[ids[k]] < 0) vu_s(&w1, "null"); else { snprintf(one, sizeof one, "\"k%d\"", kind[ids[k]]); vu_s(&w1, one); } snprintf(one, sizeof one, ",\"x\":%s}", v); vu_s(&w1, one); }
             vu_s(&w1, "]}"); wjb_put(&w1, "", 1);
-            OK(!rc && !strcmp((char *)w1.p, (char *)said.p), "read (%d): %.300s, not %.300s", by, (char *)said.p, (char *)w1.p); free(w1.p);
+            const char *g = (const char *)said.p, *z = (const char *)w1.p; size_t to = 0; while (g[to] && g[to] == z[to]) to++;
+            to = to > 60 ? to - 60 : 0; OK(!rc && !strcmp(z, g), "read (%d), from byte %zu on: %.160s, not %.160s", by, to, g + (rc ? 0 : to), z + (rc ? 0 : to)); free(w1.p);
         }
-        if (step == 20) { OK(!ask("{\"do\":\"rotate\",\"path\":\"%s\"}", lku) && !ask("{\"do\":\"clean\",\"path\":\"%s\"}", lku), "rotate, clean"); }
+        if (step == 20) { OK(ask("{\"do\":\"rotate\",\"path\":\"%s\"}", lku) && !ask("{\"do\":\"clean\",\"path\":\"%s\"}", lku), "clean; there is no rotate any more"); }
         if (step == 30) { OK(!v9_unlink(lku) && !ask("{\"do\":\"rebuild\",\"path\":\"%s\",\"limit_rows\":150}", lku), "rebuild"); }
     }
     if (!split) for (int k = 0; k < 2; k++) OK(!ask("{\"do\":\"read\",\"path\":\"%s\",\"table\":\"%s\"}", lku, k ? "last" : "first") && !strcmp((char *)said.p, k ? "{\"rows\":1,\"ids\":[0],\"data\":[{\"b\":\"k3\"}]}" : "{\"rows\":2,\"ids\":[0,1],\"data\":[{\"a\":1,\"kind\":\"k1\"},{\"a\":2,\"kind\":\"k2\"}]}"), "its neighbours: %s", (char *)said.p);
@@ -830,8 +833,8 @@ static void t_packed(int fec) {
     t_put(lku, b, n); free(b); s = NULL;
     OK(!vpt_open(lku, &ro, &s, e, sizeof e) && vpt_file_state(s, 0) == VPT_F_AHEAD, "ahead"); if (s) vpt_close(s);
     s = NULL; OK(!vpt_open(lku, &rw, &s, e, sizeof e) && vpt_file_state(s, 0) == VPT_F_GOOD && vpt_warning(s, 0) && set_shows(s, 1), "gone back: %s", s && vpt_warning(s, 0) ? vpt_warning(s, 0) : "");
-    /* a new salt; then the lookup file is lost */
-    if (s) { OK(!vpt_rotate(s, 0, e, sizeof e) && set_shows(s, 1), "a new salt"); vpt_close(s); s = NULL; }
+    /* then the lookup file is lost */
+    if (s) { vpt_close(s); s = NULL; }
     co_gone(lku); OK(!vpt_rebuild(lku, NULL, e, sizeof e) && !vpt_open(lku, &rw, &s, e, sizeof e) && set_shows(s, 1) && vpt_table(s, "a") == 0 && vpt_table(s, "c") == 2, "made again from the file");
     if (!s) return;
     /* a table loses all its rows, the others stay; then a rebuild has to know that as well */

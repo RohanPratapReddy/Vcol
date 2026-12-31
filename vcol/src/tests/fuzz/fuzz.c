@@ -507,7 +507,7 @@ static void seeds(const char *dir) {
         cut.rows = how; cut.cut = -1; cut.rows_per_file = 100; cut.files = 3; cut.owner = owner; cut.seed = 5;
         snprintf(as, sizeof as, "s%d.ptn.lku", how); AT(p, as);
         MUST(vpt_create(p, &(VptNew){.ecc = k == 1 ? 20 : 0}, &s, e, sizeof e)); MUST(vpt_write_table(s, "t", in, 2, &cut, &o, &t, e, sizeof e));
-        seed(dir, p, as, '0'); if (!k) MUST(vpt_rotate(s, 0, e, sizeof e)); vpt_close(s); if (!k) seed(dir, p, "s1b", '0');
+        seed(dir, p, as, '0'); if (!k) MUST(vpt_append(s, t, in, 2, &o, e, sizeof e)); vpt_close(s); if (!k) seed(dir, p, "s1b", '0');
     }
     Vvr *v = NULL; char *work = NULL;
     AT(p, "v.vcol"); table_at(p, 50); MUST(vvr_init(p, &(VvrInit){.ecc = 0}, &v, e, sizeof e)); MUST(vvr_label(v, "one", 1, e, sizeof e)); MUST(vvr_branch(v, &(VvrBranch){.what = VVR_B_NEW, .name = "b"}, e, sizeof e));

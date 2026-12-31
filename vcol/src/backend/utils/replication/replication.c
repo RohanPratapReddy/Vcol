@@ -16,7 +16,7 @@ typedef int vrep_part_of_vcol_c;
 #define RP_HIST 64u
 #define RP_HELLO_MS 10000u
 #define RP_STEP_MS 600000u                                           /* a replica may flush and check a large copy for so long without a word */
-enum { RP_HELLO = 16, RP_FILE, RP_WAL, RP_COPY, RP_DONE, RP_ALIVE, RP_COMPANION, RP_NO, RP_PREFIX, RP_PROGRAMS, RP_PAGES };       /* COMPANION: path.db. PROGRAMS: qv_path, shop.qvcol of shop.vcol. PAGES: shop.dvcol, only to a replica whose hello says "pages": 1, older ones do not know it. PREFIX: the first 256 or 320 bytes, which change in place: types, permissions, salt and id */
+enum { RP_HELLO = 16, RP_FILE, RP_WAL, RP_COPY, RP_DONE, RP_ALIVE, RP_COMPANION, RP_NO, RP_PREFIX, RP_PROGRAMS, RP_PAGES, RP_FILES };       /* COMPANION: path.db. PROGRAMS: qv_path, shop.qvcol of shop.vcol. PAGES: shop.dvcol, only to a replica whose hello says "pages": 1, older ones do not know it. PREFIX: the first 256 or 320 bytes, which change in place: types, permissions, salt and id */
 enum { RP_FIRST = 1, RP_LAST = 2, RP_NEWWAL = 4, RP_ASIDE = 8 };     /* NEWWAL: the head of the WAL that the new trailer names comes first. ASIDE: what the replica has is kept under another name */
 enum { RP_REPLICA, RP_PRIMARY, RP_FENCED };
 static const char *const rp_roles[] = {"replica", "primary", "fenced"};
@@ -47,7 +47,7 @@ static int rp_node_ok(const char *s) {
 
 typedef struct { char group[33], node[64]; int role; uint32_t confirm, nhist; uint64_t term; VrepPos hist[RP_HIST]; } RpState;      /* hist: the last position before each term began */
 /* what a replica says it has */
-typedef struct { int ok, pages; uint8_t id[16], trailer[72], root[32]; uint64_t end, wal_end; uint32_t wal_crc; VrepPos pos; } RpHave;
+typedef struct { int ok, pages, files; uint8_t id[16], trailer[72], root[32]; uint64_t end, wal_end; uint32_t wal_crc; VrepPos pos; } RpHave;
 
 static void rp_state_json(const RpState *s, WJBuf *o) {
     vu_s(o, "{\"version\":1,\"group\":"); vu_q(o, s->group); vu_s(o, ",\"node\":"); vu_q(o, s->node); vu_s(o, ",\"role\":"); vu_q(o, rp_roles[s->role]);
@@ -86,7 +86,7 @@ static int rp_parse(const uint8_t *p, uint64_t n, RpState *s, RpHave *have, uint
         }
     }
     if (ok && alive) { *alive = 0; if (!rp_u64(&d, x, "alive_ms", &v)) *alive = v > 3600000 ? 3600000 : (uint32_t)v; }
-    if (have) { memset(have, 0, sizeof *have); have->pages = ok && !rp_u64(&d, x, "pages", &v) && v == 1; }
+    if (have) { memset(have, 0, sizeof *have); have->pages = ok && !rp_u64(&d, x, "pages", &v) && v == 1; have->files = ok && !rp_u64(&d, x, "files", &v) && v == 1; }
     if (ok && have && f >= 0) {
         char *id = vu_get_str(&d, f, "id"), *t = vu_get_str(&d, f, "trailer"), *r = vu_get_str(&d, f, "root");
         uint64_t crc = 0;
@@ -393,7 +393,7 @@ static int rp_beyond(const RpState *mine, const VrepPos *now, const VrepPos *its
     return rp_cmp(&a, &most) > 0;
 }
 static int rp_companion(Vrep *v, RpPeer *p, RpLink *l, const VrepPos *pos, int kind, char last[80], char *err, size_t errlen) {      /* path.db, the programs or the pages, when it changed. 1, 0, < 0 */
-    char now[80], e[300], *c = kind == RP_PROGRAMS ? qv_path(v->file) : kind == RP_PAGES ? dv_path(v->file) : vu_join(v->file, ".db");
+    char now[80], e[300], *c = kind == RP_PROGRAMS ? qv_path(v->file) : kind == RP_PAGES || kind == RP_FILES ? dv_side(v->file, kind == RP_FILES ? 3 : 0) : vu_join(v->file, ".db");
     uint8_t *b = NULL; uint64_t n = 0;
     int there = !vu_etag(c, 0, now, e, sizeof e), rc = 1;
     if (!there) strcpy(now, "-");
@@ -427,7 +427,7 @@ static int rp_first_bytes(Vrep *v, RpPeer *p, RpLink *l, int fd, const VrepPos *
     return rc;
 }
 /* one look at the file, and one step when there is something to send. 1: sent, 2: nothing to do, 0: it went away, < 0 */
-static int rp_turn(Vrep *v, RpPeer *p, RpLink *l, RpSeen *s, RpHave *h, int *first, char comp[3][80], uint8_t head[VCOL_HDR_BLOCK], char *err, size_t errlen) {
+static int rp_turn(Vrep *v, RpPeer *p, RpLink *l, RpSeen *s, RpHave *h, int *first, char comp[4][80], uint8_t head[VCOL_HDR_BLOCK], char *err, size_t errlen) {
     int rfd = vt_readers(v->file);                                   /* for the whole step: nothing that this state names is overwritten meanwhile */
     RpProbe probe = {h->wal_end, h->wal_crc, 0};
     int rc = rp_look(v->file, s, *first && h->ok ? &probe : NULL, err, errlen);
@@ -448,6 +448,7 @@ static int rp_turn(Vrep *v, RpPeer *p, RpLink *l, RpSeen *s, RpHave *h, int *fir
         rc = rp_companion(v, p, l, &h->pos, RP_COMPANION, comp[0], err, errlen);
         if (rc > 0) rc = rp_companion(v, p, l, &h->pos, RP_PROGRAMS, comp[1], err, errlen);
         if (rc > 0 && h->pages) rc = rp_companion(v, p, l, &h->pos, RP_PAGES, comp[2], err, errlen);
+        if (rc > 0 && h->files) rc = rp_companion(v, p, l, &h->pos, RP_FILES, comp[3], err, errlen);      /* what is said about its files */
         if (copy) memset(head, 0, VCOL_HDR_BLOCK);                   /* the copy has them */
         else if (rc > 0) rc = rp_first_bytes(v, p, l, s->fd, &h->pos, head, err, errlen);
         /* a replica never gets what this machine could still lose: then the two would differ after a power cut */
@@ -481,7 +482,7 @@ static RpPeer *rp_peer(Vrep *v, const char *node) {                  /* NULL: a 
 static int rp_serve(Vrep *v, RpLink *l, char *err, size_t errlen) {
     RpMsg m;
     RpState its; RpHave have; RpSeen s;
-    char comp[3][80] = {"", "", ""};
+    char comp[4][80] = {"", "", "", ""};
     uint8_t head[VCOL_HDR_BLOCK] = {0};
     int first = 1, rc = rp_recv(l, &m, RP_HELLO_MS, err, errlen);
     if (rc <= 0) return rc;
@@ -874,7 +875,7 @@ static int rp_follow(RpFollow *f, RpLink *l, char *err, size_t errlen) {
         vu_s(&o, "\",\"root\":\""); hex(f->s.root, 32, h); vu_s(&o, h);
         vu_f(&o, "\",\"end\":%llu,\"wal_end\":%llu,\"wal_crc\":%u}", VU_U(f->s.end), VU_U(f->s.wal_end), f->s.wal_crc);
     }
-    vu_s(&o, ",\"pages\":1}");
+    vu_s(&o, ",\"pages\":1,\"files\":1}");
     rc = rp_send(l, RP_HELLO, &mine, 0, 0, o.p, o.n, NULL, 0, err, errlen);
     free(o.p);
     if (rc || (rc = rp_recv(l, &m, RP_HELLO_MS, err, errlen)) <= 0) return rc;
@@ -897,8 +898,8 @@ static int rp_follow(RpFollow *f, RpLink *l, char *err, size_t errlen) {
             if (!rc && f->left && !rp_lock(f, e, sizeof e)) { rp_erase(f, -1); rp_unlock(f); }
         } else if (m.kind == RP_PREFIX) {
             rc = rp_take_prefix(f, &m, err, errlen);
-        } else if (m.kind == RP_COMPANION || m.kind == RP_PROGRAMS || m.kind == RP_PAGES) {
-            char *c = m.kind == RP_PROGRAMS ? qv_path(f->file) : m.kind == RP_PAGES ? dv_path(f->file) : vu_join(f->file, ".db");
+        } else if (m.kind == RP_COMPANION || m.kind == RP_PROGRAMS || m.kind == RP_PAGES || m.kind == RP_FILES) {
+            char *c = m.kind == RP_PROGRAMS ? qv_path(f->file) : m.kind == RP_PAGES || m.kind == RP_FILES ? dv_side(f->file, m.kind == RP_FILES ? 3 : 0) : vu_join(f->file, ".db");
             if (m.flags & RP_LAST) rc = vu_put_file(c, m.p, m.n, VU_REPLACE, 0, err, errlen);
             else rc = v9_unlink(c) && errno != ENOENT ? VU_SYS(c) : VU_OK;
             free(c);

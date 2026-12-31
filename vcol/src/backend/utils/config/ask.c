@@ -13,19 +13,19 @@ static char *vca_data(const char *dir, const VcfEnt *e, int *there) {
     size_t cut = strlen(e->name); char *p = NULL; *there = 0;
     if (e->kind == VCF_PLK) { *there = 1; return NULL; }              /* a set says itself where its files are */
     if (e->kind == VCF_OTHER && !vcf_save(e->name)) { *there = 1; return NULL; }
-    if (e->kind >= VCF_HIST) { cut -= strlen(strrchr(e->name, '.')); char *n = vu_dup(e->name, cut); p = vu_join(dir, n); free(n); *there = vu_exists(p) != 0; return p; }
+    if (VCF_WHOLE(e->kind)) { cut -= strlen(strrchr(e->name, '.')); char *n = vu_dup(e->name, cut); p = vu_join(dir, n); free(n); *there = vu_exists(p) != 0; return p; }
     cut -= e->kind == VCF_VVL ? 8 : 6;
     char *stem = vu_dup(e->name, cut), *at = vu_join(dir, stem);
     for (size_t k = 0; k < sizeof other / sizeof *other && !*there; k++) { free(p); p = vu_join(at, other[k]); *there = vu_exists(p) != 0; }
     if (!*there) { free(p); p = vu_join(at, ".vcol"); }
     free(stem); free(at); return p;
 }
-static const char *vca_kind(int k) { static const char *const t[] = {"other", "partitions", "versions", "programs", "pages", "history", "signature", "notes"}; return k >= 1 && k <= 7 ? t[k] : t[0]; }
+static const char *vca_kind(int k) { static const char *const t[] = {"other", "partitions", "versions", "programs", "pages", "history", "signature", "notes", "archive", "branches", "files", "log"}; return k >= 1 && k <= 11 ? t[k] : t[0]; }
 /* the path under which it is found now: like its data are called */
 static char *vca_path(const char *dir, const VcfEnt *e) {
     int there; char *d = vcf_no_uid(e->uid) ? NULL : vca_data(dir, e, &there), *p = NULL;
     if (d && there) {
-        const size_t n = strlen(d); const char *end = vcf_end(e->kind); const int whole = e->kind >= VCF_HIST, cut = !whole && n > 5 && !strcmp(d + n - 5, ".vcol") ? 5 : 0;
+        const size_t n = strlen(d); const char *end = vcf_end(e->kind); const int whole = VCF_WHOLE(e->kind), cut = !whole && n > 5 && !strcmp(d + n - 5, ".vcol") ? 5 : 0;
         p = (char *)edit_xmalloc(n + 16); memcpy(p, d, n - (size_t)cut); strcpy(p + n - (size_t)cut, whole ? end + 5 : end);
     }
     free(d); return p ? p : vu_join(dir, e->name);
@@ -43,12 +43,13 @@ static int vca_right(const char *path, const VcfEnt *e, char *err, size_t errlen
         for (int k = 0; k < 3 && !rc; k++) { W5Many *m = vdb_table(d, t[k], err, errlen); if (!m || w5set_verify(m, err, errlen)) rc = vu_classify(0, err); w5set_close(m); }      /* every byte of it */
         vdb_close(d, no, sizeof no); return rc;
     }
+    if (e->kind == VCF_LOG) return flg_check(path, err, errlen);
     uint8_t *b = vd_slurp(path, 512ull << 20, &n, err, errlen), sha[32]; char why[400] = "";
     if (!b) return vu_classify(0, err);
     const int same = e->own || vfi_protected(path, NULL) == 1 || (v9_sha256(b, (size_t)n, sha), !memcmp(sha, e->sha, 32));
     if (!same) rc = vu_fail(err, errlen, VU_E_CORRUPT, "bytes of it have changed since it was written. When only a few did, it is mended the next time it is saved");
     else if (e->kind == VCF_QV && vcol_safe_programs(b, (size_t)n, sha, why, sizeof why)) rc = vu_fail(err, errlen, VU_E_CORRUPT, "%s", why);
-    else if (e->kind == VCF_DV && vcol_safe_dataset(b, (size_t)n, sha, why, sizeof why) < 0) rc = vu_fail(err, errlen, VU_E_CORRUPT, "%s", why);
+    else if (e->kind != VCF_QV && vcf_lists(e->kind) && vcol_safe_dataset(b, (size_t)n, sha, why, sizeof why) < 0) rc = vu_fail(err, errlen, VU_E_CORRUPT, "%s", why);
     else if (e->kind == VCF_DB) { WJDoc j; wj_init(&j); if (wj_parse(&j, b, n) < 0) rc = vu_fail(err, errlen, VU_E_CORRUPT, "it is no JSON"); wj_free(&j); }
     free(b); return rc;
 }
@@ -61,7 +62,7 @@ static int vca_do(LpOpt *o, const char *cfg, const char *dir, WJBuf *out, char *
     if (one && (!name || !*name || strcmp(vcf_last(name), name))) return vu_fail(err, errlen, VU_E_ARG, "'name' is the name of a file in this folder, like sales.qvcol");
     if (!strcmp(what, "take")) {
         char *p = vu_join(dir, name), *c = NULL; W5Lock l = {-1, -1};
-        if (!vcf_is(p)) rc = vu_fail(err, errlen, VU_E_ARG, "%s: only .qvcol, .dvcol, .ptn.lku, .ver.lku, .vcol.hist, .vcol.sig and .vcol.db go into Config.vcol", name);
+        if (!vcf_is(p)) rc = vu_fail(err, errlen, VU_E_ARG, "%s: only .qvcol, .dvcol, .avcol, .vvcol, .fvcol, .vcol.log, .ptn.lku, .ver.lku, .vcol.hist, .vcol.sig and .vcol.db go into Config.vcol", name);
         else if (!vcol_safe_here()) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "this library was built without the checker in Rust, so it writes no Config.vcol");
         else if (vfi_disk_stat(p, &st)) rc = VU_SYS(p);
         else if (lock_name(p, &l, err, errlen)) rc = vu_classify(0, err);
@@ -119,7 +120,7 @@ static int vca_do(LpOpt *o, const char *cfg, const char *dir, WJBuf *out, char *
             if (f1 >= 0) vfi_close(f1);
             if (f2 >= 0) vfi_close(f2);
         }
-        if (e->kind != VCF_HIST && there) {                           /* user, 2026-12-30: only histories and logs can be thrown away */
+        if (e->kind != VCF_HIST && e->kind != VCF_LOG && there) {                           /* user, 2026-12-30: only histories and logs can be thrown away */
             rc = of ? vu_fail(err, errlen, VU_E_PERM, "%s belongs to %s and cannot be thrown away. It goes together with it", name, vcf_last(of)) : vu_fail(err, errlen, VU_E_PERM, "%s belongs to the data of this folder and cannot be thrown away", name);
             free(p); free(of); vcf_let(s); return rc;
         }

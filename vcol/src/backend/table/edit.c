@@ -715,7 +715,7 @@ static uint64_t next_version(const W5Many *s) { uint64_t v = 0; if (s->ov) for (
 static int stamp_of_fd(int fd, uint8_t out[VCOL_STAMP_LEN]) {
     VHead k;
     const int is = hdr_head_fd(fd, &k);
-    if (is <= 0 || !k.stamped) return is < 0 ? -1 : 0;
+    if (is <= 0 || !hdr_in_set(&k)) return is < 0 ? -1 : 0;
     memcpy(out, k.stamp, VCOL_STAMP_LEN);
     return k.flags & VCOL_F_PARTITION ? 1 : 2;
 }
@@ -808,8 +808,7 @@ static W5Write with_part(const W5Write *w, const uint8_t *part, uint64_t len, W5
 int w5_write_tables_stamped(const char *path, const W5TableIn *tables, uint32_t n, const W5Write *w, const W5Stamp *stamp, char *err, size_t errlen) {
     if (!path || !w || !stamp || !tables) return edit_fail(err, errlen, "invalid argument");
     if (!hdr_id_ok(stamp->id, VCOL_KIND_IMAGE)) return edit_fail(err, errlen, "%s: a damaged partition id, or not that of a plain file", path);
-    VHead s = {.flags = VCOL_F_PARTITION, .may = VCOL_MAY_ALL, .stamped = 1};
-    memcpy(s.stamp, stamp->salt, VCOL_SALT_LEN); memcpy(s.stamp + VCOL_SALT_LEN, stamp->id, VCOL_PART_ID_LEN);
+    VHead s = hdr_set_new(VCOL_F_PARTITION, 0, stamp->id);
     if (w->permissions) { s.may = (uint8_t)w->permissions; if (w->permissions & 512) s.state = VCOL_S_NO_INNER; }
     const VHead *was = w5_head;
     w5_head = &s;
@@ -821,8 +820,7 @@ int w5_write_stamped(const char *path, const W5In *in, uint32_t n, const W5Write
     if (!path || !w || !stamp) return edit_fail(err, errlen, "invalid argument");
     if (vt_is(path)) return edit_fail(err, errlen, "a table in a database file is no partition file of its own");
     if (!hdr_id_ok(stamp->id, VCOL_KIND_IMAGE)) return edit_fail(err, errlen, "%s: a damaged partition id, or not that of a plain file", path);
-    VHead s = {.flags = VCOL_F_PARTITION, .may = VCOL_MAY_ALL, .stamped = 1};
-    memcpy(s.stamp, stamp->salt, VCOL_SALT_LEN); memcpy(s.stamp + VCOL_SALT_LEN, stamp->id, VCOL_PART_ID_LEN);
+    VHead s = hdr_set_new(VCOL_F_PARTITION, 0, stamp->id);
     W5Write own = *w;
     V9Stat st;
     if (!v9_stat(path, &st) && in_place_of(path, &own, err, errlen)) return -1;

@@ -32,7 +32,7 @@ pub(crate) const LOG: u8 = 35;
 pub(crate) const STATE: u8 = 36;
 /// A name with an ending that is not known here.
 const OTHER: u8 = 255;
-const KINDS: [(&str, u8); 7] = [(".ptn.lku", 1), (".ver.lku", 2), (".qvcol", 3), (".dvcol", 4), (".vcol.hist", 5), (".vcol.sig", 6), (".vcol.db", 7)];
+const KINDS: [(&str, u8); 11] = [(".ptn.lku", 1), (".ver.lku", 2), (".qvcol", 3), (".dvcol", 4), (".vcol.hist", 5), (".vcol.sig", 6), (".vcol.db", 7), (".avcol", 8), (".vvcol", 9), (".fvcol", 10), (".vcol.log", 11)];
 /// Of a running program, of this computer, or secret.
 const NEVER: [&str; 13] = [".wal", ".lock", ".readers", ".rows", ".run", ".undo", ".ckpt", ".lease", ".new", ".next", ".part", ".key", ".repl"];
 

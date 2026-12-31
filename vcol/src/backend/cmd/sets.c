@@ -46,9 +46,9 @@ static void c_set_rows(const CArgs *a, const WJBuf *b, const char *list, const c
 static int c_partitions(CArgs *a) {
     /* what each word takes behind the set: a table, then a file */
     static const struct { const char *word, *what; int table, file; } w[] = {{"list", "list", 0, 0}, {"create", "create", 0, 0}, {"add", "write", 1, 1}, {"append", "append", 1, 1}, {"update", "update", 1, 1}, {"delete", "delete", 1, 0},
-        {"read", "read", 1, 0}, {"export", "export", 1, 2}, {"where", "where", 1, 0}, {"limits", "limits", 0, 0}, {"clean", "clean", 0, 0}, {"rotate", "rotate", 0, 0}, {"rebuild", "rebuild", 0, 0}, {"pack", "pack", 0, 0}};
+        {"read", "read", 1, 0}, {"export", "export", 1, 2}, {"where", "where", 1, 0}, {"limits", "limits", 0, 0}, {"clean", "clean", 0, 0}, {"rebuild", "rebuild", 0, 0}, {"pack", "pack", 0, 0}};
     size_t k = 0; while (k < sizeof w / sizeof *w && strcmp(a->pos[0], w[k].word)) k++;
-    if (k == sizeof w / sizeof *w) return c_usage("'%s' is none of list, create, add, append, update, delete, read, export, where, limits, clean, rotate, rebuild and pack", a->pos[0]);
+    if (k == sizeof w / sizeof *w) return c_usage("'%s' is none of list, create, add, append, update, delete, read, export, where, limits, clean, rebuild and pack", a->pos[0]);
     const uint32_t want = 2 + (uint32_t)w[k].table + (w[k].file != 0); int rc = CX_OK;
     const int pack = !strcmp(w[k].word, "pack");                    /* as many files as there are */
     if (pack && a->n < 3) return c_usage("vcol partitions pack SET.ptn.lku [NAME=]FILE...");

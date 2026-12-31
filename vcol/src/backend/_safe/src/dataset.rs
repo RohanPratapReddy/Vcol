@@ -20,11 +20,13 @@ pub const MAX_DEPTH: u32 = 32;
 const ENTRY: u64 = 64;
 /// A number of a table that is none.
 const NONE: u32 = u32::MAX;
-const DATASET: u8 = 1;
+/// The object that there is once at most, and that has a fixed name.
+const ONE: u8 = 1;
 const SUMMARY: u8 = 4;
 const INPUT: u8 = 5;
-/// The last kind that is known here: a page.
-const LAST: u8 = 7;
+
+/// The files with this form: byte 53, the name of the object that there is once, the last kind that is known here. `.dvcol`, `.avcol`, `.vvcol`, `.fvcol`.
+const SORTS: [(u8, &str, u8); 4] = [(prefix::DATASET, "dataset", 7), (9, "archive", 5), (10, "versions", 6), (11, "files", 5)];
 
 /// One object. Its texts are those of the file, which was checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +44,8 @@ pub struct Object<'a> {
 /// A whole file that is right.
 #[derive(Debug, Clone)]
 pub struct Dataset<'a> {
+    /// Byte 53: 3 `.dvcol`, 9 `.avcol`, 10 `.vvcol`, 11 `.fvcol`.
+    pub sort: u8,
     /// The uid of the data file it belongs to. In the older form the id of the database and zeros behind it; all zeros: not said.
     pub of: [u8; 64],
     pub revision: u64,
@@ -73,7 +77,9 @@ fn plain(v: &Json, deep: u32) -> bool {
 impl<'a> Dataset<'a> {
     /// `b`: the file as it lies on the disk.
     pub fn open(b: &'a [u8]) -> Result<Dataset<'a>> {
-        prefix::objects(b, prefix::DATASET)?;
+        let (sort, one, most) = *SORTS.iter().find(|s| b.get(53) == Some(&s.0)).unwrap_or(&SORTS[0]);
+        prefix::objects(b, sort)?;
+        let pages = sort == prefix::DATASET;
         let end = repair::whole_objects(b)?;
         need!(end <= MAX_BYTES, Error::LimitExceeded { limit: "bytes of summaries and pages", value: end, max: MAX_BYTES });
         let file = slice(b, 0, end)?;
@@ -109,13 +115,14 @@ impl<'a> Dataset<'a> {
             let v = Json::parse(text.as_bytes())?;
             need!(matches!(v, Json::Object(_)), odd("the text of an object is not a JSON object"));
             need!(plain(&v, 0), odd("a text that is too deep, or with a number that is too large"));
-            let known = kind <= LAST && form == 1;
+            let known = kind <= most && form == 1;
+            need!(pages || table == NONE, odd("an object that names a table"));
             newer |= !known;
             // summaries and inputs are named by formulas, which do not look at capitals: they share one set of names
-            let named = kind == SUMMARY || kind == INPUT;
+            let named = pages && (kind == SUMMARY || kind == INPUT);
             let same = if named { (SUMMARY, name.to_ascii_lowercase()) } else { (kind, name.to_owned()) };
             need!(names.insert(same), odd("two objects with the same name"));
-            need!(!known || kind != DATASET || name == "dataset", odd("the dataset has another name"));
+            need!(!known || kind != ONE || name == one, odd("the object that there is once has another name"));
             need!(!known || !named || formula_name(name), odd("a summary or an input with a name that no formula can have"));
             kinds[usize::from(kind) / 8] |= 1 << (kind % 8);
             last = number;
@@ -124,13 +131,18 @@ impl<'a> Dataset<'a> {
         }
         need!(at == end, extent("something stands behind the last object"));
         need!(file[56..88] == kinds, odd("the header names other kinds of objects than there are"));
-        Ok(Dataset { of: head.of, revision, time: head.time, next, digest, newer, objects })
+        Ok(Dataset { sort, of: head.of, revision, time: head.time, next, digest, newer, objects })
     }
 }
 
 /// The bytes of such a file, for tests: nothing is looked at. `next` 0: the one behind the largest.
 #[cfg(any(test, feature = "writer"))]
 pub fn write(of: [u8; 64], revision: u64, time: u64, next: u64, objects: &[Object<'_>]) -> Vec<u8> {
+    write_as(prefix::DATASET, of, revision, time, next, objects)
+}
+/// The same for one of the other sorts.
+#[cfg(any(test, feature = "writer"))]
+pub fn write_as(sort: u8, of: [u8; 64], revision: u64, time: u64, next: u64, objects: &[Object<'_>]) -> Vec<u8> {
     let (mut list, mut data, mut kinds) = (Vec::new(), Vec::new(), [0u8; 32]);
     let at = if crate::format::is_zero(&of[16..]) { 320 } else { 512 } + ENTRY * objects.len() as u64;
     for o in objects {
@@ -145,7 +157,7 @@ pub fn write(of: [u8; 64], revision: u64, time: u64, next: u64, objects: &[Objec
         crate::integrity::pad8(&mut data);
         kinds[usize::from(o.kind) / 8] |= 1 << (o.kind % 8);
     }
-    let mut h = prefix::new_objects(prefix::DATASET, objects.len() as u64, &kinds, &sha256(&list), &contents(&list));
+    let mut h = prefix::new_objects(sort, objects.len() as u64, &kinds, &sha256(&list), &contents(&list));
     let next = if next > 0 { next } else { objects.iter().map(|o| u64::from(o.number)).max().unwrap_or(0) + 1 };
     h[104..112].copy_from_slice(&next.to_le_bytes());
     let h = prefix::new_beside(h, &of, revision, time, list.len() as u64, data.len() as u64);
@@ -184,6 +196,25 @@ mod tests {
         assert_eq!(d.digest[..], b[112..144]);
         assert!(Dataset::open(&file(&[])).unwrap().objects.is_empty());
         assert!(Dataset::open(&write([0; 64], 1, 0, 0, &some())).is_ok(), "a plain file has no id");
+    }
+    /// The files about archives, versions and file systems have the same form, with other kinds.
+    #[test]
+    fn other_sorts() {
+        for (sort, one, last) in [(9, "archive", 5), (10, "versions", 6), (11, "files", 5)] {
+            let make = |v: &[Object<'_>]| write_as(sort, [7; 64], 1, 0, 0, v);
+            let good = make(&[o(1, 1, one, "{}"), o(2, 3, "3", "{\"title\":\"x\"}"), o(3, last, "2 x", "{}")]);
+            let d = Dataset::open(&good).unwrap();
+            assert_eq!((d.sort, d.newer, d.objects.len()), (sort, false, 3));
+            assert!(crate::SafeFile::open_buf(&good[..], &Default::default()).is_err());
+            for k in 0..good.len() {
+                let mut b = good.clone();
+                b[k] ^= 1;
+                assert!(Dataset::open(&b).is_err(), "sort {sort}, byte {k}");
+            }
+            assert!(Dataset::open(&make(&[o(1, last + 1, "x", "{}")])).unwrap().newer);
+            assert!(Dataset::open(&make(&[o(1, 1, "dataset", "{}")])).is_err());
+            assert!(Dataset::open(&make(&[Object { table: Some(1), ..o(1, 3, "x", "{}") }])).is_err());
+        }
     }
     /// Every single bit of the file counts.
     #[test]

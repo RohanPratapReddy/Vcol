@@ -1541,7 +1541,7 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
     const uint32_t more = vcol_hdr_more(all);
     if (more && (f->base || hlen < VCOL_HDR_LEAST + more)) FAIL("bad header");      /* only the image at the start of a file is that of a partition file or of a version */
     { const char *no = hdr_ident_wrong(all); if (no) FAIL("%s", no); }
-    if (vcol_hdr_stamped(all) && !hdr_id_ok(all + VCOL_OFF_PART_ID, VCOL_KIND_IMAGE)) FAIL("damaged partition id or version id");
+    if (vcol_hdr_placed(all) && !hdr_id_ok(all + vcol_hdr_id_at(all), VCOL_KIND_IMAGE)) FAIL("damaged partition id or version id");
     f->fixed = all + vcol_hdr_at(all);
     if (r64(f->fixed + VCOL_B_LEN) != len || r64(f->fixed + VCOL_B_HLEN) != hlen) FAIL("bad header");
     const uint32_t before = vcol_hdr_at(all) - (192 - VCOL_B_BODY);
@@ -2485,9 +2485,12 @@ static int hdr_guess(const uint8_t h[HDR_READ], uint64_t size, VHead *k) {
         k->stamped = more == VCOL_STAMP_LEN; k->ident = more == VCOL_IDENT_LEN;
         const uint64_t n = hdr_g64(h + at + VCOL_B_HLEN), len = hdr_g64(h + at + VCOL_B_LEN);
         if (n % 8 || n < VCOL_HDR_LEAST || n > HDR_MOST || len > size || len < n + FOOT) continue;
-        if (!k->stamped) { k->flags &= (uint8_t)~VCOL_F_PARTITION; k->state &= (uint8_t)~(VCOL_S_VERSION | VCOL_S_DIFF); if (k->ident) memcpy(k->uid, h + VCOL_OFF_UID, VCOL_UID_LEN); return 0; }
+        const int placed = k->ident && hdr_id_ok(h + VCOL_OFF_PLACE, VCOL_KIND_IMAGE);
+        if (k->ident) memcpy(k->uid, h + VCOL_OFF_UID, VCOL_UID_LEN);
+        if (placed) memcpy(k->stamp + VCOL_SALT_LEN, h + VCOL_OFF_PLACE, VCOL_PART_ID_LEN);
+        else if (!k->stamped) { k->flags &= (uint8_t)~VCOL_F_PARTITION; k->state &= (uint8_t)~(VCOL_S_VERSION | VCOL_S_DIFF); return 0; }
         if (!(k->flags & VCOL_F_PARTITION) && !(k->state & VCOL_S_VERSION)) return -1;      /* one or the other: nobody can say which */
-        memcpy(k->stamp, h + VCOL_OFF_SALT, VCOL_STAMP_LEN);
+        if (k->stamped) memcpy(k->stamp, h + VCOL_OFF_SALT, VCOL_STAMP_LEN);
         return 0;
     }
     return -1;

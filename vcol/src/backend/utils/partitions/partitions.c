@@ -188,7 +188,7 @@ static int vpt_head_hash(int fd, const char *path, const uint8_t *salt, uint8_t 
     if (vpt_rd(fd, h, sizeof h, 0)) return VU_SYS(path);
     if (!vcol_hdr_prefix_ok(h)) return vu_fail(err, errlen, VU_E_CORRUPT, "%s: no Vcol file", path);
     const int more = vcol_hdr_stamped(h);
-    if (id) { if (more) memcpy(id, h + VCOL_OFF_PART_ID, 32); else memset(id, 0, 32); }
+    if (id) { if (vcol_hdr_placed(h)) memcpy(id, h + vcol_hdr_id_at(h), 32); else memset(id, 0, 32); }
     if (h[VCOL_OFF_FLAGS] & VCOL_F_DB) {                              /* a database file: its first bytes and the id of its root (section 2) */
         VReg *r = vr_look(path, err, errlen);
         if (!r) return vpt_w5(err, VU_E_CORRUPT);
@@ -258,8 +258,10 @@ static int vpt_facts(const char *path, PlkFile *f, char *err, size_t errlen) {
     if (v9_fstat(fd, &st)) { rc = VU_SYS(path); goto out; }
     f->size = (uint64_t)st.st_size;
     {
-        uint8_t k[VCOL_HDR_PREFIX_LEN];
-        if (vpt_rd(fd, k, sizeof k, 0)) { rc = VU_SYS(path); goto out; }
+        uint8_t k[HDR_READ];
+        const int is = hdr_get(fd, k);
+        if (is < 0) { rc = VU_SYS(path); goto out; }
+        if (is && vcol_hdr_ident(k)) memcpy(f->uid, k + VCOL_OFF_UID, VCOL_UID_LEN); else memset(f->uid, 0, VCOL_UID_LEN);
         if (vcol_hdr_prefix_ok(k) && k[VCOL_OFF_FLAGS] & VCOL_F_DB) { rc = vpt_facts_db(path, fd, f, err, errlen); goto out; }
     }
     f->end = w5_content_end_fd(fd, f->size);                          /* without repair bytes and without a seal */
@@ -511,7 +513,7 @@ static int vpt_probe(VptSet *s, char **paths, uint32_t n, int hint, VptCands *cs
         uint64_t file;
         ptn_key(j->hash, j->id, key);
         if (!plk_find_key(s->p, key, &file)) { vpt_cand_add(cs, file, j->path, VPT_ROT_NONE, hint, &fr[file]); continue; }
-        /* the id is ours, the hash is not: an open rotation, or a salt changed without the lookup file */
+        /* the id is ours, the hash is not: an open rotation (older files), or a uid changed without the lookup file */
         int found = 0;
         uint8_t salt[32], nh[32];
         for (uint32_t q = 0; !found; q++) {
@@ -526,7 +528,7 @@ static int vpt_probe(VptSet *s, char **paths, uint32_t n, int hint, VptCands *cs
         }
         for (uint64_t q = 0; !found && q < nf; q++)
             if ((fr[q].flags & PLK_FILE_REMOVED) && !memcmp(fr[q].id, j->id, 32)) { vpt_warn(s, "%s: partition %llu was removed from the set when all its rows were deleted: the file is not used and may go", j->path, (unsigned long long)d.number); found = 1; }
-        if (!found) vpt_warn(s, "%s: partition %llu of the set, but its header hash is not known: its salt was changed since, or it was written anew without the lookup file, "
+        if (!found) vpt_warn(s, "%s: partition %llu of the set, but its header hash is not known: it was written anew without the lookup file, its uid was changed, "
                                 "or it is an older state from before a fold. It is not used; a writer can take it in again", j->path, (unsigned long long)d.number);
     }
     for (uint32_t k = 0; k < n; k++) free(seen[k]);
@@ -616,14 +618,12 @@ static int vpt_find(VptSet *s, char *err, size_t errlen) {
                 const char *sl = strrchr(lk[k].path, '/');
                 if (!sl) continue;
                 char *full = vu_path(s->rdir, lk[k].path);
-                uint8_t h[48];
-                int fd = v9_open(full, (O_RDONLY | O_CLOEXEC) | O_BINARY);
-                if (fd >= 0 && !vpt_rd(fd, h, sizeof h, 0) && plk_sniff(h, sizeof h) == 1 && !memcmp(h + 32, plk_head(s->p)->set, 16)) {
+                PlkHead h;
+                if (lku_peek(full, VCOL_SORT_PARTS, &h) && !memcmp(h.set, plk_head(s->p)->set, 16)) {
                     skip = (char **)conv_xrealloc(skip, ((size_t)nskip + 1) * sizeof *skip);
                     skip[nskip++] = vpt_dup(lk[k].path, (size_t)(sl - lk[k].path + 1));
                     vpt_warn(s, "%s: a lookup file of the same set in a folder below: that folder is a backup of the set and is left alone", full);
                 }
-                if (fd >= 0) v9_close_fd(fd);
                 free(full);
             }
             vu_files_free(lk, nlk);
@@ -879,7 +879,7 @@ static int vpt_writer_tasks(VptSet *s, char *err, size_t errlen) {
     if (!rc && any) rc = vpt_commit(s, &l, err, errlen);
     plk_log_free(&l);
     if (rc) return rc;
-    /* copies: each gets a new salt, so a key of its own, and a row of its own (flag 32). A crash between the salt and the record leaves a copy that the next opening
+    /* copies: each gets a new uid, so a key of its own, and a row of its own (flag 32). A crash between the uid and the record leaves a copy that the next opening
      * names in a warning; it is never read as a part of a table either way */
     if (!s->ncopy) return VU_OK;
     VptAdd a;
@@ -893,7 +893,10 @@ static int vpt_writer_tasks(VptSet *s, char *err, size_t errlen) {
         PlkFile r = fr[c->current];
         V9Stat st;
         if (v9_stat(c->path, &st)) continue;
-        if ((rc = vpt_salt_new((uint64_t)st.st_size, 0, 0, salt, err, errlen)) || (rc = vpt_put_salt(c->path, salt, err, errlen)) || (rc = vpt_facts(c->path, &r, err, errlen))) break;
+        if (lku_zero(r.uid, 0, VCOL_UID_LEN)) rc = vpt_salt_new((uint64_t)st.st_size, 0, 0, salt, err, errlen) ? vu_classify(0, err) : vpt_put_salt(c->path, salt, err, errlen);      /* a file from before there were uids */
+        else rc = id_give(c->path, c->path, 1, err, errlen);
+        if (rc || (rc = vpt_facts(c->path, &r, err, errlen))) break;
+        if (!memcmp(r.hash, fr[c->current].hash, 32)) { vpt_warn(s, "%s: a copy of a file of the set that is sealed, signed or damaged, so it cannot become a file of its own. It is left alone", c->path); continue; }
         const size_t dl = strlen(s->rdir);
         const char *rel = !strncmp(c->path, s->rdir, dl) && c->path[dl] == '/' ? c->path + dl + 1 : NULL;
         r.flags = (r.flags | PLK_FILE_COPY) & ~(uint32_t)PLK_FILE_MAPS;
@@ -2029,8 +2032,8 @@ static int vpt_write_file(const VptSet *s, const char *path, const char *dbn, co
                           const VptSay *y, char *err, size_t errlen) {
     W5Stamp st;
     memset(&st, 0, sizeof st);
-    int rc = vpt_salt_new(bytes, tn ? 0 : rows, tn ? 0 : n, st.salt, err, errlen);
-    if (!rc) rc = vpt_id_new(s, number, tn ? PTN_KIND_DB : PTN_KIND_IMAGE, maps, st.id, err, errlen);
+    (void)bytes;
+    int rc = vpt_id_new(s, number, tn ? PTN_KIND_DB : PTN_KIND_IMAGE, maps, st.id, err, errlen);
     if (rc) return rc;
     if (!tn) {
         st.part = y->part; st.part_len = y->part_len;
@@ -2498,7 +2501,7 @@ int vpt_write_tables(VptSet *s, const char *file, const W5TableIn *in, uint32_t 
     PlkFile fr;
     char sname[80], *rel = NULL, *path = NULL;
     vpt_safe(file && *file ? file : in[0].name, sname, sizeof sname);
-    if (!(rc = vpt_salt_new(bytes, 0, 0, st.salt, err, errlen)) && !(rc = vpt_id_new(s, number, PTN_KIND_IMAGE, 0, st.id, err, errlen)) && !(path = vpt_new_path(s, sname, "tables", number, &rel))) rc = vu_fail(err, errlen, VU_E_EXISTS, "no free name for the file of the tables");
+    if (!(rc = vpt_id_new(s, number, PTN_KIND_IMAGE, 0, st.id, err, errlen)) && !(path = vpt_new_path(s, sname, "tables", number, &rel))) rc = vu_fail(err, errlen, VU_E_EXISTS, "no free name for the file of the tables");
     int made = 0;
     if (!rc) { if (w5_write_tables_stamped(path, own, n, w, &st, err, errlen)) rc = vpt_w5(err, VU_E_IO); else { made = 1; rc = vpt_new_row(s, &a, path, rel, 0, n, &fr, err, errlen); } }
     for (uint32_t k = 0; k < n && !rc; k++) {
@@ -3063,59 +3066,6 @@ out:
     for (uint32_t j = 0; j < ngn; j++) { free(gn[j].x); vpt_blk_free(&gn[j].blk); }
     free(hs); free(nh); free(u); free(there); free(dt); free(dg); free(touched); free(empty); free(gn); free(written); free(nf);
     return rc ? rc : vpt_changed(s, now, err, errlen);
-}
-
-int vpt_rotate(VptSet *s, uint64_t file, char *err, size_t errlen) {
-    VU_ERR;
-    int rc = vpt_writer(s, err, errlen);
-    if (!rc) rc = vpt_may(s, VCOL_MAY_WRITE | VCOL_MAY_PARTITION, err, errlen);
-    if (rc) return rc;
-    if (file >= s->nf) return vu_fail(err, errlen, VU_E_ARG, "no file %llu in the set", (unsigned long long)file);
-    VptFile *f = &s->f[file];
-    if (f->state == VPT_F_ROTATING) return vu_fail(err, errlen, VU_E_BUSY, "%s: a rotation of it is open already", f->path);
-    if (f->state != VPT_F_GOOD || !f->path) return vu_fail(err, errlen, VU_E_CONFLICT, "file %llu is not here as the lookup file knows it: no new salt", (unsigned long long)file);
-    uint64_t nf, rows = 0, cols = 0;
-    const PlkFile *fr = vpt_frows(s, &nf);
-    if (!(fr[file].flags & PLK_FILE_DB)) {                            /* a database file: 0 and 0 go into its salt */
-        VptH *x;
-        W5FileTables t;
-        if (w5file_tables(f->path, &t, err, errlen)) return vpt_w5(err, VU_E_CORRUPT);
-        const int named = t.named;                                    /* several tables: 0 and 0 as well */
-        w5file_tables_free(&t);
-        if (!named) {
-            if ((rc = vpt_handle(s, file, PLK_NONE32, PLK_NONE32, &x, err, errlen))) return rc;
-            rows = x->rows; cols = w5set_ncols(x->m);
-        }
-    }
-    uint8_t salt[32], nh[32];
-    if ((rc = vpt_salt_new(fr[file].size, rows, cols, salt, err, errlen))) return rc;
-    int fd = v9_open(f->path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
-    if (fd < 0) return VU_SYS(f->path);
-    rc = vpt_head_hash(fd, f->path, salt, nh, NULL, err, errlen);
-    v9_close_fd(fd);
-    if (rc) return rc;
-    PlkLog l;
-    /* 1 the record: from here on the old and the new hash are good */
-    plk_log_init(&l);
-    plk_log_rotation(&l, file, salt, nh);
-    if ((rc = vpt_commit(s, &l, err, errlen))) return rc;
-    f = &s->f[file];
-    f->state = VPT_F_ROTATING;
-    /* 2 the salt into the file */
-    vpt_drop(f);
-    if ((rc = vpt_put_salt(f->path, salt, err, errlen))) return rc;   /* the rotation stays open: the next writer ends it */
-    f->rot = VPT_ROT_DONE;
-    /* 3 the row with the new hash: from here on only the new one */
-    fr = vpt_frows(s, &nf);
-    PlkFile r = fr[file];
-    if ((rc = vpt_facts(f->path, &r, err, errlen))) return rc;
-    if (memcmp(r.hash, nh, 32)) return vu_fail(err, errlen, VU_E_CORRUPT, "%s: after its new salt its header hash is not the one of the rotation", f->path);
-    r.state = plk_head(s->p)->state + 1; r.time = vu_now_ms();
-    plk_log_init(&l);
-    plk_log_put(&l, PLK_SEC_FILES, file, &r, sizeof r);
-    if ((rc = vpt_commit(s, &l, err, errlen))) return rc;
-    f->state = VPT_F_GOOD; f->rot = VPT_ROT_NONE;
-    return VU_OK;
 }
 
 /* ================================================================ the lookup file is lost (section 17): made again from the files */

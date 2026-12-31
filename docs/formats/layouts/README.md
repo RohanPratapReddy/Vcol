@@ -19,6 +19,8 @@ Diagrams, tables of offsets and rules, for people who write a reader or look at 
 | [History](history.md) | Bytes of the history of a file. |
 | [`.qvcol`](qvcol.md) | Bytes of a file with programs. |
 | [`.dvcol`](dvcol.md) | Bytes of a file with pages. |
+| [`.avcol`, `.vvcol`, `.fvcol`](descriptions.md) | Titles, tags and views of archives, versions and file systems. |
+| [`.vcol.log`](file-log.md) | Bytes of the log of a file. |
 | [`Config.vcol` and packages](config-and-packages.md) | Bytes of both. |
 | [Safe files](safe-class.md) | What a safe reader takes and checks. |
 | [Signatures, seals and encryption](seals.md) | Bytes of the proofs. |

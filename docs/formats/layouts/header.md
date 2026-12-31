@@ -31,10 +31,10 @@ A file begins with a **prefix** of 256 bytes, which speaks about the file. Behin
 | 0 | 34 | `volumetric columnar storage format` |
 | 34 | 16 | version `vDDDD.DDDD.DDDDD`: byte 0 is `v`, bytes 5 and 10 are `.`, every other byte is an ASCII digit. This version writes `v0000.0000.00000` |
 | 50 | 1 | kind. Bits 0-1: encrypted, 0 no, 1 structure only, 3 everything, 2 refused. Bit 2 partition file, 3 archive (only with 5), 4 file system (only with 5, never with 3), 5 database, 6 log, 7 checkpoint |
-| 51 | 1 | state. Bit 0 always 1; 1 the file grows; 2 external version; 3 diff (only with 2); 4 it keeps no versions inside; 5 it has an identity (not with 2, nor with bit 2 of byte 50); the others 0 |
+| 51 | 1 | state. Bit 0 always 1; 1 the file grows; 2 external version; 3 diff (only with 2); 4 it keeps no versions inside; 5 it has an identity; the others 0 |
 | 52 | 1 | permissions, a bit each: 0 read, 1 write, 2 append, 3 create, 4 delete, 5 update, 6 version, 7 partitions |
 | 53 | 1 | 0. 1: a file of programs, `.qvcol` ([`.qvcol`](qvcol.md)); a reader of data refuses it |
-| | | 2: a history ([History](history.md)). 3 `.dvcol` ([`.dvcol`](dvcol.md)), 4 `Config.vcol`, 5 package, 6 part of a package ([`Config.vcol` and packages](config-and-packages.md)) |
+| | | 2: a history ([History](history.md)). 3 `.dvcol` ([`.dvcol`](dvcol.md)), 4 `Config.vcol`, 5 package, 6 part of a package ([`Config.vcol` and packages](config-and-packages.md)), 7 `.ptn.lku` ([Sets of partitions](partition-sets.md)), 8 `.ver.lku` ([Versions beside a file](version-files.md)), 9 `.avcol`, 10 `.vvcol`, 11 `.fvcol` ([Descriptions](descriptions.md)), 12 `.vcol.log` ([Log of a file](file-log.md)) |
 | 54 | 2 | 0 |
 | 56 | 32 | types that may be in the file, bit `i` at byte `56 + i / 8`: 0 uint, 1 int, 2 float, 3 bool, 4 char, 5 complex, 6 struct, 7 enum, 8 byte, 9 fraction, 10 text, 11 nominal, 12 ordinal, 13 image, 14 video, 15 audio, 16 video with audio, 17 vector, 18 matrix, 19 tensor, 20 graph, 21 tree, 22 state machine, 23 json, 24 yaml, 25 datetime, 26 decimal, 27 table, 28 code, 29 URL, 30 e-mail, 31 phone, 32 `vcol` |
 | 88 | 8 | size of the file with everything in it |
@@ -43,8 +43,8 @@ A file begins with a **prefix** of 256 bytes, which speaks about the file. Behin
 | 144 | 32 | SHA-256 of the metadata |
 | 176 | 32 | digest of all data ([Digests of the data](#digests-of-the-data)) |
 | 208 | 3 x (8+8) | repair bytes ([Repair bytes](partitions.md#repair-bytes)) of header, metadata and data: start and size of each |
-| 256 | 64+64 | only with bit 5 of byte 51: uid, zeros (*Identity*, below) |
-| 256 | 32+32 | only in a partition file and in an external version: salt and id |
+| 256 | 64+64 | only with bit 5 of byte 51: uid; zeros, or in a partition file and an external version its 32-byte id and 32 zeros (*Identity*, below) |
+| 256 | 32+32 | only in an older partition file or external version, without bit 5: salt and id |
 
 *Header of the image,* from `B`:
 
@@ -68,7 +68,7 @@ A file begins with a **prefix** of 256 bytes, which speaks about the file. Behin
 
 *Size and repair bytes.* Always: start + size of the third part = size of the file. Without `FEC5`: `0, 0, 0, 0, size, 0`. With it the parts touch: start + size of one is the start of the next. A size that is not the real one means that the file was cut off, or that something was put behind it. In a small file one stripe of repair bytes covers several parts; then an earlier part has size 0 or reaches up to the next one.
 
-*Files beside the data* (`.qvcol`, `.dvcol`, `.vcol.hist`: 1, 3 and 2 at 53) have **512 bytes** before their content, when the data they are about have a uid. Bit 5 of byte 51 is set, and the digest covers bytes 0 .. 512:
+*Files beside the data* (1, 2, 3 and 9 to 12 at 53) have **512 bytes** before their content, when the data they are about have a uid. Bit 5 of byte 51 is set, and the digest covers bytes 0 .. 512:
 
 | at | bytes | |
 |---|---|---|
@@ -90,25 +90,26 @@ In a history 448 .. 511 are 0. For data without a uid (from before there were ui
 
 *Encrypted files:* types, rows, columns and the digests of metadata and data are 0; permissions, size, repair bytes, salt and id can be read.
 
-*Identity* (bit 5 of byte 51). 128 bytes stand between the prefix and what follows, so `B` = 384. New files with data have it; partition files and external versions do not yet, and keep salt and id.
+*Identity* (bit 5 of byte 51). 128 bytes stand between the prefix and what follows, so `B` = 384. Every new file has it.
 
 | offset | size | field |
 |---|---|---|
 | 256 | 32 | uid, upper half: the *first hash*, the SHA-256 of the header as it was first written, with the uid as zeros |
 | 288 | 32 | uid, lower half: a counter of the computer that made the file, little-endian. It begins at a random number and is never given twice |
-| 320 | 64 | 0; anything else is refused |
+| 320 | 32 | the id of a partition file or an external version (below); else 0 |
+| 352 | 32 | 0; anything else is refused |
 
 The uid says which file this is. It stays the same whatever is changed in the file: changes, folds, joins, vacuum, other rows written over it. It MUST NOT be all zeros. The digest of the header covers it, and so do signatures. An image or a table inside of another file has none (bit 5 is 0 there): whoever puts a file into another one takes the 128 bytes out, and corrects every place that counts from the start of the image. A copy made byte by byte has the same uid. Programs from before 2026-12-31 refuse files with bit 5.
 
-*Partition files and external versions.* The id, 32 bytes at 288:
+*Partition files and external versions.* The id, 32 bytes at 320. In files from before there were uids it stands at 288, behind a random salt of 32 bytes; these keep their form when they are changed:
 
-| offset | size | partition file (bit 2 of byte 50) | external version (bit 2 of byte 51) |
+| in the id | size | partition file (bit 2 of byte 50) | external version (bit 2 of byte 51) |
 |---|---|---|---|
-| 288 | 8+16 | partition number u64; set id | version number u64; family id |
-| 312 | 1+1+2 | 1 one image or container, 2 database file; form 1; flags | 1 table, 2 database, 3 set of partition files; form 1; 0 |
-| 316 | 4 | CRC-32 of bytes 288 .. 315 | the same |
+| 0 | 8+16 | partition number u64; set id | version number u64; family id |
+| 24 | 1+1+2 | 1 one image or container, 2 database file; form 1; flags | 1 table, 2 database, 3 set of partition files; form 1; 0 |
+| 28 | 4 | CRC-32 of the 28 bytes before | the same |
 
-A file is never both. The salt is random and can be changed without touching the data: digests, signatures, seals and repair bytes take it as zero. Changes, folds, joins and vacuum keep salt and id. In a `FEC5` block of such a file flag 1 is set (byte 5 of its header): the salt counts as zero in shards, parity and the copy of the header, and a repair leaves the salt of the file alone. A database file has no image at byte 0: its first block may begin at `B`.
+A file is never both. In the older form the salt is random and can be changed without touching the data: digests, signatures, seals and repair bytes take it as zero. Changes, folds, joins and vacuum keep salt and id. In a `FEC5` block of such a file flag 1 is set (byte 5 of its header): the salt counts as zero in shards, parity and the copy of the header, and a repair leaves the salt of the file alone. A database file has no image at byte 0: its first block may begin at `B`.
 
 *Column table:* `CTB5`, per column (number, name length, dtype), `ctb5`. Dtype codes and their widening to 2 or 4 bytes are those of [Type codes](metadata.md#type-codes).
 

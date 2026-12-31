@@ -19,7 +19,7 @@
 #include "race/race.h"
 
 static _Thread_local uint32_t vlog_calls;                              /* the operations this thread is in, a bit for each VCOL_OP_; the highest bit: any other */
-typedef struct { vcol_timer t; uint32_t was; int op, sub, on; const char *what; int quiet; } VlogHook;      /* on: 1: the log, 2: the audit trail. what: the shape of a command. quiet: nothing for the audit trail */
+typedef struct { vcol_timer t; uint32_t was; int op, sub, on; const char *what; int quiet; uint64_t began; } VlogHook;      /* on: 1: the log, 2: the audit trail. what: the shape of a command. quiet: nothing for the audit trail */
 static _Thread_local const char *vlog_touched;                          /* the first change of a database inside the outer call, for the audit trail */
 #define VLOG_BIT(op) ((op) < 0 ? 1u << 31 : 1u << (op))
 #define VLOG_OUTER (VLOG_BIT(VCOL_OP_OPEN) | VLOG_BIT(VCOL_OP_OPEN_SAFE) | VLOG_BIT(VCOL_OP_READ) | VLOG_BIT(VCOL_OP_WRITE) | VLOG_BIT(VCOL_OP_APPEND) | VLOG_BIT(VCOL_OP_UPDATE) | VLOG_BIT(VCOL_OP_STATEMENT))
@@ -50,8 +50,12 @@ static inline int vlog_audit_on(void) {
 #define VLOG_LEAVE(h) ((void)0)
 #endif
 
+/* the log of the file itself (utils/filelog): an outer call that names a file, or fails */
+static void flg_saw(int op, const char *func, const char *path, int rc, uint64_t rows, uint64_t ns, const char *err);
+static inline uint64_t vlog_ns(void) { struct timespec t; return clock_gettime(CLOCK_MONOTONIC, &t) ? 0 : (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+static inline void vlog_file(const VlogHook *c, int rc, const char *path, uint64_t rows, const char *err, const char *func) { if (path) flg_saw(c->op, func, path, rc, rows, c->began ? vlog_ns() - c->began : 0, err); }
 static inline VlogHook vlog_in(int op, int sub, char *err, size_t errlen) {
-    VlogHook c = {{0, op}, vlog_calls, op, sub, 0, NULL, 0};
+    VlogHook c = {{0, op}, vlog_calls, op, sub, 0, NULL, 0, vlog_calls ? 0 : vlog_ns()};
 #ifndef VCOL_NO_LOGGING
     if (!c.was) vcol_log_from_env();
     if ((c.on = vlog_on() | vlog_audit_on() << 1)) {
@@ -100,5 +104,6 @@ static void vlog_out(VlogHook *c, int rc, const char *path, uint64_t rows, const
 #define VLOG_DONE(c, rc, path, rows) do { \
         vlog_calls = (c).was; \
         if ((c).on) { int r_ = (rc); vlog_out(&(c), r_, path, r_ < 0 ? 0 : (uint64_t)(rows), err, errlen, __LINE__, __func__); } \
+        if (!(c).was) { int q_ = (rc); vlog_file(&(c), q_, path, q_ < 0 ? 0 : (uint64_t)(rows), errlen ? err : NULL, __func__); } \
     } while (0)
 #endif

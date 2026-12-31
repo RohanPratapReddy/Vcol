@@ -623,6 +623,12 @@ export function blocks(command: object, path?: string): Promise<any>;
 export function dataset(what: 'list' | 'get' | 'uses' | 'save' | 'drop' | 'rename', path: string, options?: object): Promise<any>;
 /** What lies in the Config.vcol of a folder, the file that holds what belongs to its data. path: the folder or a file in it. See utils/config/config.h */
 export function config(what: 'list' | 'check' | 'out' | 'take' | 'drop' | 'tidy', path: string, options?: object): Promise<any>;
+/** Which file it is, whatever it is called; 'new': a copy made by hand becomes a file of its own. See utils/identity/identity.h */
+export function identity(what: 'show' | 'new', path: string): Promise<any>;
+/** What was done with a file and how that went. See utils/filelog/filelog.h */
+export function filelog(what: 'on' | 'off' | 'state' | 'list' | 'flush' | 'discard', path: string, options?: object): Promise<any>;
+/** What people say about an archive, versions or a file system. See utils/notes/notes.h */
+export function descriptions(what: 'list' | 'get' | 'save' | 'drop', path: string, options?: object): Promise<any>;
 /** NAME.pkg.vcol, data and all that belongs to them as one file, to send or keep. See utils/package/package.h */
 export function pack(what: 'pack' | 'list' | 'check' | 'unpack' | 'join', options: object): Promise<any>;
 /** A Vcol file that lies in another one: its use and tables, whether all of it is right, a name to read it by in this process. See utils/nested/nested.h */
@@ -698,7 +704,7 @@ export type HistoryOp = 'write' | 'append' | 'update' | 'delete' | 'move' | 'cre
 export function history(what: 'on' | 'off' | 'state' | 'list', path: string,
   options?: { most?: number; table?: string; kind?: HistoryOp; who?: string; from?: string; to?: string; skip?: number; limit?: number }): Promise<any>;
 /** Tables cut into many files, by rows, by columns or both. path: the lookup file of the set, NAME.ptn.lku. Options and answers: utils/partitions/sets.h */
-export function partitions(what: 'write' | 'append' | 'update' | 'delete' | 'read' | 'export' | 'where' | 'pack' | 'list' | 'create' | 'limits' | 'clean' | 'rotate' | 'rebuild', path: string, options?: PartitionOptions): Promise<any>;
+export function partitions(what: 'write' | 'append' | 'update' | 'delete' | 'read' | 'export' | 'where' | 'pack' | 'list' | 'create' | 'limits' | 'clean' | 'rebuild', path: string, options?: PartitionOptions): Promise<any>;
 /** A task in the threads of the library: await work('sql', { path, sql: 'SELECT ..' }). Changes of one file are done in the order in which they were started. */
 export const work: {
   <T = any>(op: string, options?: WorkOptions): WorkTask<T>;

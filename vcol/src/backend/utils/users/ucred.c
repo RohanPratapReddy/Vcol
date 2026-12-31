@@ -751,7 +751,7 @@ int vuc_protect(VucStore *c, const char *path, int on, char *err, size_t errlen)
     if (!rc && is == on) rc = vu_fail(err, errlen, VU_E_EXISTS, on ? "%s: it is protected already" : "%s: it is not protected", path);
     if (!rc && !on && vfi_guard(full, key)) rc = VU_SYS(path);
     if (!rc && !vdb_is(full)) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: only database files can be protected (a single table: vcol seal --level 3)", path);
-    if (!rc && on) { char *g = dv_path(full); if (vu_exists(g) > 0) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: it holds the summaries and pages of this file, with names and values that everybody could go on reading: move it away first", g); free(g); }
+    if (!rc && on) { char *g = NULL; if (dv_any(full, &g)) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: it holds the summaries and pages of this file, with names and values that everybody could go on reading: move it away first", g); free(g); }
     memset(&o, 0, sizeof o);
     if (!rc && !(rc = vdb_open(full, &o, &d, err, errlen))) { rc = vdb_do(d, VDB_DO_CHECKPOINT, NULL, NULL, NULL, err, errlen) < 0 ? vu_classify(0, err) : VU_OK; const int r = vdb_close(d, rc ? e : err, rc ? sizeof e : errlen); if (!rc) rc = r; }
     if (!rc && !(rc = vt_take_lock(full, &l, err, errlen))) {      /* nobody changes it from here on; who reads it goes on with the old files */

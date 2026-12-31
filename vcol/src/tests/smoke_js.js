@@ -143,6 +143,7 @@ async function tasks() {
   assert.equal((await v.history('on', at('many.vcol'), { most: 300 })).index_bytes, 2);
   assert.equal((await v.history('list', at('many.vcol'))).entries[0].how, 'switched on');
   assert.equal((await v.history('off', at('many.vcol'))).on, false);
+  assert.equal((await v.identity('show', at('many.vcol'))).uid.length, 128); assert.equal((await v.filelog('state', at('many.vcol'))).on, false); assert.equal((await v.descriptions('list', at('many.vcol'))).of, 'versions');
   assert.ok((await v.config('list', at('many.vcol'))).files.length >= 2); assert.equal((await v.config('check', at('many.vcol'))).wrong, 0);
   await v.pack('pack', { what: [at('many.vcol')], to: at('many.pkg.vcol') }); assert.equal((await v.pack('check', { path: at('many.pkg.vcol') })).wrong, 0);
   assert.equal((await v.autosave('set', { path: at('many.vcol'), after_ms: 4000 })).after_ms, 4000); assert.equal((await v.autosave('reset', { path: at('many.vcol') })).own, false);

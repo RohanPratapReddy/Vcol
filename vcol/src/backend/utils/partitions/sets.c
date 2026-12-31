@@ -185,10 +185,11 @@ static int vpq_take(Vpq *p, const PlkTable *t, const uint64_t *col, uint32_t nc,
         VRows *v = (VRows *)edit_xcalloc((size_t)parts * sizeof *v); uint64_t z = 0;
         for (uint64_t k = 0, e; k < m && !rc; k = e, z++) {
             for (e = k; e < m && a[e].file == a[k].file && a[e].db == a[k].db && a[e].table == a[k].table; e++) local[e - k] = a[e].pos;
+            int run = 1; for (uint64_t x = 1; x < e - k && run; x++) run = local[x] == local[0] + x;      /* one after the other. The ends alone do not say it: a row can be asked for twice */
             W5Many *f = NULL;
             if ((rc = vpt_file_open(p->s, a[k].file, a[k].db, a[k].table, &f, p->err, p->errlen))) break;
             for (uint32_t q = 0; q < nw && !rc; q++) { const uint8_t *nm = NULL; const PlkColumn *x = &c[col[which[q]]]; const int64_t at = plk_text(p->s->p, x->name_off, x->name_len, &nm) ? -1 : w5set_find_name(f, nm, x->name_len); if (at < 0) rc = vu_fail(p->err, p->errlen, VU_E_CORRUPT, "a file of the set does not have the column '%.*s'", nm ? (int)x->name_len : 0, nm ? (const char *)nm : ""); else in[q] = (uint32_t)at; }
-            if (!rc && vt_rows_get(f, in, nw, local[e - k - 1] - local[0] == e - k - 1 ? NULL : local, local[0], e - k, &v[z], p->err, p->errlen)) rc = vu_classify(0, p->err);
+            if (!rc && vt_rows_get(f, in, nw, run ? NULL : local, local[0], e - k, &v[z], p->err, p->errlen)) rc = vu_classify(0, p->err);
         }
         for (uint64_t k = 0; k < m; k++) back[a[k].at] = k;
         for (uint32_t q = 0; q < nw && !rc; q++) {
@@ -448,7 +449,7 @@ static int vpq_pack(Vpq *p, const char *path, const W5Write *w);      /* db/tabl
 
 /* 0: only reads, 1: changes the set; -1: no such command */
 static int vpq_changes(const char *what) {
-    static const char *const reads[] = {"list", "read", "export", "where"}, *const writes[] = {"create", "write", "append", "update", "delete", "clean", "rotate", "limits", "rebuild", "pack"};
+    static const char *const reads[] = {"list", "read", "export", "where"}, *const writes[] = {"create", "write", "append", "update", "delete", "clean", "limits", "rebuild", "pack"};
     for (size_t k = 0; what && k < sizeof reads / sizeof *reads; k++) if (!strcmp(what, reads[k])) return 0;
     for (size_t k = 0; what && k < sizeof writes / sizeof *writes; k++) if (!strcmp(what, writes[k])) return 1;
     return -1;
@@ -458,7 +459,7 @@ static int vpq_do(LpOpt *o, WJBuf *out, char *err, size_t errlen) {
     const char *what = lp_text(o, "do"), *path = lp_text(o, "path"), *name = lp_text(o, "table");
     const int change = vpq_changes(what); W5Write w; w5_write_defaults(&w);
     rc = o->rc;
-    if (!rc && change < 0) rc = lp_bad(o, "do", "list, read, export, where, create, write, pack, append, update, delete, limits, clean, rotate or rebuild");
+    if (!rc && change < 0) rc = lp_bad(o, "do", "list, read, export, where, create, write, pack, append, update, delete, limits, clean or rebuild");
     if (!rc && (!path || !*path)) rc = lp_bad(o, "path", "given: the lookup file of the set, NAME" PLK_EXT);
     if (!rc && !plk_is_name(path)) rc = vu_fail(err, errlen, VU_E_ARG, "%.300s: the lookup file of a set is called NAME" PLK_EXT, path);
     if (rc) return rc;
@@ -493,7 +494,6 @@ static int vpq_do(LpOpt *o, WJBuf *out, char *err, size_t errlen) {
         else if (VPQ_IS("list")) rc = vpq_list(&p);
         else if (VPQ_IS("clean")) rc = vpt_clean(p.s, err, errlen);
         else if (VPQ_IS("limits")) { PlkLog l; plk_log_init(&l); plk_log_head(&l, plk_head(p.s->p)->next_part, lp_get(o, o->x, "limit_bytes") ? nw.limit_bytes : plk_head(p.s->p)->limit_bytes, lp_get(o, o->x, "limit_rows") ? nw.limit_rows : plk_head(p.s->p)->limit_rows); rc = vpt_commit(p.s, &l, err, errlen); plk_log_free(&l); }
-        else if (VPQ_IS("rotate")) { const int64_t f = lp_in(o, o->x, "file", -1, 0, INT64_MAX); rc = o->rc; for (uint64_t k = 0; k < vpt_files(p.s) && !rc; k++) if ((f < 0 || (uint64_t)f == k) && vpt_file_state(p.s, k) == VPT_F_GOOD) rc = vpt_rotate(p.s, k, err, errlen); if (!rc && f >= 0 && ((uint64_t)f >= vpt_files(p.s) || vpt_file_state(p.s, (uint64_t)f) != VPT_F_GOOD)) rc = vu_fail(err, errlen, VU_E_NOTFOUND, "the set has no file %lld that is whole", (long long)f); }
     }
     if (p.s) vpt_close(p.s);
     if (rc && fresh && !VPQ_IS("create") && p.s) (void)v9_unlink(path);      /* the set came only for this table */
