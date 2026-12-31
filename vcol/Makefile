@@ -230,7 +230,7 @@ vectors: $(B)/make_vectors
 
 # these three let processes work against each other and kill them: not on Windows (fork)
 FORKS = $(if $(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)),,$(B)/dataset $(B)/config $(B)/late $(B)/uid)
-check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/parts $(B)/ident $(B)/names $(B)/blocks $(B)/excel $(B)/kernels $(B)/card $(B)/workers $(B)/partset $(B)/first $(B)/tables $(B)/history $(FORKS) $(B)/seal_libs $(B)/commands $(B)/threads $(B)/make_vectors
+check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/parts $(B)/ident $(B)/names $(B)/blocks $(B)/excel $(B)/kernels $(B)/card $(B)/workers $(B)/partset $(B)/first $(B)/tables $(B)/history $(B)/desk $(FORKS) $(B)/seal_libs $(B)/commands $(B)/threads $(B)/make_vectors
 	if [ ! -f $(REPO)/.dmp/conformance/numeric.vcol ]; then mkdir -p $(REPO)/.dmp/conformance && cd $(REPO) && $(B)/make_vectors .dmp/conformance; fi
 	cd $(REPO) && $(B)/test
 	$(B)/kernels

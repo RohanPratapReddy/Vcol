@@ -539,20 +539,22 @@ static int cn_wanted(LpOpt *o, const char *const *f, uint32_t nf, int all, const
 static int cn_data_say(LpOpt *o, const W5NodeData *d, uint64_t at, const char *const *f, uint32_t nf, WJBuf *b, char *err, size_t errlen) {      /* behind an open { */
     if (d->has_kind) { vu_s(b, b->p[b->n - 1] != '{' ? ",\"kind\":" : "\"kind\":"); if (w5v_json(&d->kind, at, 0, b)) goto bad; }
     if (d->has_key) { vu_s(b, b->p[b->n - 1] != '{' ? ",\"key\":" : "\"key\":"); if (w5v_json(&d->key, at, 0, b)) goto bad; }
-    { int some = 0; for (uint32_t k = 0; k < d->nfields; k++) if (cn_wanted(o, f, nf, 1, d->names[k], d->name_len[k])) {
+    int some = 0;
+    for (uint32_t k = 0; k < d->nfields; k++) if (cn_wanted(o, f, nf, 1, d->names[k], d->name_len[k])) {
         vu_s(b, some++ ? "," : b->p[b->n - 1] != '{' ? ",\"fields\":{" : "\"fields\":{"); wj_quote(d->names[k], d->name_len[k], 0, b); vu_s(b, ":"); if (w5v_json(&d->fields[k], at, 0, b)) goto bad;
-    } if (some) vu_s(b, "}"); }
+    }
+    if (some) vu_s(b, "}");
     return 0;
 bad: return vu_fail(err, errlen, VU_E_UNSUPPORTED, "these values have no form in JSON");
 }
 int vcol_nodes(const char *ask, uint64_t n, WJBuf *out, char *err, size_t errlen) {
     VU_ERR; LpOpt o; int rc = 0; uint32_t nf = 0, lc = 0, col = 0; const char *const *f = NULL; W5Many *s = NULL; W5R *r = NULL; uint64_t at = 0;
-    enum { TREE, CHILDREN, SUBTREE, VALUES, GRAPH, NEAR, TOUCHING };
+    enum { TREE, CHILDREN, SUBTREE, VALUES, GRAPH, NEXT_TO, TOUCHING };
     const int w = cn_do(&o, ask, n, " do path column row version node fields field first count arriving ", "tree children subtree values graph near touching", err, errlen);
     const char *path = w < 0 ? NULL : cn_need(&o, "path"), *name = w < 0 ? NULL : cn_need(&o, "column"), *field = w == VALUES ? cn_need(&o, "field") : NULL;
     const uint64_t row = w < 0 ? 0 : cn_u(&o, "row", 0), ver = w < 0 ? 0 : cn_u(&o, "version", 0), first = cn_u(&o, "first", 0), count = cn_u(&o, "count", INT64_MAX); const int64_t node = lp_in(&o, o.x, "node", -1, 0, INT64_MAX); const int in = w >= 0 && lp_flag(&o, "arriving");
     if (w == TREE || w == GRAPH) f = lp_texts(&o, "fields", &nf);
-    if (node < 0 && (w == SUBTREE || w >= NEAR)) lp_bad(&o, "node", "given");
+    if (node < 0 && (w == SUBTREE || w >= NEXT_TO)) lp_bad(&o, "node", "given");
     if (o.rc) { rc = o.rc; goto out; }
     s = ver ? w5set_open_at(path, 2, ver, err, errlen) : w5set_open(path, 2, err, errlen); if (!s) { rc = vu_classify(0, err); goto out; }
     for (col = 0; col < w5set_ncols(s); col++) { uint32_t len; const uint8_t *q = w5set_col_name(s, col, &len); if (q && len == strlen(name) && !memcmp(q, name, len)) break; }
@@ -596,7 +598,7 @@ int vcol_nodes(const char *ask, uint64_t n, WJBuf *out, char *err, size_t errlen
         vu_s(out, "]}"); w5g_free(&g);
     } else {
         uint64_t *e = NULL, *other = NULL, m = 0; uint8_t *side = NULL; static const char *const sides[] = {"neither", "leaves", "arrives"};
-        int bad = w == NEAR ? w5g_near(r, lc, at, (uint64_t)node, in, &e, &other, &m, err, errlen) : w5g_touching(r, lc, at, (uint64_t)node, &e, &side, &m, err, errlen);
+        int bad = w == NEXT_TO ? w5g_near(r, lc, at, (uint64_t)node, in, &e, &other, &m, err, errlen) : w5g_touching(r, lc, at, (uint64_t)node, &e, &side, &m, err, errlen);
         if (bad && strstr(err, "not indexed")) {                       /* the file has no list for this question: all edges are looked at */
             W5Graph g; memset(&g, 0, sizeof g); err[0] = 0; CN_BAD(w5g_read(r, lc, at, 1, 0, &g, err, errlen)) const uint64_t ne = g.valid && !(g.valid[0] & 1) ? 0 : g.edge_ends[0], nn = ne ? g.node_ends[0] : 0;
             if (g.wide != (w == TOUCHING)) rc = vu_fail(err, errlen, VU_E_ARG, g.wide ? "its edges have any number of nodes: touching" : "its edges have two nodes: near");
