@@ -11,6 +11,11 @@ from .vcol import (
     package,
     nested,
     autosave,
+    view,
+    link,
+    office,
+    ffmpeg,
+    search,
     excel,
     partitions,
     tables,
@@ -67,10 +72,12 @@ from .vcol import (
     crash_to,
     crash_off,
 )
+from .fs import FileSystem
 
 __version__ = "0.0.0"
 
 __all__ = [
+    "FileSystem",
     "Archive",
     "Versions",
     "permissions",
@@ -83,6 +90,11 @@ __all__ = [
     "package",
     "nested",
     "autosave",
+    "view",
+    "link",
+    "office",
+    "ffmpeg",
+    "search",
     "excel",
     "partitions",
     "tables",

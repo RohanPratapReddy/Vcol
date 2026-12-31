@@ -55,6 +55,14 @@ typedef struct {
     uint64_t (*turns)(const uint8_t *x, uint64_t n, unsigned w);                                             /* how many numbers differ from the one before */
     uint64_t (*total)(const uint8_t *x, uint64_t n, unsigned w);                                             /* the sum of unsigned numbers of 1, 2 or 4 bytes */
     uint64_t (*nonzero)(const uint8_t *x, uint64_t n, unsigned w);
+    /* texts. breaks: how many of the bytes x[0 .. n) end a line: a 10, or a 13 without a 10 behind it. Reads x[n] as well.
+     * pair: the first i < n with x[i] == a and x[i + gap] == b, or n. Reads x[0 .. n) and x[gap .. gap + n) */
+    uint64_t (*breaks)(const uint8_t *x, uint64_t n);
+    uint64_t (*pair)(const uint8_t *x, uint64_t n, uint8_t a, uint8_t b, uint64_t gap);
+    /* sounds. steps: q[i] = x[i] * by + 0.4054 without what is behind the point, for numbers from 0 to less than 2^31. dot2: out[0] = the sum of x[i] * a[i], out[1] = of x[i] * b[i], in 16 sums that
+     * are put together at the end, so that it is the same everywhere */
+    void (*steps)(int32_t *q, const double *x, uint64_t n, double by);
+    void (*dot2)(float out[2], const float *x, const float *a, const float *b, uint64_t n);
     /* smallest and largest of n floating point numbers of w bytes (4, 8), without NaN: none are INFINITY and -INFINITY. Of 0 and -0 the first counts */
     void (*minmaxf)(const uint8_t *x, uint64_t n, unsigned w, double *lo, double *hi);
     /* out[i] = x[i * step]. Reads nothing behind x[(n - 1) * step] */

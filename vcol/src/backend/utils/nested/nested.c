@@ -202,7 +202,8 @@ static int ns_member(const char *file, uint8_t use, const char *path, NsWin **ou
     if (rc) { if (w->a) vac_close(w->a, e, sizeof e); if (w->v) vfs_close(w->v, e, sizeof e); free(w->path); free(w); return rc; }
     *out = w; return VU_OK;
 }
-static int ns_is_fs(const char *file) { char e[300]; Vfs *v = NULL; VfsOpt o; memset(&o, 0, sizeof o); o.read_only = 1; const int code = vt_code, yes = vdb_is(file) && !vfs_open(file, &o, &v, e, sizeof e); if (v) vfs_close(v, e, sizeof e); vt_code = code; return yes; }
+/* a file system: its header says so (use 4). Those made before 2026-12-30 say that they are databases and have to be opened */
+static int ns_is_fs(const char *file, uint8_t use) { if (use != 2) return use == 4; char e[300]; Vfs *v = NULL; VfsOpt o; memset(&o, 0, sizeof o); o.read_only = 1; const int code = vt_code, yes = vdb_is(file) && !vfs_open(file, &o, &v, e, sizeof e); if (v) vfs_close(v, e, sizeof e); vt_code = code; return yes; }
 /* from somebody else: a copy on the disk goes through all checks for such files */
 static int ns_stranger(const char *file, char *err, size_t errlen) {
     char *dir = NULL, *near_ = NULL, *tmp = NULL, *at = NULL; uint8_t *b = NULL; int rc = vos_dir(VOS_TMP, 1, &dir, err, errlen); if (rc) return rc;
@@ -237,7 +238,7 @@ static int ns_step(const char *file, const char *step, char **next, char **own, 
         else if (rc < 0) { vfi_unmount(*own); free(*own); *own = NULL; }
         return rc;
     }
-    if (use == 5 || (use == 2 && ns_is_fs(file))) { if ((rc = ns_member(file, use, step, &w, err, errlen))) return rc; }
+    if (use == 5 || (ns_is_fs(file, use))) { if ((rc = ns_member(file, use, step, &w, err, errlen))) return rc; }
     else {
         const size_t n = strlen(step);
         if (step[n - 1] != ']') {
@@ -311,7 +312,7 @@ void vcol_close_in(const char *name) {
 static int ns_info_of(const char *file, WJBuf *out, char *err, size_t errlen) {
     uint8_t use; int locked = 0, rc = ns_use(file, &use, &locked, err, errlen); V9Stat st; if (rc) return rc;
     if (v9_stat(file, &st)) return VU_SYS(file);
-    const int fs = !locked && use == 2 && ns_is_fs(file); static const char *const word[] = {"dataset", "database", "version", "filesystem", "archive", "package"};
+    const int fs = !locked && ns_is_fs(file, use); static const char *const word[] = {"dataset", "database", "version", "filesystem", "archive", "package"};
     vu_f(out, "{\"use\":\"%s\",\"bytes\":%llu", word[(fs ? 4 : use) - 1], VU_U(st.st_size)); if (locked) { vu_s(out, ",\"encrypted\":true}"); return VU_OK; }
     if (use == 5) { Vac *a = NULL; VacInfo i; if (!(rc = vac_open(file, NULL, &a, err, errlen))) { if (!(rc = vac_info(a, &i, err, errlen))) vu_f(out, ",\"files\":%llu,\"rows\":0", VU_U(i.files)); char e[200]; vac_close(a, e, sizeof e); } }
     else if (use == 6) { Pkg *p = NULL; if (!(rc = pk_open(file, &p, err, errlen))) { vu_s(out, ",\"files\":["); for (uint32_t k = 0; k < p->n; k++) { if (k) vu_s(out, ","); vu_q(out, p->e[k].name); } vu_s(out, "]"); pk_let(p); } }
@@ -362,7 +363,7 @@ static int na_file(NsAll *a, const char *file, const char *place, uint32_t level
             free(folder); if (p) pk_let(p); }
         else if (use == 5) { Vac *v = NULL; if (!(r = vac_open(file, NULL, &v, err, sizeof err))) { if (!(r = vac_test(v, NULL, NULL, NULL, err, sizeof err))) r = vac_list(v, "", 0, na_vac, a, err, sizeof err); vac_close(v, e, sizeof e); } }
         else {
-            const int fs = use == 2 && ns_is_fs(file); NsTabs l; if (!(r = nt_list(file, &l, err, sizeof err))) {
+            const int fs = ns_is_fs(file, use); NsTabs l; if (!(r = nt_list(file, &l, err, sizeof err))) {
                 for (uint32_t k = 0; k < l.n && !r && !rc; k++) {
                     if ((!l.t[k].rows && l.t[k].db) || l.t[k].split) continue;
                     char *at = nt_at(file, &l.t[k]); W5Many *s = w5set_open(at, 2, err, sizeof err); free(at); if (!s || w5set_verify(s, err, sizeof err)) r = -1;
@@ -472,7 +473,7 @@ static int ns_ready(const char *file, const char *dir, char *err, size_t errlen)
 }
 static int ns_change(const char *host, const char *place, uint32_t level, int (*change)(void *, const char *, char *, size_t), void *who, char *err, size_t errlen) {
     const char *e = ns_next(place); char *step = e ? vu_dup(place, (size_t)(e - place)) : v9_strdup(place), *next = NULL, *own = NULL, *base = NULL, *dir = NULL, *file = NULL, *near_ = NULL, x_[200]; const char *rest = e ? e + 2 : NULL;
-    uint8_t use, was[32]; int locked = 0, rc = ns_use(host, &use, &locked, err, errlen); NsCell c; memset(&c, 0, sizeof c); Vac *a = NULL; Vfs *v = NULL; uint64_t content = 0; VfsEntry fe; memset(&fe, 0, sizeof fe); NsBytes b = {0}; const int fs = !rc && !locked && use == 2 && ns_is_fs(host);
+    uint8_t use, was[32]; int locked = 0, rc = ns_use(host, &use, &locked, err, errlen); NsCell c; memset(&c, 0, sizeof c); Vac *a = NULL; Vfs *v = NULL; uint64_t content = 0; VfsEntry fe; memset(&fe, 0, sizeof fe); NsBytes b = {0}; const int fs = !rc && !locked && ns_is_fs(host, use);
     if (rc) {}
     else if (level >= VCOL_IN_LEVELS) rc = vu_fail(err, errlen, VU_E_LIMIT, "files can lie in each other %d deep", VCOL_IN_LEVELS);
     else if (use == 6) rc = vu_fail(err, errlen, VU_E_PERM, "%s: a package is never changed: unpack it, change the file and pack it anew", host);

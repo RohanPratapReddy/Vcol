@@ -145,6 +145,29 @@ if err = db.Rollback(); err != nil { // or db.Commit()
 
 Values belong behind the command, never into its text. A context that ends stops the command. `db.Doc` takes document commands, `db.Keys` key commands.
 
+## File systems
+
+Folders and files inside one file; see the [guide](../guides/file-systems.md).
+
+```go
+if err := vcol.MakeFileSystem("docs.vcol", nil); err != nil {
+	return err
+}
+fs, err := vcol.OpenFileSystem("docs.vcol", nil)
+if err != nil {
+	return err
+}
+defer fs.Close()
+if err = fs.Folder("/notes", nil); err != nil {
+	return err
+}
+if err = fs.Put("/notes/a.txt", []byte("hello")); err != nil {
+	return err
+}
+b, err := fs.Read("/notes/a.txt")
+fmt.Println(string(b), err) // hello <nil>
+```
+
 ## Goroutines
 
 A `Db` can be used by several goroutines, which take turns. A transaction belongs to the `Db`, so give each goroutine that has one a `Db` of its own.

@@ -925,6 +925,17 @@ const pack = (what, o) => work('package', { command: { ...o, do: what } });
 const nested = (what, o) => work('nested', { command: { ...o, do: what } });
 /** When waiting changes are saved, for a file (path) or as the default. what: 'show', 'on', 'off', 'set' or 'reset'; o: path, after_ms, every_ms. See utils/autosave/autosave.h */
 const autosave = (what, o) => work('autosave', { command: { ...o, do: what } });
+/** Files that are no tables, to look at and to change: Markdown, bytes, texts, Word, PDF. what: 'open' (path, place, kind, change) gives view, a number for 'ask' (view, ask) and 'close' (view, drop);
+ * also 'kind' and 'list'. See utils/viewing/viewing.h and the headers in utils/viewers */
+const view = (what, o) => work('view', { command: { ...o, do: what } });
+/** Files in a .vcol, opened in other programs of this computer and brought back. what: 'apps', 'open', 'list', 'state', 'take' or 'close'. See utils/viewers/linker.h */
+const link = (what, o) => work('link', { command: { ...o, do: what } });
+/** Documents, tables and slides through a LibreOffice that the user has installed and switched on. what: 'state', 'on', 'off', 'kinds', 'convert' (path, out), 'view' or 'close'. See utils/viewers/external/libreoffice/libreoffice.h */
+const office = (what, o) => work('office', { command: { ...o, do: what } });
+/** Films and sounds through an ffmpeg of the user. See utils/viewers/external/ffmpeg/ffmpeg.h */
+const ffmpeg = (what, o) => work('ffmpeg', { command: { ...o, do: what } });
+/** Patterns in texts, files, archives, file systems, tables and their versions. See utils/viewers/regex/regex.h */
+const search = (what, o) => work('search', { command: { ...o, do: what } });
 /** Workbooks of Excel. what: 'sheets' (from), 'import' (from, path; sheet, table, database, every, noNames) or 'export' (path, to; tables, columns, count, database, cut, replace) */
 const excel = (what, o) => work('excel', { ...o, do: what });
 /** The tables of one plain file. what: 'list', 'add' (table; rows or from), 'drop' (table), 'rename' (table, to), 'pack' (files; append, replace) or 'unpack' (to; tables, replace).
@@ -1082,5 +1093,5 @@ module.exports = {
   fecAdd, fecAddSync, fecVerify, fecVerifySync, fecRepair, fecRepairSync, keygen, keygenSync, sign, signSync, checkSignature, checkSignatureSync,
   signInside, signInsideSync, signRemove, signRemoveSync, seal, sealSync, unseal, unsealSync,
   importDump, importDumpSync, exportDump, exportDumpSync, backup, backupSync, isDatabase, isDatabaseSync,
-  log, audit, work, blocks, dataset, config, pack, nested, autosave, excel, tables, history, partitions, permissions, permissionsSync, setPermissions, setPermissionsSync, version, capabilities, formatName, tableAddress,
+  log, audit, work, blocks, dataset, config, pack, nested, autosave, view, link, office, ffmpeg, search, excel, tables, history, partitions, permissions, permissionsSync, setPermissions, setPermissionsSync, version, capabilities, formatName, tableAddress,
 };

@@ -629,6 +629,23 @@ export function pack(what: 'pack' | 'list' | 'check' | 'unpack' | 'join', option
 export function nested(what: 'info' | 'verify' | 'open' | 'close', options: { path?: string; place?: string; name?: string; untrusted?: boolean }): Promise<any>;
 /** When waiting changes are saved: for a file (kept beside it, so they go with it), or as the default of this account without path. Times in ms, 0: this one is off. See utils/autosave/autosave.h */
 export function autosave(what: 'show' | 'on' | 'off' | 'set' | 'reset', options?: { path?: string; after_ms?: number; every_ms?: number }): Promise<{ on: boolean; after_ms: number; every_ms: number; own: boolean; kept: 'file' | 'account' | 'default'; path: string | null }>;
+export type ViewKind = 'markdown' | 'hex' | 'text' | 'docx' | 'pdf' | 'data' | 'media';
+/** Files that are no tables, to look at and to change. 'open' gives view, a number for 'ask' and 'close'. place: a file that lies in the .vcol at path, '2026/notes.md' or 'files.data[7]'.
+ * What each viewer can be asked: the headers in utils/viewers; the rest: utils/viewing/viewing.h */
+export function view(what: 'kind', options: { path: string }): Promise<{ kind: string; as: string | null; sure: boolean }>;
+export function view(what: 'open', options: { path: string; place?: string; kind?: ViewKind; as?: string; password?: string; change?: boolean; new?: boolean }): Promise<{ view: number; kind: ViewKind; state: any }>;
+export function view(what: 'ask', options: { view?: number; kind?: ViewKind; ask: { do: string; [key: string]: unknown } }): Promise<any>;
+export function view(what: 'close', options: { view: number; drop?: boolean }): Promise<any>;
+export function view(what: 'list'): Promise<{ view: number; kind: ViewKind; path: string; place: string | null; change: boolean; unsaved: boolean }[]>;
+/** Files in a .vcol, opened in other programs of this computer and brought back. See utils/viewers/linker.h */
+export function link(what: 'apps' | 'open' | 'list' | 'state' | 'take' | 'close', options?: { name?: string; app?: string; edit?: boolean; path?: string; file?: string; column?: string; row?: number;
+  archive?: string; disk?: string; entry?: string; id?: string; anyway?: boolean; drop?: boolean }): Promise<any>;
+/** Documents, tables and slides through a LibreOffice that the user has installed and switched on. See utils/viewers/external/libreoffice/libreoffice.h */
+export function office(what: 'state' | 'on' | 'off' | 'kinds' | 'convert' | 'view' | 'close', options?: { path?: string; out?: string; to?: string; replace?: boolean; sheet?: string | number; limit_s?: number; id?: string }): Promise<any>;
+/** Films and sounds through an ffmpeg of the user. See utils/viewers/external/ffmpeg/ffmpeg.h */
+export function ffmpeg(what: string, options?: { path?: string; [key: string]: unknown }): Promise<any>;
+/** Patterns in texts, files, archives, file systems, tables and their versions. See utils/viewers/regex/regex.h */
+export function search(what: 'check' | 'find' | 'count' | 'replace', options: { pattern: string | string[]; path?: string; archive?: string; disk?: string; table?: string; on?: string; [key: string]: unknown }): Promise<any>;
 /** Workbooks of Excel. what: 'sheets' (from), 'import' (from, path; sheet, table, database, every, noNames) or 'export' (path, to; tables, columns, count, database, cut, replace) */
 export function excel(what: 'sheets' | 'import' | 'export', options: object): Promise<any>;
 export type PartitionSplit = { by?: 'rows'; rows?: number; files?: number } | { by: 'sizes'; sizes: number[] } | { by: 'shuffle'; files: number; seed?: number }
@@ -865,6 +882,167 @@ export class Versions {
   /** These rows leave every version. */ purge(where: Array<[column: string, op: string, value?: string | number, value2?: string | number]>, options?: { any?: boolean; database?: string; table?: string }): Promise<VersionResult>;
   purgeSync(where: Array<[column: string, op: string, value?: string | number, value2?: string | number]>, options?: { any?: boolean; database?: string; table?: string }): VersionResult;
 }
+/* ---- a file system inside a file. All options and results: porting/tools/fs/fs.h */
+/** A name or a number. */
+export type Who = string | number;
+export type FileBytes = Uint8Array | string;
+export type FilePiece = { start?: number; count?: number };
+export type FileRight = 'read' | 'write' | 'append' | 'delete' | 'execute' | 'export' | 'write-acl' | 'audit' | 'read-meta' | 'write-meta' | 'lock' | 'rename' | 'discover' | 'delegate' | 'read-acl' | 'own' | 'all';
+export type FileEffect = 'grant' | 'limit' | 'deny';
+export type FileReach = 'this' | 'below' | 'both';
+export type FileUserKind = 'user' | 'group' | 'role';
+export type FileMode = 'linux' | 'mask8' | 'mask16';
+export type FileLog = 'read' | 'change' | 'look' | 'must';
+/** A name that is no UTF-8 is null, and its bytes are in name64; the same for target. */
+export interface FileEntry { id: number; name: string | null; name64?: string; kind: 'folder' | 'file' | 'link' | ''; size: number; mode: FileMode; perm: number; owner: number; group: number; policy: number; mtime_ms: number; names: number; attributes: boolean; versions: boolean; own_grants: boolean; rights: FileRight[]; target?: string | null; target64?: string }
+export interface FileVersion { no: number; size: number; by: number; mtime_ms: number; saved_ms: number }
+/** Without from_ms and to_ms: always. */
+export interface FileRule { id: number; principal: number; by: number; effect: FileEffect; reach: FileReach; rights: FileRight[]; from_ms?: number; to_ms?: number }
+export interface FileWhy { rights: FileRight[]; class: string; of_class: FileRight[]; grant: FileRight[]; limit: FileRight[]; deny: FileRight[] }
+export interface FileUser { id: number; name: string; kind: FileUserKind | 'everybody'; tenant: number; signin: number; suspended: boolean }
+export interface FileTenant { id: number; name: string; suspended: boolean; bytes: number; entries: number; bytes_most: number; entries_most: number }
+export type FileReport = Record<'folders' | 'files' | 'links' | 'branches' | 'rows' | 'bytes' | 'blobs' | 'blobs_unused' | 'packed' | 'names' | 'versions' | 'data_files' | 'joined' | 'moved' | 'alike' | 'shared', number>;
+export interface FileSystemOptions { read_only?: boolean; /** Who asks; none: the administrator. */ user?: Who; wait_ms?: number; idle_ms?: number; level?: number }
+export interface FileSystemNew { mode?: FileMode; perm?: number }
+/** The task of FileSystem.care. */
+export class Care {
+  private constructor();
+  readonly id: number;
+  state(): Promise<{ rounds: number; code: number; error: string; last: FileReport }>;
+  /** Ends it between two steps, and waits for that. */
+  stop(): Promise<void>;
+}
+/** Folders and files in one file, with rights, older versions and tenants. Whoever says `user` must have checked who it is: no password is asked for here. */
+export class FileSystem {
+  private constructor();
+  static make(file: string, options?: FileSystemNew): Promise<void>;
+  static makeSync(file: string, options?: FileSystemNew): void;
+  static open(file: string, options?: FileSystemOptions): Promise<FileSystem>;
+  static openSync(file: string, options?: FileSystemOptions): FileSystem;
+  /** A task that looks after the file by itself. every_s 0: once. */
+  static care(file: string, options?: { every_s?: number; alike?: boolean; join?: boolean; clean?: boolean; check?: boolean }): Promise<Care>;
+  close(): Promise<void>;
+  closeSync(): void;
+  stat(path: string): Promise<FileEntry>;
+  statSync(path: string): FileEntry;
+  /** By name, those behind `after`. */
+  list(path: string, options?: { after?: string; most?: number }): Promise<FileEntry[]>;
+  listSync(path: string, options?: { after?: string; most?: number }): FileEntry[];
+  /** A new folder. */
+  folder(path: string, options?: { mode?: FileMode; perm?: number }): Promise<void>;
+  folderSync(path: string, options?: { mode?: FileMode; perm?: number }): void;
+  /** all: a folder with all that is in it. */
+  remove(path: string, options?: { all?: boolean }): Promise<void>;
+  removeSync(path: string, options?: { all?: boolean }): void;
+  move(path: string, to: string, options?: { replace?: boolean }): Promise<void>;
+  moveSync(path: string, to: string, options?: { replace?: boolean }): void;
+  /** A symbolic link. */
+  link(path: string, target: string): Promise<void>;
+  linkSync(path: string, target: string): void;
+  /** Another name for the same file. */
+  name(path: string, to: string): Promise<void>;
+  nameSync(path: string, to: string): void;
+  time(path: string, mtimeMs: number): Promise<void>;
+  timeSync(path: string, mtimeMs: number): void;
+  read(path: string, options?: FilePiece): Promise<Uint8Array>;
+  readSync(path: string, options?: FilePiece): Uint8Array;
+  /** A whole file, new or in place of the old one. */
+  put(path: string, data: FileBytes): Promise<void>;
+  putSync(path: string, data: FileBytes): void;
+  /** A part of a file that is there. */
+  write(path: string, start: number, data: FileBytes): Promise<void>;
+  writeSync(path: string, start: number, data: FileBytes): void;
+  cut(path: string, size: number): Promise<void>;
+  cutSync(path: string, size: number): void;
+  attrs(path: string): Promise<{ name: string; text: string }[]>;
+  attrsSync(path: string): { name: string; text: string }[];
+  /** An error when it is not there. */
+  attr(path: string, name: string): Promise<Uint8Array>;
+  attrSync(path: string, name: string): Uint8Array;
+  setAttr(path: string, name: string, data: FileBytes): Promise<void>;
+  setAttrSync(path: string, name: string, data: FileBytes): void;
+  removeAttr(path: string, name: string): Promise<void>;
+  removeAttrSync(path: string, name: string): void;
+  versions(path: string): Promise<FileVersion[]>;
+  versionsSync(path: string): FileVersion[];
+  /** Of each file; 0: none. */
+  keepVersions(most: number, gapMs?: number): Promise<void>;
+  keepVersionsSync(most: number, gapMs?: number): void;
+  /** Its number; 0: the file is empty, which is not kept. */
+  saveVersion(path: string): Promise<number>;
+  saveVersionSync(path: string): number;
+  readVersion(path: string, no: number, options?: FilePiece): Promise<Uint8Array>;
+  readVersionSync(path: string, no: number, options?: FilePiece): Uint8Array;
+  restoreVersion(path: string, no: number): Promise<void>;
+  restoreVersionSync(path: string, no: number): void;
+  /** Without a number: all of them. */
+  dropVersion(path: string, no?: number): Promise<void>;
+  dropVersionSync(path: string, no?: number): void;
+  /** mode: "linux", "mask8", "mask16". */
+  perm(path: string, mode: FileMode, perm: number): Promise<void>;
+  permSync(path: string, mode: FileMode, perm: number): void;
+  owner(path: string, owner: Who, group?: Who): Promise<void>;
+  ownerSync(path: string, owner: Who, group?: Who): void;
+  /** 0: none. */
+  policy(path: string, policy: number, options?: { own_grants?: boolean }): Promise<void>;
+  policySync(path: string, policy: number, options?: { own_grants?: boolean }): void;
+  rules(path: string): Promise<FileRule[]>;
+  rulesSync(path: string): FileRule[];
+  /** The id of the rule. */
+  addRule(path: string, rule: { principal: Who; effect: FileEffect; rights: FileRight[]; reach?: FileReach; from_ms?: number; to_ms?: number }): Promise<number>;
+  addRuleSync(path: string, rule: { principal: Who; effect: FileEffect; rights: FileRight[]; reach?: FileReach; from_ms?: number; to_ms?: number }): number;
+  removeRule(path: string, id: number): Promise<void>;
+  removeRuleSync(path: string, id: number): void;
+  /** What somebody may do there, and from where that comes. */
+  why(path: string, who?: Who): Promise<FileWhy>;
+  whySync(path: string, who?: Who): FileWhy;
+  users(): Promise<FileUser[]>;
+  usersSync(): FileUser[];
+  /** The id. */
+  addUser(name: string, options?: { kind?: FileUserKind; tenant?: number; signin?: number }): Promise<number>;
+  addUserSync(name: string, options?: { kind?: FileUserKind; tenant?: number; signin?: number }): number;
+  suspendUser(who: Who, suspended: boolean): Promise<void>;
+  suspendUserSync(who: Who, suspended: boolean): void;
+  members(): Promise<{ member: number; of: number; from_ms?: number; to_ms?: number }[]>;
+  membersSync(): { member: number; of: number; from_ms?: number; to_ms?: number }[];
+  addMember(member: Who, of: Who, options?: { from_ms?: number; to_ms?: number }): Promise<void>;
+  addMemberSync(member: Who, of: Who, options?: { from_ms?: number; to_ms?: number }): void;
+  removeMember(member: Who, of: Who): Promise<void>;
+  removeMemberSync(member: Who, of: Who): void;
+  tenants(): Promise<FileTenant[]>;
+  tenantsSync(): FileTenant[];
+  /** The id. */
+  addTenant(name: string, options?: { bytes_most?: number; entries_most?: number }): Promise<number>;
+  addTenantSync(name: string, options?: { bytes_most?: number; entries_most?: number }): number;
+  limitTenant(id: number, bytesMost: number, entriesMost: number): Promise<void>;
+  limitTenantSync(id: number, bytesMost: number, entriesMost: number): void;
+  suspendTenant(id: number, suspended: boolean): Promise<void>;
+  suspendTenantSync(id: number, suspended: boolean): void;
+  removeTenant(id: number): Promise<void>;
+  removeTenantSync(id: number): void;
+  /** What goes into the audit trail; an empty list: nothing. Without a list: what it is now. */
+  log(what?: FileLog[]): Promise<{ what: FileLog[] } | null>;
+  logSync(what?: FileLog[]): { what: FileLog[] } | null;
+  /** Bytes after which a new data file begins; 0: no new ones. */
+  dataFiles(most: number): Promise<void>;
+  dataFilesSync(most: number): void;
+  /** Code in a folder, kept with the git that the user has installed: { do: 'on' } once, then { do: 'make', folder: '/code' }, 'save', 'log' .. See utils/versioning/external/git/git.h */
+  git(ask: { do: string; folder?: string; [key: string]: unknown }): Promise<any>;
+  gitSync(ask: { do: string; folder?: string; [key: string]: unknown }): any;
+  check(options?: { quick?: boolean }): Promise<FileReport>;
+  checkSync(options?: { quick?: boolean }): FileReport;
+  /** Gives the room back. */
+  clean(): Promise<FileReport>;
+  cleanSync(): FileReport;
+  join(): Promise<FileReport>;
+  joinSync(): FileReport;
+  /** What is the same in similar files is kept once. */
+  alike(): Promise<FileReport>;
+  alikeSync(): FileReport;
+  [Symbol.asyncDispose](): Promise<void>;
+  [Symbol.dispose](): void;
+}
+
 /** differ: how many files of a set allow something else. */
 export interface Permissions { permissions: string; name: string | null; bits: number; versions_inside: boolean; signed: boolean; sealed: boolean; files: number; differ: number }
 export interface PermissionChange { /** all, readonly, append-only, no-delete, inbox, locked, or letters of rwacduvp. */ to?: string; allow?: string; deny?: string; versionsInside?: boolean; dropVersions?: boolean; now?: boolean; unsign?: boolean }

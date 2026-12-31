@@ -190,6 +190,14 @@ static void single(void) {
     uint64_t got;
     gone(path);
     OK(vfs_make(path, VFS_LINUX, 0, ER)); NO(VU_E_EXISTS, vfs_make(path, VFS_LINUX, 0, ER));
+    {   /* what it is stands in its first 256 bytes, also after it was written anew */
+        for (int k = 0; k < 2; k++) {
+            uint8_t h[VCOL_HDR_PREFIX_LEN]; FILE *g = fopen(path, "rb"); CHECK(g && fread(h, 1, sizeof h, g) == sizeof h, "the first bytes"); if (g) fclose(g);
+            CHECK((h[VCOL_OFF_FLAGS] & (VCOL_F_FS | VCOL_F_DB | VCOL_F_ARCHIVE)) == (VCOL_F_FS | VCOL_F_DB) && !vcol_hdr_wrong(h), "a file system says so in its header: %d", h[VCOL_OFF_FLAGS]);
+            h[VCOL_OFF_FLAGS] = VCOL_F_FS; CHECK(vcol_hdr_wrong(h), "a file system is a database file"); h[VCOL_OFF_FLAGS] = VCOL_F_FS | VCOL_F_DB | VCOL_F_ARCHIVE; CHECK(vcol_hdr_wrong(h), "not both");
+            if (!k) { Vdb *w = NULL; OK(vdb_open(path, NULL, &w, ER)); if (w) { OK(vdb_vacuum(w, NULL, ER)); OK(vdb_close(w, ER)); } }
+        }
+    }
     OK(vfs_open(path, NULL, &v, ER));
     if (!v) return;
     /* names */

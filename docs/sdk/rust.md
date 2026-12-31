@@ -100,6 +100,21 @@ db.close()?;
 
 Values belong into the slice, never into the text of the command. `db.doc` takes document commands, `db.keys` key commands.
 
+## File systems
+
+Folders and files inside one file; see the [guide](../guides/file-systems.md).
+
+```rust
+use vcol::fs::FileSystem;
+
+FileSystem::make("docs.vcol", "")?;
+let fs = FileSystem::open("docs.vcol", "")?;
+fs.folder("/notes", "")?;
+fs.put("/notes/a.txt", b"hello")?;
+assert_eq!(fs.read("/notes/a.txt")?, b"hello");
+fs.close()?;
+```
+
 ## Threads
 
 `Table`, `Writer` and `Db` are `Send`, not `Sync`: they can move to another thread, and each thread that works at the same time opens its own.

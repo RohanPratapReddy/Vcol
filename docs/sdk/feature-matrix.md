@@ -46,7 +46,19 @@ The same features side by side.
 | | C | Python | Rust | Go | Java | JavaScript |
 |---|---|---|---|---|---|---|
 | A folder as one file | yes | yes | yes | yes | yes | yes |
-| A file system in one file | yes | yes | — | — | yes | yes, without types |
+| A file system in one file | yes | yes | yes | yes | yes | yes |
+| Code in it, with the Git you installed | yes | yes | yes | yes | yes | yes |
+
+Rust and Go have calls of their own for folders, files and versions; rights, users and tenants go through `ask` there, with options in JSON.
+
+## Viewers
+
+| | C | Python | Rust | Go | Java | JavaScript |
+|---|---|---|---|---|---|---|
+| Text, Markdown, bytes, Word, PDF, tables, pictures, sound | yes | yes | yes | yes | yes | yes |
+| Open a file of a `.vcol` in its own program, and take it back | yes | yes | yes | yes | yes | yes |
+| The LibreOffice and ffmpeg you installed | yes | yes | yes | yes | yes | yes |
+| Search with patterns in files, archives, file systems, tables | yes | yes | yes | yes | yes | yes |
 
 ## Safety
 

@@ -43,7 +43,6 @@ Windows: MSYS2 with UCRT64 for the library, `clang-cl` for the Python package. m
 |---|---|
 | `zdict.h` not found | the headers of zstd are missing |
 | an older Rust is named | `rustup update`; packages of some systems are too old |
-| many errors with `-std=c11` | take `-std=gnu11` |
 | the compiler is killed | too little memory: build with one job |
 
 ---

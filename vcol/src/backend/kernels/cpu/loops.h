@@ -72,8 +72,26 @@ static uint64_t V(total)(const uint8_t *x, uint64_t n, unsigned w) {
 #undef SUM
     return m;
 }
+static uint64_t V(breaks)(const uint8_t *x, uint64_t n) {
+    uint64_t m = 0; for (uint64_t k = 0; k < n;) { const uint64_t e = n - k < 128 ? n : k + 128; uint8_t s = 0; for (; k < e; k++) s = (uint8_t)(s + ((x[k] == 10) | ((x[k] == 13) & (x[k + 1] != 10)))); m += s; }
+    return m;
+}
+static uint64_t V(pair)(const uint8_t *x, uint64_t n, uint8_t a, uint8_t b, uint64_t gap) {
+    uint64_t k = 0; const uint8_t *y = x + gap;
+    for (; n - k >= 64; k += 64) { uint8_t any = 0; for (unsigned j = 0; j < 64; j++) any = (uint8_t)(any | ((x[k + j] == a) & (y[k + j] == b))); if (any) break; }
+    while (k < n && !(x[k] == a && y[k] == b)) k++;
+    return k;
+}
 static void V(axpy)(double *restrict y, const double *restrict x, double w, uint64_t n) { for (uint64_t k = 0; k < n; k++) y[k] += w * x[k]; }
-static void V(loops)(VKernels *k) { k->axpy = V(axpy); k->total = V(total); k->add = V(add); k->patch = V(patch); k->times = V(times); k->resize = V(resize); k->minmax = V(minmax); k->deltas = V(deltas); k->turns = V(turns); k->nonzero = V(nonzero); }
+static void V(steps)(int32_t *restrict q, const double *restrict x, uint64_t n, double by) { for (uint64_t i = 0; i < n; i++) q[i] = (int32_t)(x[i] * by + 0.4054); }
+static void V(dot2)(float out[2], const float *restrict x, const float *restrict a, const float *restrict b, uint64_t n) {
+    float s[16] = {0}, t[16] = {0}; uint64_t i = 0;
+    for (; i + 16 <= n; i += 16) { for (int j = 0; j < 16; j++) s[j] += x[i + j] * a[i + j]; for (int j = 0; j < 16; j++) t[j] += x[i + j] * b[i + j]; }
+    for (; i < n; i++) { s[i & 15] += x[i] * a[i]; t[i & 15] += x[i] * b[i]; }
+    for (int w = 8; w; w /= 2) for (int j = 0; j < w; j++) { s[j] += s[j + w]; t[j] += t[j + w]; }
+    out[0] = s[0]; out[1] = t[0];
+}
+static void V(loops)(VKernels *k) { k->steps = V(steps); k->dot2 = V(dot2); k->axpy = V(axpy); k->total = V(total); k->add = V(add); k->patch = V(patch); k->times = V(times); k->resize = V(resize); k->minmax = V(minmax); k->deltas = V(deltas); k->turns = V(turns); k->nonzero = V(nonzero); k->breaks = V(breaks); k->pair = V(pair); }
 #undef BY_WIDTH_
 #undef GET
 #undef PUT

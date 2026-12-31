@@ -842,6 +842,7 @@ extern "C" {
     pub fn vrs_log(what: i32, options: VrsStr, out: *mut WJBuf, e: *mut VrsErr) -> i32;
     pub fn vrs_work(what: i32, options: VrsStr, out: *mut WJBuf, e: *mut VrsErr) -> i32;
     pub fn vrs_archive(options: VrsStr, data: VrsStr, out: *mut WJBuf, e: *mut VrsErr) -> i32;
+    pub fn vrs_fs(options: VrsStr, data: VrsStr, out: *mut WJBuf, e: *mut VrsErr) -> i32;
     pub fn vrs_versions(options: VrsStr, out: *mut WJBuf, e: *mut VrsErr) -> i32;
     pub fn vrs_perms(options: VrsStr, out: *mut WJBuf, e: *mut VrsErr) -> i32;
     pub fn vrs_submit(options: VrsStr, run: Option<unsafe extern "C" fn(usize) -> i64>, over: Option<unsafe extern "C" fn(usize, i64)>, ctx: usize, out: *mut WJBuf, e: *mut VrsErr) -> i32;

@@ -42,7 +42,7 @@ static int hst_head_put(const char *hist, uint8_t h[HDR_READ], char *err, size_t
 static uint8_t hst_use(const char *path) {
     VHead k;
     if (hdr_head(path, &k) <= 0) return 0;
-    return k.flags & VCOL_F_ARCHIVE ? 4 : k.flags & VCOL_F_PARTITION ? 5 : k.state & VCOL_S_VERSION ? 2 : k.flags & VCOL_F_DB ? 1 : 0;
+    return k.flags & VCOL_F_ARCHIVE ? 4 : k.flags & VCOL_F_FS ? 3 : k.flags & VCOL_F_PARTITION ? 5 : k.state & VCOL_S_VERSION ? 2 : k.flags & VCOL_F_DB ? 1 : 0;
 }
 
 /* ---- the newest entry, against which the file is compared */

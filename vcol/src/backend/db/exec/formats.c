@@ -974,6 +974,14 @@ static int xfo_big_out(XCtx *c, const XSnd *s, int bits, int aiff, XVal *o) {   
 
 /* ---------------------------------------------------------------- what media.c asks */
 
+/* TGA files of the first version say nowhere what they are: every number of the header has to make sense, and what is not packed has to be as long as it says */
+static int xfo_old_tga(const uint8_t *p, uint64_t n, XgInfo *f) {
+    if (n < 19 || p[1] > 1 || p[2] & 0xF4 || !(p[2] & 3) || p[17] & 0xC0 || (p[17] & 15) > 8) return -1;
+    const uint32_t kind = p[2] & 3, w = xg_l16(p + 12), h = xg_l16(p + 14), npal = p[1] ? xg_l16(p + 5) : 0, by = p[16] / 8u; if (!w || !h || (p[1] ? p[7] != 24 && p[7] != 32 : xg_l16(p + 3) || xg_l16(p + 5) || p[7])) return -1;
+    if (kind == 2 ? p[16] != 24 && p[16] != 32 : p[16] != 8 || (kind == 1) != p[1]) return -1;
+    const uint64_t at = 18 + (uint64_t)p[0] + (uint64_t)npal * (p[7] / 8u), all = (uint64_t)w * h * by; if (at >= n || (p[2] & 8 ? (n - at) * 128 / (by + 1u) < (uint64_t)w * h : n - at < all)) return -1;
+    memset(f, 0, sizeof *f); f->format = "tga"; f->codec = p[2] & 8 ? "rle" : "raw"; f->kind = XG_IMAGE; f->w = w; f->h = h; f->bits = 8; f->ch = kind == 3 ? 1 : kind == 1 ? p[7] / 8u : by; f->bytes = n; return 0;
+}
 /* 0: known. -1: none of these */
 static int xfo_info(const uint8_t *p, uint64_t n, XgInfo *o) {
     XfoPcm h;
@@ -981,7 +989,7 @@ static int xfo_info(const uint8_t *p, uint64_t n, XgInfo *o) {
     if (xg_is(p, n, 0, "FORM") && (xg_is(p, n, 8, "AIFF") || xg_is(p, n, 8, "AIFC"))) { if (xfo_aiff_head(p, n, &h)) return -1; o->format = "aiff"; o->codec = h.codec; o->kind = XG_SOUND; o->rate = h.rate; o->channels = h.ch; o->bits = h.bits; o->frames = h.frames; o->seconds = (double)h.frames / h.rate; return 0; }
     if (xg_is(p, n, 0, ".snd") && n >= 24) { if (xfo_au_head(p, n, &h)) return -1; o->format = "au"; o->codec = h.codec; o->kind = XG_SOUND; o->rate = h.rate; o->channels = h.ch; o->bits = h.bits; o->frames = h.frames; o->seconds = (double)h.frames / h.rate; return 0; }
     if (n >= 44 && !memcmp(p + n - 18, "TRUEVISION-XFILE.", 17)) { o->format = "tga"; o->codec = p[2] & 8 ? "rle" : "raw"; o->kind = XG_IMAGE; o->w = xg_l16(p + 12); o->h = xg_l16(p + 14); o->bits = 8; o->ch = (p[2] & 7) == 3 ? 1 : (p[2] & 7) == 1 ? p[7] == 32 ? 4 : 3 : p[16] == 32 ? 4 : 3; return 0; }
-    return -1;
+    return xfo_old_tga(p, n, o);
 }
 /* the streams of an AVI file */
 static void xfo_avi_info(const uint8_t *p, uint64_t n, XgInfo *o) {

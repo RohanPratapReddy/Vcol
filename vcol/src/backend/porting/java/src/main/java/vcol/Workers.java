@@ -55,6 +55,18 @@ public final class Workers {
     public static Object nested(String what, Map<String, ?> options) { return asked("nested", what, null, options); }
     /** When waiting changes are saved, for a file ("path" in options) or as the default. what: "show", "on", "off", "set" or "reset"; "after_ms", "every_ms". See utils/autosave/autosave.h. */
     public static Object autosave(String what, Map<String, ?> options) { return asked("autosave", what, null, options); }
+    /** Files that are no tables, to look at and to change: Markdown, bytes, texts, Word, PDF. what: "open" (path, place, kind, change) gives "view", a number for "ask" (view, ask) and "close" (view, drop);
+     *  also "kind" and "list". See utils/viewing/viewing.h and the headers in utils/viewers. */
+    public static Object view(String what, Map<String, ?> options) { return asked("view", what, null, options); }
+    /** Files in a .vcol, opened in other programs of this computer and brought back. what: "apps", "open", "list", "state", "take" or "close". See utils/viewers/linker.h. */
+    public static Object link(String what, Map<String, ?> options) { return asked("link", what, null, options); }
+    /** Documents, tables and slides through a LibreOffice that the user has installed and switched on. what: "state", "on", "off", "kinds", "convert" (path, out), "view" or "close".
+     *  See utils/viewers/external/libreoffice/libreoffice.h. */
+    public static Object office(String what, Map<String, ?> options) { return asked("office", what, null, options); }
+    /** Films and sounds through an ffmpeg of the user. See utils/viewers/external/ffmpeg/ffmpeg.h. */
+    public static Object ffmpeg(String what, Map<String, ?> options) { return asked("ffmpeg", what, null, options); }
+    /** Patterns in texts, files, archives, file systems, tables and their versions: check, find, count, replace. See utils/viewers/regex/regex.h. */
+    public static Object search(String what, Map<String, ?> options) { return asked("search", what, null, options); }
     private static Object asked(String op, String what, String path, Map<String, ?> options) {
         Map<String, Object> o = new LinkedHashMap<>(options);
         o.put("do", what);

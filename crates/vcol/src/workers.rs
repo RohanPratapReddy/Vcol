@@ -215,6 +215,28 @@ pub fn nested(command: &str) -> Result<String> {
 pub fn autosave(command: &str) -> Result<String> {
     start(&format!("{{\"op\":\"autosave\",\"command\":{command}}}"))?.wait()
 }
+/// Files that are no tables, to look at and to change: Markdown, bytes, texts, Word, PDF. `{"do":"open","path","place","kind","change"}` gives `"view"`, a number for
+/// `{"do":"ask","view","ask":{"do":..}}` and `{"do":"close","view"}`; also `"kind"` and `"list"`. See `utils/viewing/viewing.h` and the headers in `utils/viewers`.
+pub fn view(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"view\",\"command\":{command}}}"))?.wait()
+}
+/// Files in a .vcol, opened in other programs of this computer and brought back. `"do"`: `"apps"`, `"open"`, `"list"`, `"state"`, `"take"` or `"close"`, see `utils/viewers/linker.h`.
+pub fn link(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"link\",\"command\":{command}}}"))?.wait()
+}
+/// Documents, tables and slides through a LibreOffice that the user has installed and switched on. `"do"`: `"state"`, `"on"`, `"off"`, `"kinds"`, `"convert"`, `"view"` or `"close"`, see
+/// `utils/viewers/external/libreoffice/libreoffice.h`.
+pub fn office(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"office\",\"command\":{command}}}"))?.wait()
+}
+/// Films and sounds through an ffmpeg of the user, see `utils/viewers/external/ffmpeg/ffmpeg.h`.
+pub fn ffmpeg(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"ffmpeg\",\"command\":{command}}}"))?.wait()
+}
+/// Patterns in texts, files, archives, file systems, tables and their versions. `command`: a JSON object with `"do"`: `check`, `find`, `count` or `replace`, see `utils/viewers/regex/regex.h`.
+pub fn search(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"search\",\"command\":{command}}}"))?.wait()
+}
 /// Workbooks of Excel. `options`: a JSON object with `"do"`: `"sheets"` (from), `"import"` (from, path; sheet, table, database, every, no_names) or `"export"` (path, to; tables, columns, count,
 /// database, cut, replace).
 pub fn excel(options: &str) -> Result<String> {

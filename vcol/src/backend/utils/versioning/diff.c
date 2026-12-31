@@ -1442,6 +1442,16 @@ static int vvd_pour(const VvdSrc *x, const char *addr, int append, char *err, si
     if (w) { if (rc) w5sw_abort(w); else if (w5sw_finish(w, NULL, err, errlen)) rc = vpt_w5(err, VU_E_IO); }
     return rc;
 }
+/* the same into a partitioned table of d, whose database is in use: it finds the partition of every row */
+static int vvd_pour_parted(const VvdSrc *x, Vdb *d, const char *table, char *err, size_t errlen) {
+    const uint64_t step = x->mix ? vvm_step(x->mix) : vvd_batch(x->s); int rc = VU_OK;
+    for (uint64_t at = 0; at < x->rows && !rc;) {
+        const uint64_t m = x->rows - at < step ? x->rows - at : step; InList l = {0};
+        if (!(rc = vvd_src_rows(x, at, m, &l, err, errlen))) { const W5Op op = {.op = W5OP_APPEND, .in = l.c, .ncols = l.n}; rc = vdb_change(d, table, &op, 1, err, errlen); }
+        in_free(&l); at += m;
+    }
+    return rc;
+}
 /* the empty table t under this name, with the columns of x (NULL: none). It keeps the id of the table it is a copy of, by which a renamed table is known. *late: vvd_rules_early */
 static int vvd_shell(Vdb *d, const VvdTab *t, const char *name, const VvdSrc *x, int *late, char *err, size_t errlen) {
     char *rules = t->rules ? vvd_rules_early(t->rules, late) : NULL;
@@ -1479,8 +1489,8 @@ static int vvd_table_new(const VvdChain *c, Vdb *d, const char *path, uint32_t k
     vvd_src_free(&x);
     return rc;
 }
-/* path must not be there */
-static int vvd_flatten_as(int kind, const VvdState *st, VvdOpen open, void *ctx, const char *path, char *err, size_t errlen) {
+/* path must not be there. of: a file whose kind it has: an archive stays one */
+static int vvd_flatten_as(int kind, const VvdState *st, VvdOpen open, void *ctx, const char *of, const char *path, char *err, size_t errlen) {
     int rc = VU_OK;
     VvdSrc x = {0};
     if (kind == VVR_TABLE) {
@@ -1493,7 +1503,9 @@ static int vvd_flatten_as(int kind, const VvdState *st, VvdOpen open, void *ctx,
     Vdb *d = NULL;
     VdbOpt o = {0};
     if (!st->ndb) return VVD_BAD("a version without a database");
-    if ((rc = vdb_init(path, st->db[0], err, errlen)) || (rc = vdb_open(path, &o, &d, err, errlen))) return rc;
+    VHead was; const int is = hdr_head(of, &was); if (is < 0) return VU_SYS(of);
+    const VHead what = {.flags = is ? was.flags & (VCOL_F_ARCHIVE | VCOL_F_FS) : 0, .may = VCOL_MAY_ALL};
+    if ((rc = vdb_init_head(path, st->db[0], &what, err, errlen)) || (rc = vdb_open(path, &o, &d, err, errlen))) return rc;
     for (uint32_t k = 1; k < st->ndb && !rc; k++) rc = vdb_db_create(d, st->db[k], NULL, err, errlen);
     uint8_t *late = (uint8_t *)box_xcalloc((size_t)st->n + 1);
     uint32_t parent = VVL_NONE32;
@@ -1510,7 +1522,8 @@ static int vvd_flatten_as(int kind, const VvdState *st, VvdOpen open, void *ctx,
             rc = vvd_shell(d, own, own->name, &x, &l, err, errlen);
             late[part ? parent : k] |= (uint8_t)(l | 2);
         }
-        if (!rc && x.rows) { char *addr = vdb_address(path, t->db, own->name); rc = vvd_pour(&x, addr, 1, err, errlen); free(addr); }
+        if (!rc && x.rows && part) rc = vvd_pour_parted(&x, d, own->name, err, errlen);
+        else if (!rc && x.rows) { char *addr = vdb_address(path, t->db, own->name); rc = vvd_pour(&x, addr, 1, err, errlen); free(addr); }
         vvd_src_free(&x);
     }
     for (uint32_t k = 0; k < st->n && !rc; k++) {
@@ -1528,7 +1541,7 @@ static int vvd_flatten_as(int kind, const VvdState *st, VvdOpen open, void *ctx,
     { char e[300] = ""; const int q = vdb_close(d, e, sizeof e); if (q && !rc) rc = vu_fail(err, errlen, q, "%s", e); }
     return rc;
 }
-static int vvd_flatten(const VvdChain *c, const char *path, char *err, size_t errlen) { return vvd_flatten_as(c->kind, vvd_top(c), vvd_open_src, (void *)c, path, err, errlen); }
+static int vvd_flatten(const VvdChain *c, const char *path, char *err, size_t errlen) { return vvd_flatten_as(c->kind, vvd_top(c), vvd_open_src, (void *)c, c->path, path, err, errlen); }
 /* takes waiting changes and internal versions out of a complete version file, so that every table is stored plain: diffs count its stored rows */
 static int vvd_plain(const char *path, char *err, size_t errlen) {
     W5Write w; w5_write_defaults(&w);

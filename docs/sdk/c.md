@@ -12,7 +12,7 @@ The library itself.
 cc -std=gnu11 first.c $(pkg-config --cflags --libs vcol) -o first
 ```
 
-With GCC and Clang take `-std=gnu11` or newer, or leave the option out. With the strict `-std=c11` the header does not compile, because it uses functions of the system that this hides.
+With GCC and Clang take `-std=gnu11` or newer, or leave the option out. The strict `-std=c11` works too.
 
 or with CMake:
 

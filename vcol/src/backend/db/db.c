@@ -3613,7 +3613,7 @@ static int vr_rebuild(VReg *r, VrDb *only, int fd, uint64_t *pos, uint8_t types[
     return VU_OK;
 }
 /* r as a file of its own at the name of the stage. It keeps what its file is and what may be done with it (partition file, version, permissions), unless r->other says it is another database:
- * that one is an ordinary file, and an archive only when all of an archive is taken */
+ * that one is an ordinary file, and an archive or a file system only when all of it is taken */
 static int vr_build(VReg *r, VrDb *only, const char *tmp, char *err, size_t errlen) {
     VHead k = hdr_plain, was;
     uint8_t types[VCOL_TYPES_LEN] = {0};
@@ -3621,8 +3621,8 @@ static int vr_build(VReg *r, VrDb *only, const char *tmp, char *err, size_t errl
     else if (r->fd >= 0) {
         const int is = hdr_head_fd(r->fd, &was);
         if (is <= 0) return is ? VU_SYS(tmp) : VR_BAD("%s: the file it is made of has a bad header", tmp);
-        if (!r->other) { k = was; k.flags &= VCOL_F_PARTITION | VCOL_F_ARCHIVE; }
-        else if (!only) k.flags = was.flags & VCOL_F_ARCHIVE;
+        if (!r->other) { k = was; k.flags &= VCOL_F_PARTITION | VCOL_F_ARCHIVE | VCOL_F_FS; }
+        else if (!only) k.flags = was.flags & (VCOL_F_ARCHIVE | VCOL_F_FS);
     }
     uint64_t pos = k.flags & VCOL_F_PARTITION || k.state & VCOL_S_VERSION ? VCOL_HDR_FIRST : VCOL_HDR_PREFIX_LEN;
     int fd = v9_open(tmp, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);

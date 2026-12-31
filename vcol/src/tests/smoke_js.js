@@ -109,6 +109,17 @@ async function versions() {
   assert.equal(v.setPermissionsSync(r, 'all').name, 'all');
 }
 
+async function disk() {
+  const p = at('disk.vcol'); await v.FileSystem.make(p); const f = await v.FileSystem.open(p);
+  await f.folder('/notes'); await f.keepVersions(5); await f.put('/notes/a.txt', Buffer.from('hello')); f.putSync('/notes/a.txt', Buffer.from('hello again')); await f.put('/notes/none', Buffer.alloc(0));
+  await f.write('/notes/a.txt', 0, Buffer.from('H')); assert.equal(Buffer.from(await f.read('/notes/a.txt')).toString(), 'Hello again'); assert.equal((await f.read('/notes/none')).length, 0);
+  assert.deepEqual((await f.list('/notes')).map((e) => e.name), ['a.txt', 'none']); assert.ok(f.versionsSync('/notes/a.txt').length >= 1);
+  assert.equal((await f.git({ do: 'state' })).name, 'Git'); await assert.rejects(f.git({ do: 'log', folder: '/notes' })); await f.close();
+  fs.writeFileSync(at('note.md'), '# Title\n\nSome *text*.\n'); assert.equal((await v.view('kind', { path: at('note.md') })).kind, 'markdown');
+  const { view } = await v.view('open', { path: p, place: 'notes/a.txt', kind: 'text' }); await v.view('ask', { view, ask: { do: 'find', find: 'again' } }); await v.view('close', { view });
+  fs.writeFileSync(at('find.log'), 'a\nneedle 12\n'); const r = await v.search('find', { pattern: 'needle \\d+', path: at('find.log') }); assert.equal(r.hits.length, 1); assert.equal(r.hits[0].line, 2);
+  assert.equal((await v.office('state')).name, 'LibreOffice'); assert.equal((await v.ffmpeg('state')).name, 'FFmpeg');
+}
 async function tasks() {
   const r = await v.work('sql', { path: at('d.vcol'), sql: 'SELECT count(*) AS n FROM a' });
   assert.match(JSON.stringify(r), /2/);
@@ -138,7 +149,7 @@ async function tasks() {
 }
 
 (async () => {
-  for (const f of [table, database, archive, versions, tasks]) { try { await f(); } catch (e) { e.message = f.name + ': ' + e.message; throw e; } }
+  for (const f of [table, database, archive, versions, disk, tasks]) { try { await f(); } catch (e) { e.message = f.name + ': ' + e.message; throw e; } }
   fs.rmSync(dir, { recursive: true });
   console.log('smoke_js: OK ' + process.version);
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -54,6 +54,8 @@
  *   log        [what]                                   what goes into the audit trail: a list of "read", "change", "look", "must"; an empty one: nothing. Without: result: that list
  *   data_files most                                     bytes after which a new data file begins; 0: no new ones
  *   check      [quick]     clean     join     alike     result: REPORT
+ *   git        ask                                      code in a folder, kept with the git that the user has installed and switched on. ask: {"do":..} as in utils/versioning/external/git/git.h; result: its
+ *                                                       answer. What it may see and change is what the user of this file system may
  *   care       file [every_s alike join clean check]    a task that does that by itself. result: {"care"}
  *   care_state care                                     result: {"rounds","code","error","last":REPORT}
  *   care_stop  care

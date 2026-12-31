@@ -22,6 +22,7 @@
 #include "../users/ucred.h"
 typedef struct {
     const char *const *folder; uint32_t nfolder;
+    const char *of;                                                   /* whose pages: "hub", "archive", "files", "versions", "dataset"; NULL: the databases */
     uint32_t idle_ms;                                                 /* it ends so long after the last page has gone, 0: 30000 */
     uint16_t port;                                                    /* 0: any that is free. A provider may want to know it before */
     VucStore *users;                                                  /* NULL: nobody has to sign in. Stays the caller's */
@@ -30,6 +31,6 @@ typedef struct {
     void (*said)(void *ctx, const char *text);                        /* NULL, or: something for the person at the terminal, such as how long work has ended that no page listens to */
     void *ctx;
 } WapServe;
-int wap_real(void);                                                    /* 0: built without the pages of the app (vcol/src/frontend/schema-viewer: npm run build), so a bare page to try the service is there */
+int wap_real(const char *of);                                                    /* 0: built without the pages of the app (vcol/src/frontend/schema-viewer: npm run build), so a bare page to try the service is there */
 int wap_serve(const WapServe *o, char *err, size_t errlen);           /* until *stop, or nobody is there any more. At once when a service for these folders still has work: ready then got the address of a page of that one */
 #endif

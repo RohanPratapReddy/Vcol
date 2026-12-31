@@ -107,6 +107,13 @@ public final class FileSystem implements AutoCloseable {
     /** What goes into the audit trail: read, change, look, must; an empty list: nothing. */
     public synchronized void log(List<String> what) { ask("log", null, null, with("what", what)); }
     @SuppressWarnings("unchecked") public synchronized List<String> logged() { return (List<String>) map(ask("log", null, null, with())).get("what"); }
+    /** Code in a folder, kept with the git that the user has installed: what "on" once, then "make", "save", "log" .. options: "folder" and those of utils/versioning/external/git/git.h. */
+    public synchronized Object git(String what, Map<String, ?> options) {
+        Map<String, Object> o = new LinkedHashMap<>();
+        if (options != null) o.putAll(options);
+        o.put("do", what);
+        return ask("git", null, null, with("ask", o));
+    }
     public synchronized void dataFiles(long most) { ask("data_files", null, null, with("most", most)); }
     public synchronized Map<String, Object> check(boolean quick) { return map(ask("check", null, null, with("quick", quick))); }
     public synchronized Map<String, Object> clean() { return map(ask("clean", null, null, with())); }

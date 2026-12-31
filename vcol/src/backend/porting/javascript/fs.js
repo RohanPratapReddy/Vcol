@@ -17,6 +17,7 @@ const calls = {
   tenants: ['tenants', []], addTenant: ['tenant_add', ['name', '...'], 'id'], limitTenant: ['tenant_limits', ['id', 'bytes_most', 'entries_most']], suspendTenant: ['tenant_suspend', ['id', 'suspended']],
   removeTenant: ['tenant_remove', ['id']],
   log: ['log', ['what']], dataFiles: ['data_files', ['most']], check: ['check', ['...']], clean: ['clean', []], join: ['join', []], alike: ['alike', []],
+  git: ['git', ['ask']],
 };
 
 module.exports = ({ native, json, options, Turns, bad, dispose, asyncDispose }) => {

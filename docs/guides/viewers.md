@@ -2,7 +2,7 @@
 
 Markdown, text, hex, Word, PDF, data and media files.
 
-> **Status:** in development. The code is written, but was not compiled or tested yet and is not published.
+> **Status:** in development. Tested on Linux, not on Windows and macOS, and not published yet.
 
 Viewers show files that are no tables, wherever they lie: in a folder, in an archive, in a file system or in a column.
 

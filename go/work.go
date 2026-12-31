@@ -182,6 +182,33 @@ func Autosave(ctx context.Context, command map[string]any) (json.RawMessage, err
 	return asked(ctx, "autosave", map[string]any{"command": command})
 }
 
+// View looks at and changes files that are no tables: Markdown, bytes, texts, Word, PDF. {"do":"open","path","place","kind","change"} gives "view", a number for {"do":"ask","view","ask":{"do":..}} and
+// {"do":"close","view"}; also "kind" and "list". See utils/viewing/viewing.h and the headers in utils/viewers.
+func View(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "view", map[string]any{"command": command})
+}
+
+// Link opens files in a .vcol in other programs of this computer and brings them back. "do": apps, open, list, state, take or close, see utils/viewers/linker.h.
+func Link(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "link", map[string]any{"command": command})
+}
+
+// Office works on documents, tables and slides through a LibreOffice that the user has installed and switched on. "do": state, on, off, kinds, convert, view or close, see
+// utils/viewers/external/libreoffice/libreoffice.h.
+func Office(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "office", map[string]any{"command": command})
+}
+
+// Ffmpeg works on films and sounds through an ffmpeg of the user, see utils/viewers/external/ffmpeg/ffmpeg.h.
+func Ffmpeg(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "ffmpeg", map[string]any{"command": command})
+}
+
+// Search looks for patterns in texts, files, archives, file systems, tables and their versions. "do": check, find, count or replace, see utils/viewers/regex/regex.h.
+func Search(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "search", map[string]any{"command": command})
+}
+
 func asked(ctx context.Context, op string, options map[string]any) (json.RawMessage, error) {
 	t, err := Work(op, options)
 	if err != nil {

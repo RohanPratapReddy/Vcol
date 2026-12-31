@@ -9,7 +9,7 @@
 
 #define O_FS {0, "user", CO_TEXT, "NAME", "as this user, a name or a number"}, {'r', "recursive", CO_FLAG, NULL, "rm: a folder with all that is in it"}, {'f', "force", CO_FLAG, NULL, "mv: replace what is there; get: replace a file"}, \
     {'s', "symbolic", CO_FLAG, NULL, "ln: a link by name"}, {0, "mode", CO_TEXT, "MODE", "make: linux, mask8 or mask16"}, {0, "delete", CO_FLAG, NULL, "attr, tenant, member: take it away"}, \
-    {0, "tenant", CO_TEXT, "NAME", "user-add: whose user it is"}, {0, "kind", CO_TEXT, "KIND", "user-add: user, group or role"}, {0, "bytes", CO_NUM, "SIZE", "tenant: at most so much"}, \
+    {0, "tenant", CO_TEXT, "NAME", "user-add: whose user it is"}, {0, "kind", CO_TEXT, "KIND", "user-add: user, group or role"}, {0, "signin", CO_NUM, "N", "user-add: who signs in at vcol app as this user, a number of vcol users"}, {0, "bytes", CO_NUM, "SIZE", "tenant: at most so much"}, \
     {0, "entries", CO_NUM, "N", "tenant: at most so many files and folders"}, {0, "suspend", CO_FLAG, NULL, "user, tenant: no rights until --resume"}, {0, "resume", CO_FLAG, NULL, "user, tenant: as before"}, \
     {0, "below", CO_TEXT, "WHERE", "rule: this, below or both"}, {0, "quick", CO_FLAG, NULL, "check: without unpacking the bytes"}, {0, "gap", CO_NUM, "SECONDS", "keep: one version at most in so many seconds (60)"}
 #define O_MOUNT {0, "read-only", CO_FLAG, NULL, "nothing can be changed"}, {0, "sync", CO_FLAG, NULL, "every write is on the disk when it returns: safe and slow"}, \
@@ -375,7 +375,7 @@ static const struct { const char *name; uint32_t least, most; int change; const 
     [FS_GET] = {"get", 1, 2, 0, "PATH [TO]"}, [FS_CAT] = {"cat", 1, 64, 0, "PATH..."}, [FS_RM] = {"rm", 1, 64, 1, "[-r] PATH..."}, [FS_MV] = {"mv", 2, 2, 1, "[-f] OLD NEW"}, [FS_LN] = {"ln", 2, 2, 1, "[-s] OLD NEW"},
     [FS_CHMOD] = {"chmod", 2, 2, 1, "MODE PATH"}, [FS_CHOWN] = {"chown", 2, 2, 1, "USER[:GROUP] PATH"}, [FS_ATTR] = {"attr", 1, 3, 1, "PATH [NAME [VALUE]] [--delete]"}, [FS_KEEP] = {"keep", 1, 1, 1, "N [--gap SECONDS]"},
     [FS_SAVE] = {"save", 1, 1, 1, "PATH"}, [FS_VERSIONS] = {"versions", 1, 1, 0, "PATH"}, [FS_OLD] = {"old", 2, 2, 0, "PATH NUMBER"}, [FS_RESTORE] = {"restore", 2, 2, 1, "PATH NUMBER"}, [FS_FORGET] = {"forget", 2, 2, 1, "PATH NUMBER|all"},
-    [FS_USERS] = {"users", 0, 0, 0, ""}, [FS_USER_ADD] = {"user-add", 1, 1, 1, "NAME [--kind user|group|role] [--tenant NAME]"}, [FS_USER] = {"user", 1, 1, 1, "NAME --suspend|--resume"}, [FS_MEMBER] = {"member", 2, 2, 1, "NAME GROUP [--delete]"},
+    [FS_USERS] = {"users", 0, 0, 0, ""}, [FS_USER_ADD] = {"user-add", 1, 1, 1, "NAME [--kind user|group|role] [--tenant NAME] [--signin N]"}, [FS_USER] = {"user", 1, 1, 1, "NAME --suspend|--resume"}, [FS_MEMBER] = {"member", 2, 2, 1, "NAME GROUP [--delete]"},
     [FS_MEMBERS] = {"members", 0, 0, 0, ""}, [FS_RULES] = {"rules", 1, 1, 0, "PATH"}, [FS_RULE] = {"rule", 4, 4, 1, "PATH NAME grant|limit|deny RIGHTS [--below this|below|both]"}, [FS_RULE_RM] = {"rule-rm", 2, 2, 1, "PATH NUMBER"},
     [FS_WHY] = {"why", 1, 2, 0, "PATH [NAME]"}, [FS_TENANTS] = {"tenants", 0, 0, 0, ""}, [FS_TENANT] = {"tenant", 1, 1, 1, "NAME [--bytes SIZE] [--entries N] [--suspend|--resume|--delete]"},
     [FS_DATA_FILES] = {"data-files", 1, 1, 1, "SIZE"}, [FS_CHECK] = {"check", 0, 0, 0, "[--quick]"}, [FS_CLEAN] = {"clean", 0, 0, 1, ""}, [FS_JOIN] = {"join", 0, 0, 1, ""}, [FS_ALIKE] = {"alike", 0, 0, 1, ""}, [FS_LOG] = {"log", 0, 1, 1, "[read,change,look,must|off]"},
@@ -468,6 +468,7 @@ static int c_fs_do(CFs *f, int what, const char *const *p, uint32_t n) {
         const char *t = c_opt(a, "tenant"), *k = c_opt(a, "kind");
         if (k && !(x.kind = c_fs_word(k, kinds, 4))) return c_usage("--kind is user, group or role");
         if (t && (rc = c_fs_who(f, t, 1, &x.tenant))) return rc;
+        x.signin = c_num(a, "signin", 0);
         if (!(rc = FS_CALL(vfs_principal_add(v, &x, &id, FS_ERR)))) c_note("%s has the number %llu", p[0], (unsigned long long)id);
         return rc;
     }

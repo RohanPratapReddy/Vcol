@@ -9,7 +9,7 @@ Release wheels set ``VCOL_STATIC_ZSTD=1`` and ``VCOL_ZSTD_PREFIX`` to a prefix
 produced by ``vcol/src/py/libzstd.py``. ``VCOL_OPENSSL_PREFIX``
 points at a keg-only OpenSSL (Homebrew ``openssl@3``).
 
-``open_safe`` has every file checked by a reader in Rust (vcol/src/backend/_safe) before C code sees it, so cargo (Rust 1.85 or
+``open_safe`` has every file checked by a reader in Rust (vcol/src/backend/_safe) before C code sees it, so cargo (Rust 1.89 or
 newer, https://rustup.rs) is needed too. There is no build without it. ``VCOL_RUST_TARGET``: another target than that of cargo.
 """
 import glob
@@ -139,9 +139,11 @@ class BuildExt(build_ext):
         for e in self.extensions:
             e.extra_objects = list(e.extra_objects) + [lib]
             if sys.platform == "win32":          # what Rust's standard library asks for
-                e.libraries = list(e.libraries) + ["kernel32", "ntdll", "userenv", "ws2_32", "dbghelp", "synchronization"]
+                e.libraries = list(e.libraries) + ["kernel32", "ntdll", "userenv", "ws2_32", "dbghelp", "synchronization", "shell32", "ole32", "uuid"]
             elif sys.platform.startswith("linux"):
                 e.libraries = list(e.libraries) + ["gcc_s"]
+            elif sys.platform == "darwin":       # which programs open a file (utils/viewers/linker.c)
+                e.extra_link_args = list(e.extra_link_args or []) + ["-framework", "CoreServices"]
         build_ext.build_extensions(self)
 
 
@@ -241,7 +243,7 @@ ext = Extension(
         "vcol/src/backend/vcol.c",
     ],
     # vcol.c includes all the others
-    depends=sorted(f for d in ("", "core/", "kernels/", "kernels/*/", "kernels/*/*/", "codec/", "parse/", "write/", "read/", "table/", "safe/", "utils/", "utils/sys/", "utils/os/", "utils/replication/", "utils/checkpoints/", "utils/recovery/", "utils/cleanup/", "utils/partitions/", "utils/history/", "utils/config/", "utils/package/", "utils/nested/", "utils/dataset/", "utils/addons/", "utils/autosave/", "utils/partitions/lookups/", "utils/archive/", "utils/archive/algo/", "utils/seal/", "utils/seal/*/", "utils/seal/*/*/", "utils/seal/*/*/*/", "utils/blocks/", "utils/graphs/", "utils/statemachine/", "utils/versioning/", "utils/versioning/lookups/", "utils/perms/", "utils/socks/", "utils/app/", "utils/users/", "workers/", "fs/", "fs/*/", "logging/", "logging/*/", "db/", "db/exec/", "db/sql/", "db/nosql/", "porting/tools/*/", "porting/python/", "porting/golang/", "porting/rust/")
+    depends=sorted(f for d in ("", "core/", "kernels/", "kernels/*/", "kernels/*/*/", "codec/", "parse/", "write/", "read/", "table/", "safe/", "utils/", "utils/sys/", "utils/os/", "utils/replication/", "utils/checkpoints/", "utils/recovery/", "utils/cleanup/", "utils/partitions/", "utils/history/", "utils/config/", "utils/package/", "utils/nested/", "utils/viewers/", "utils/viewers/md/", "utils/viewers/md/viewer/", "utils/viewers/md/editor/", "utils/viewers/hex/", "utils/viewers/hex/viewer/", "utils/viewers/hex/viewer/exotic/", "utils/viewers/hex/viewer/exotic/base/", "utils/viewers/hex/viewer/exotic/structured/", "utils/viewers/hex/viewer/exotic/text/", "utils/viewers/hex/editor/", "utils/viewers/text/", "utils/viewers/text/viewer/", "utils/viewers/text/editor/", "utils/viewers/docx/", "utils/viewers/docx/viewer/", "utils/viewers/docx/editor/", "utils/viewers/pdf/", "utils/viewers/pdf/viewer/", "utils/viewers/pdf/editor/", "utils/viewers/data/", "utils/viewers/data/*/", "utils/viewers/media/", "utils/viewers/media/*/", "utils/viewing/", "utils/viewers/external/", "utils/viewers/external/libreoffice/", "utils/viewers/external/ffmpeg/", "utils/versioning/external/", "utils/versioning/external/git/", "utils/viewers/hex/tables/", "utils/dataset/", "utils/addons/", "utils/autosave/", "utils/partitions/lookups/", "utils/archive/", "utils/archive/algo/", "utils/seal/", "utils/seal/*/", "utils/seal/*/*/", "utils/seal/*/*/*/", "utils/blocks/", "utils/graphs/", "utils/statemachine/", "utils/versioning/", "utils/versioning/lookups/", "utils/perms/", "utils/socks/", "utils/app/", "utils/users/", "workers/", "fs/", "fs/*/", "logging/", "logging/*/", "db/", "db/exec/", "db/sql/", "db/nosql/", "porting/tools/*/", "porting/python/", "porting/golang/", "porting/rust/")
                    for f in glob.glob("vcol/src/backend/" + d + "*.[ch]")),
     include_dirs=include_dirs,
     library_dirs=library_dirs,

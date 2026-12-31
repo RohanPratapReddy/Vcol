@@ -16,6 +16,8 @@
  *
  *   net.c      net: files on another machine                                         sets.c     partitions: tables cut into many files
  *
+ *   viewers.c  md hex text docx pdf open: files that are no tables                    autosave.c autosave: when waiting changes are saved
+ *
  * addon, decoders that users bring along, is in ../utils/cmd/addon.c.
  *
  * query, sql, doc, key and shell are a program of their own, db/cli. It is linked in, and db/cli/cli.h is all that this one knows of it.
@@ -44,6 +46,11 @@
 #include "../utils/dataset/dataset.h"
 #include "../utils/config/config.h"
 #include "../utils/autosave/autosave.h"
+#include "../utils/viewing/viewing.h"
+#include "../utils/viewers/hex/hex.h"
+#include "../utils/viewers/linker.h"
+#include "../utils/viewers/external/external.h"
+#include "../utils/versioning/external/external.h"
 #include "../utils/socks/socks.h"
 #include "../workers/workers.h"
 #include "../workers/workport.h"

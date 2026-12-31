@@ -28,7 +28,7 @@ static uint32_t rnd(uint32_t n) { seed ^= seed << 13; seed ^= seed >> 7; seed ^=
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
 #define IS(x, ...) do { all++; if (!(x)) { bad++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf(" (%s)\n", err); fflush(stdout); } } while (0)
 #define OK(x) do { err[0] = 0; const int rc_ = (x); IS(!rc_, "%s: %d", #x, rc_); } while (0)
-static const char *in(const char *n) { static _Thread_local char b[4][800]; static _Thread_local int k; k = (k + 1) % 4; snprintf(b[k], sizeof b[k], "%s/%s", dir, n); return b[k]; }
+static const char *in(const char *n) { static _Thread_local char b[4][800]; static _Thread_local int k; k = (k + 1) % 4; snprintf(b[k], sizeof b[k], "%s/%.190s", dir, n); return b[k]; }
 static int others(const char *what, int say) {                      /* files on their way that lie here */
     DIR *d = opendir(dir); int n = 0; struct dirent *e;
     while (d && (e = readdir(d))) if (strstr(e->d_name, ".tx-") || strstr(e->d_name, ".part-") || strstr(e->d_name, ".next-")) { n++; if (say) printf("  %s: %s\n", what, e->d_name); }
@@ -405,7 +405,9 @@ static int crowd_state(const char *f, int64_t v[CROWD]) {             /* 0, or i
     if (crowd_plain) { uint64_t n = 0; int64_t *c = col(f, "n", &n); const int no = !c || n != CROWD; if (!no) memcpy(v, c, CROWD * 8); free(c); return no; }
     VdbOpt o; memset(&o, 0, sizeof o); o.wait_ms = 5000; Vdb *d = NULL; char q[200]; err[0] = 0; int no = vdb_open(f, &o, &d, err, sizeof err) || vdb_use(d, "main", err, sizeof err);
     for (int k = 0; k < CROWD && !no; k++) { snprintf(q, sizeof q, "SELECT n FROM t WHERE id = %d", k); v[k] = one(d, q); }
-    if (!no) no = vdb_verify(d, NULL, NULL, err, sizeof err); if (d) { char e[200]; (void)vdb_close(d, e, sizeof e); } return no;
+    if (!no) no = vdb_verify(d, NULL, NULL, err, sizeof err);
+    if (d) { char e[200]; (void)vdb_close(d, e, sizeof e); }
+    return no;
 }
 static void crowd_new(const char *name, int is_plain) {
     snprintf(crowd_f, sizeof crowd_f, "%s", in(name)); crowd_plain = is_plain; crowd_end = 0;
@@ -471,7 +473,8 @@ static void crowdpower(void) {
                 { uint8_t b[32]; const int fd = open(g[2], O_RDWR); if (fd >= 0 && syscall(SYS_pread64, fd, b, 32, 0) == 32 && !memcmp(b, "VNP1", 4)) { uint32_t w; memcpy(&w, b + 28, 4); if (w == (uint32_t)crc32(0, b, 28)) { b[5] ^= 0x55; w = (uint32_t)crc32(0, b, 28); memcpy(b + 28, &w, 4); (void)!syscall(SYS_pwrite64, fd, b, 32, 0); } } if (fd >= 0) close(fd); }      /* the computer was started anew: the mark knows its start */
                 if (getenv("KEEP")) { char q[4000]; snprintf(q, sizeof q, "rm -f '%s/before.vcol'*; for z in '' .lock .wal; do [ -e '%s/v.vcol'$z ] && cp '%s/v.vcol'$z '%s/before.vcol'$z; done; true", dir, dir, dir, dir); (void)!system(q); }
                 memset(said, 0xff, 4096); fflush(stdout); const pid_t c = fork(); if (!c) { int64_t v[CROWD]; int no = crowd_state(g[0], v); if (no && kind) { char how[600]; uint64_t cut = 0; said[200] = 1; no = w5box_repair(g[0], 1, NULL, how, sizeof how, &cut, err, sizeof err) < 0 || crowd_state(g[0], v); }      /* of a plain file nothing says where it was whole: repair looks for it */
-                    if (!no) memcpy(said + 1, v, sizeof v); said[0] = no; snprintf((char *)(said + 100), 900, "%s", err); fflush(stdout); _exit(0); }
+                    if (!no) memcpy(said + 1, v, sizeof v);
+                    said[0] = no; snprintf((char *)(said + 100), 900, "%s", err); fflush(stdout); _exit(0); }
                 int st; waitpid(c, &st, 0); cases++; mended += said[200] == 1; int off = st || said[0]; for (int z = 0; z < CROWD && !off; z++) off = said[1 + z] < low[z] || said[1 + z] > high[z];
                 if (off) { wrong++; if (wrong == 1 && getenv("KEEP")) { char q[4000]; snprintf(q, sizeof q, "mkdir -p '%s/kept'; cp '%s/before.vcol'* '%s/kept/'", dir, dir, dir); (void)!system(q); } printf("  %s, step %zu of %zu: state %x %lld %s\n", kind ? "plain" : "database", k, nstep, st, (long long)said[0], (char *)(said + 100)); for (int z = 0; z < CROWD; z++) printf("    row %d: %lld, confirmed %lld, begun %lld\n", z, (long long)said[1 + z], (long long)low[z], (long long)high[z]); }
                 if (off && wrong == 1) for (size_t z = 0; z < k; z++) { static const char *const w[] = {"write", "flush", "size", "is", "renamed to", "gone", "folder flushed", "try", "sure"}; const Step *q = &step[z]; size_t same = 0; while (q->p && same < q->n && !q->p[same]) same++; printf("    %zu: %s %d %s at %llu, %zu bytes%s%s\n", z, w[q->kind], q->f, q->kind == S_NAME || q->kind == S_RENAME ? ends[q->to] : "", (unsigned long long)q->at, q->n, q->p && same == q->n ? " zeros" : "", sure[z] ? " sure" : ""); }

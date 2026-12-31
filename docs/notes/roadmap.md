@@ -7,7 +7,7 @@ What comes next.
 ## Next
 
 - A first release with packages for the languages.
-- Types for `FileSystem` in JavaScript, and the other small gaps under [Known limits](known-limits.md).
+- The small gaps under [Known limits](known-limits.md).
 - Viewers for texts, Word, PDF and media.
 - Real tests on Windows and macOS.
 

@@ -225,6 +225,12 @@ __marimo__/
 
 # DMP
 .dmp/
+
+# Character tables of the hex viewer (binary, mapped into memory): they belong into git, whatever other rules say
+!vcol/src/backend/utils/viewers/hex/tables/
+!vcol/src/backend/utils/viewers/hex/tables/**
+vcol/src/backend/utils/viewers/hex/tables/make_tables
+vcol/src/backend/utils/viewers/hex/tables/make_tables.exe
 # fuzz / build outputs
 vcol/fuzz/fuzz_vcol9
 vcol/fuzz/replay9

@@ -26,8 +26,10 @@ MAY = {("backend", "docker.c"): "a program of its own, no part of the library: s
 # mounting (the user, 2026-12-29): fuse.c starts fusermount3, nfs.c starts mount_nfs and umount of macOS. Always from fixed paths of the system, never what a file names
 MAY_NAME = {("box.c", "posix_spawn"), ("box.c", "PROT_EXEC"), ("browse.c", "posix_spawnp"), ("browse.c", "ShellExecuteW"),
             ("process.rs", "Command::new"), ("launch.c", "execve"), ("launch.c", "fork"), ("launch.c", "CreateProcessW"),
-            ("fuse.c", "posix_spawn"), ("nfs.c", "posix_spawn")}
-MAY_ASK = {"posix_spawn"}                                               # so the library asks the system for it; the sources above say that nobody else does
+            ("fuse.c", "posix_spawn"), ("nfs.c", "posix_spawn"),
+            ("extern.c", "posix_spawn"), ("extern.c", "CreateProcessW"),        # LibreOffice, ffmpeg and git of the user, only after they were switched on
+            ("linker.c", "posix_spawnp"), ("linker.c", "ShellExecuteW")}        # "open with": a program that the user picks from the list of this computer; never one that a file names, and never a file that runs itself
+MAY_ASK = {"posix_spawn", "posix_spawnp"}                                               # so the library asks the system for it; the sources above say that nobody else does
 SYMBOLS = {"system", "popen", "execl", "execlp", "execle", "execv", "execvp", "execve", "execvpe", "execveat", "fexecve", "fork", "vfork", "posix_spawn", "posix_spawnp", "mprotect", "dlmopen", "pkey_mprotect",
            "PyMarshal_ReadObjectFromString", "PyEval_EvalCode", "Py_CompileString", "PyRun_StringFlags", "PyCode_New", "PyUnstable_Code_New", "PyFunction_New", "PyImport_ExecCodeModule"}
 

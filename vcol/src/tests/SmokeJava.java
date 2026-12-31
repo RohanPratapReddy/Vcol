@@ -112,6 +112,17 @@ public final class SmokeJava {
         must(String.valueOf(Workers.pack("check", Map.of("path", at("many.pkg.vcol")))).contains("wrong=0"), "a package");
         must(String.valueOf(Workers.autosave("set", Map.of("path", at("many.vcol"), "after_ms", 4000))).contains("after_ms=4000") && String.valueOf(Workers.autosave("reset", Map.of("path", at("many.vcol")))).contains("own=false"), "when changes are saved");
         must(String.valueOf(Workers.nested("info", Map.of("path", at("many.pkg.vcol")))).contains("use=package"), "a file with files in it");
+        vcol.FileSystem.make(at("disk.vcol"), null);
+        try (vcol.FileSystem f = vcol.FileSystem.open(at("disk.vcol"))) {
+            f.folder("/notes", null); f.keepVersions(5, 0); f.put("/notes/a.txt", "hello".getBytes()); f.put("/notes/a.txt", "hello again".getBytes()); f.put("/notes/none", new byte[0]); f.write("/notes/a.txt", 0, "H".getBytes());
+            must(new String(f.read("/notes/a.txt")).equals("Hello again") && f.read("/notes/none").length == 0 && f.list("/notes", null).size() == 2 && !f.versions("/notes/a.txt").isEmpty(), "a file system");
+            must(String.valueOf(f.git("state", null)).contains("Git"), "git");
+            try { f.git("log", Map.of("folder", "/notes")); must(false, "a history where there is none"); } catch (VcolException e) { }
+        }
+        Object view = ((Map<?, ?>) Workers.view("open", Map.of("path", at("disk.vcol"), "place", "notes/a.txt", "kind", "text"))).get("view");
+        Workers.view("ask", Map.of("view", view, "ask", Map.of("do", "find", "find", "again"))); Workers.view("close", Map.of("view", view));
+        must(String.valueOf(Workers.search("find", Map.of("pattern", "b+", "on", "a\nabbbc\n"))).contains("line=2"), "a pattern in a text");
+        must(String.valueOf(Workers.office("state", Map.of())).contains("LibreOffice") && String.valueOf(Workers.ffmpeg("state", Map.of())).contains("FFmpeg"), "programs of the user");
         Workers.partitions("write", at("s.ptn.lku"), Map.of("table", "t", "rows", List.of(Map.of("id", 1), Map.of("id", 2), Map.of("id", 3)), "split", Map.of("rows", 2)));
         must(String.valueOf(((Map<?, ?>) Workers.partitions("read", at("s.ptn.lku"), Map.of("table", "t", "ids", List.of(2, 0)))).get("data")).equals("[{id=3}, {id=1}]"), "a table in many files");
         must(((List<?>) ((Map<?, ?>) Workers.blocks(null, Map.of("do", "catalog"))).get("functions")).size() > 600, "the functions of blocks");

@@ -102,7 +102,7 @@ async function names(db: Database): Promise<string[]> {
 }
 ```
 
-The class `FileSystem` is in the package, but its types are not there yet.
+`FileSystem` has a second form of every call that waits: `read` gives a promise, `readSync` the bytes.
 
 ## Supported runtimes
 

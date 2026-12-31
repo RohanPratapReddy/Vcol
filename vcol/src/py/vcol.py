@@ -1839,6 +1839,8 @@ __all__ = [
     "package",
     "nested",
     "autosave",
+    "view",
+    "link",
     "excel",
     "partitions",
     "tables",
@@ -2165,6 +2167,46 @@ def autosave(path=None, do=None, after=None, every=None):
     ms = {k: int(round(v * 1000)) for k, v in (("after_ms", after), ("every_ms", every)) if v is not None}
     ask = {"do": do or ("set" if ms else "show"), **({} if path is None else {"path": os.fspath(path)}), **ms}
     return work("autosave", command=ask).result()
+
+
+def _said(do, path, options):
+    ask = {"do": do, "path": None if path is None else os.fspath(path), **{k.rstrip("_"): v for k, v in options.items()}}
+    return {k: v for k, v in ask.items() if v is not None}
+
+
+def view(do, path=None, **options):
+    """Files that are no tables, to look at and to change: Markdown with formulas, the bytes of any file, texts of any size, Word and PDF files.
+
+    v = view("open", "notes.md", change=True)["view"]: a number; view("ask", view=v, ask={"do": "html"}); ("ask", view=v, ask={"do": "save"}); ("close", view=v), with drop=True also when something is not saved.
+    ("kind", "report.pdf"): which viewer fits; ("list"): what is open. A file in a .vcol: place="2026/notes.md" or "files.data[7]". kind= takes another viewer, as_= an encoding, new=True makes a file.
+    What each viewer can be asked: md/md.h, hex/hex.h, text/text.h, docx/docx.h, pdf/pdf.h in vcol/src/backend/utils/viewers. Nothing in such a file runs. It waits."""
+    return work("view", command=_said(do, path, options)).result()
+
+
+def link(do, path=None, **options):
+    """Files in a .vcol, opened in other programs of this computer, and brought back when they were changed there.
+
+    link("apps", name="plan.psd"): the programs for it; link("open", app=ID, archive="backup.vcol", entry="2026/plan.psd", edit=True)["id"]; also file=, column=, row= for a cell and disk=, entry= for a file system;
+    ("list"), ("state", id=..), ("take", id=..): what was saved goes back into the .vcol; ("close", id=..). See vcol/src/backend/utils/viewers/linker.h. It waits."""
+    return work("link", command=_said(do, path, options)).result()
+
+
+def office(do, path=None, **options):
+    """Documents, tables, slides and drawings that Vcol does not read itself, through a LibreOffice that the user has installed and switched on.
+
+    office("state"); office("on"); office("convert", "old.doc", out="new.pdf"); office("kinds"); office("off"). See vcol/src/backend/utils/viewers/external/libreoffice/libreoffice.h. It waits."""
+    return work("office", command=_said(do, path, options)).result()
+
+
+def ffmpeg(do, path=None, **options):
+    """Films and sounds in formats that Vcol does not read itself, through an ffmpeg that the user has installed and switched on: like office(). See vcol/src/backend/utils/viewers/external/ffmpeg/ffmpeg.h. It waits."""
+    return work("ffmpeg", command=_said(do, path, options)).result()
+
+
+def search(do, **options):
+    """Patterns in texts, files, archives, file systems, tables and their versions. search("find", pattern="err(or)?", path="server.log"); in place of path: archive, disk, table, or on for a text.
+    do: check, find, count or replace. See vcol/src/backend/utils/viewers/regex/regex.h. It waits."""
+    return work("search", command=_said(do, None, options)).result()
 
 
 def excel(do, path=None, **options):

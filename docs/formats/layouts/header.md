@@ -30,7 +30,7 @@ A file begins with a **prefix** of 256 bytes, which speaks about the file. Behin
 |---|---|---|
 | 0 | 34 | `volumetric columnar storage format` |
 | 34 | 16 | version `vDDDD.DDDD.DDDDD`: byte 0 is `v`, bytes 5 and 10 are `.`, every other byte is an ASCII digit. This version writes `v0000.0000.00000` |
-| 50 | 1 | kind. Bits 0-1: encrypted, 0 no, 1 structure only, 3 everything, 2 refused. Bit 2 partition file, 3 archive (only with 5), 4 file system (refused), 5 database, 6 log, 7 checkpoint |
+| 50 | 1 | kind. Bits 0-1: encrypted, 0 no, 1 structure only, 3 everything, 2 refused. Bit 2 partition file, 3 archive (only with 5), 4 file system (only with 5, never with 3), 5 database, 6 log, 7 checkpoint |
 | 51 | 1 | state. Bit 0 always 1; 1 the file grows; 2 external version; 3 diff (only with 2); 4 it keeps no versions inside; the others 0 |
 | 52 | 1 | permissions, a bit each: 0 read, 1 write, 2 append, 3 create, 4 delete, 5 update, 6 version, 7 partitions |
 | 53 | 1 | 0. 1: a file of programs, `.qvcol` ([`.qvcol`](qvcol.md)); a reader of data refuses it |

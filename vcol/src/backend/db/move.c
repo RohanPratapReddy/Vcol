@@ -1,4 +1,4 @@
-/* move.c: another name for a file (db.h, vdb_move). What belongs to it by its name goes along: the programs and rights (.qvcol), summaries and pages (.dvcol), the history (.vcol.hist), signatures (.sig).
+/* move.c: another name for a file (db.h, vdb_move). What belongs to it by its name goes along: the programs and rights (.qvcol), summaries and pages (.dvcol), the history (.vcol.hist), signatures (.sig), its versions (NAME.ver.lku and the folder NAME.versions).
  *
  * The programs come first: they are copied to the new name, then the data get it, then the old copy goes. So there is no moment, and no power cut, in which the data are somewhere without their rights.
  * What a stopped move leaves is the old or the new file, whole and with all that belongs to it, and perhaps second copies under the other name: the next move of the same file takes them over. */
@@ -56,6 +56,67 @@ static int mv_programs(const char *path, const char *to, int pages, char *err, s
     }
     free(a); free(b); return rc;
 }
+/* ---- the versions: a lookup file and a folder, whose names stand in that file. First the new lookup file, then the folder, then the data, then the old lookup file goes. Stopped in between, the same command
+ * once more goes on: what is under the new name is of the same family then */
+typedef struct { char *lku, *lku2, *sub, *sub2; Vvl *p; W5Lock *busy; uint32_t nbusy; int moved; } MvVer;
+static void mv_ver_let(MvVer *m) { for (uint32_t k = 0; k < m->nbusy; k++) w5box_unlock(&m->busy[k]); m->nbusy = 0; }
+static void mv_ver_free(MvVer *m) { mv_ver_let(m); vvl_close(m->p); free(m->busy); free(m->lku); free(m->lku2); free(m->sub); free(m->sub2); memset(m, 0, sizeof *m); }
+static char *mv_ver_sub(const char *lku) { char *stem = vu_dup(lku, strlen(lku) - strlen(VVL_EXT)), *o = vu_join(stem, ".versions"); free(stem); return o; }
+static int mv_ver_family(const char *lku, const uint8_t family[16]) {      /* 1: a lookup file of these versions */
+    Vvl *p = NULL; char e[300]; if (vvl_open(lku, 0, &p, e, sizeof e)) return 0;
+    const int same = !memcmp(vvl_head(p)->family, family, 16); vvl_close(p); return same;
+}
+/* the new lookup file and the folder; nothing is done when the file has no versions */
+static int mv_ver_go(MvVer *m, const char *path, const char *to, char *err, size_t errlen) {
+    memset(m, 0, sizeof *m); if (!vvr_is(path)) return VU_OK;
+    const char *was = v9_base(path), *now = v9_base(to), *a, *b; uint64_t nb = 0, nf = 0; int rc, ours = 0;
+    m->lku = vvr_lku_of(path); m->lku2 = vvr_lku_of(to); m->sub = mv_ver_sub(m->lku); m->sub2 = mv_ver_sub(m->lku2); a = v9_base(m->sub); b = v9_base(m->sub2);
+    if ((rc = vvl_open(m->lku, 0, &m->p, err, errlen))) return rc;
+    (void)vvl_branches(m->p, &nb); const PlkFile *f = vvl_files(m->p, &nf); const size_t la = strlen(a), lw = strlen(was);
+    for (uint64_t k = 0; k < nf; k++) ours |= f[k].flags & VVL_F_WORK && f[k].name_len == lw && !memcmp(vvl_text(m->p, f[k].name_off), was, lw);
+    if (!ours) { mv_ver_free(m); return VU_OK; }                     /* versions of another file with a name like this one: NAME.ptn.lku */
+    for (uint64_t k = 0; k < nf && !rc; k++) {
+        const char *n = vvl_text(m->p, f[k].name_off); const uint32_t l = f[k].name_len;
+        if (!(f[k].flags & VVL_F_REMOVED) && !(l == lw && !memcmp(n, was, lw)) && !(l > la && !memcmp(n, a, la) && n[la] == '/')) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: its versions have a file elsewhere: %.*s", path, (int)l, n);
+    }
+    const int other = strcmp(m->lku, m->lku2) != 0; V9Stat st;
+    if (!rc && other && !v9_stat(m->lku2, &st) && !mv_ver_family(m->lku2, vvl_head(m->p)->family)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", m->lku2);
+    const int there = !v9_stat(m->sub, &st), new = other && !v9_stat(m->sub2, &st);
+    if (!rc && new && (there || v9_stat(m->lku2, &st))) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", m->sub2);
+    if (rc) return rc;
+    m->busy = (W5Lock *)edit_xcalloc((size_t)(nb + 1) * sizeof *m->busy);      /* nobody commits, merges or cleans up meanwhile */
+    for (uint64_t k = 0; k < nb && there && !rc; k++) { char t[48]; snprintf(t, sizeof t, "/branch-%llu", VU_U(k)); char *p = vu_join(m->sub, t); if (lock_name(p, &m->busy[m->nbusy], err, errlen)) { rc = vu_classify(errno, err); if (!rc) rc = VU_E_BUSY; } else m->nbusy++; free(p); }
+    vvl_close(m->p); m->p = NULL; if (rc || (rc = vvl_open(m->lku, 1, &m->p, err, errlen))) return rc;
+    const VvlHead *h = vvl_head(m->p); VvlBase w; WJBuf t = {0}; memset(&w, 0, sizeof w); memcpy(w.family, h->family, 16);
+    w.state = h->state; w.next_version = h->next_version; w.most_diffs = h->most_diffs; w.most_percent = h->most_percent; w.ecc = h->ecc;
+    w.versions = vvl_versions(m->p, &w.nversions); w.branches = vvl_branches(m->p, &w.nbranches); w.labels = vvl_labels(m->p, &w.nlabels); w.changes = vvl_changes(m->p, &w.nchanges);
+    f = vvl_files(m->p, &nf); PlkFile *g = (PlkFile *)edit_xcalloc((size_t)(nf + 1) * sizeof *g); if (nf) memcpy(g, f, (size_t)nf * sizeof *g);
+    const uint64_t nt = vvl_bytes(m->p, VVL_SEC_TEXTS); if (nt) wjb_put(&t, vvl_text(m->p, 0), nt);
+    for (uint64_t k = 0; k < nf; k++) {
+        const char *n = vvl_text(m->p, f[k].name_off); const uint32_t l = f[k].name_len; const uint64_t at = t.n;
+        if (l == lw && !memcmp(n, was, lw)) vu_s(&t, now); else if (l > la && !memcmp(n, a, la) && n[la] == '/') { vu_s(&t, b); wjb_put(&t, n + la, l - la); } else continue;
+        g[k].name_off = at; g[k].name_len = (uint32_t)(t.n - at);
+    }
+    w.files = g; w.nfiles = nf; w.texts = t.p; w.ntexts = t.n;
+#ifdef _WIN32
+    if (!other) { vvl_close(m->p); m->p = NULL; }                    /* an open file cannot be replaced there */
+#endif
+    rc = vvl_write(m->lku2, &w, err, errlen); free(g); free(t.p);
+#ifdef _WIN32
+    mv_ver_let(m);                                                    /* and a folder with open files in it gets no other name */
+#endif
+    if (!rc && other && there) { if ((rc = mv_name(m->sub, m->sub2, err, errlen))) v9_unlink(m->lku2); else m->moved = 1; }
+    return rc;
+}
+/* ok: the data have the new name; else everything goes back */
+static void mv_ver_end(MvVer *m, const char *path, const char *to, int ok) {
+    if (m->lku && strcmp(m->lku, m->lku2)) {
+        char e[300];
+        if (ok) { vvl_close(m->p); m->p = NULL; v9_unlink(m->lku); }
+        else if (!m->moved || !mv_name(m->sub2, m->sub, e, sizeof e)) v9_unlink(m->lku2); else VCOL_LOG_WARN(VCOL_SUB_DB, "move: %s", e);
+    } else if (m->lku && !ok) { MvVer back; char e[300]; vvl_close(m->p); m->p = NULL; mv_ver_let(m); if (mv_ver_go(&back, to, path, e, sizeof e)) VCOL_LOG_WARN(VCOL_SUB_DB, "move: %s", e); mv_ver_free(&back); }
+    mv_ver_free(m);
+}
 static void mv_back(const char *p, const char *b) { V9Stat st; if (!v9_stat(p, &st)) v9_unlink(b); }
 /* nobody writes; the file is whole without its log */
 static int mv_held(const char *path, const char *to, char *err, size_t errlen) {
@@ -65,7 +126,11 @@ static int mv_held(const char *path, const char *to, char *err, size_t errlen) {
         if ((rc = mv_programs(path, to, 1, err, errlen))) mv_back(p, p2);
         else {
             hst_close(path); (void)mv_with(path, to, 1, err, errlen);
-            if ((rc = mv_name(path, to, err, errlen))) { mv_back(p, p2); mv_back(g, g2); (void)mv_with(path, to, 3, NULL, 0); }
+            MvVer ver; rc = mv_ver_go(&ver, path, to, err, errlen);
+            if (!rc) rc = mv_name(path, to, err, errlen);
+            else mv_ver_free(&ver);
+            if (ver.lku) mv_ver_end(&ver, path, to, !rc);
+            if (rc) { mv_back(p, p2); mv_back(g, g2); (void)mv_with(path, to, 3, NULL, 0); }
             else {
                 v9_unlink(p); v9_unlink(g);
                 (void)mv_with(path, to, 2, NULL, 0);

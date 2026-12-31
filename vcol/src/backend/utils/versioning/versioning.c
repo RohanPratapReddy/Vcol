@@ -1173,12 +1173,12 @@ int vvr_status(Vvr *v, const char *branch, WJBuf *out, int *changed, char *err, 
         if (!vu_list(sub, "*.vcol", &l, &n, e, sizeof e)) {
             uint64_t nf;
             const PlkFile *w = vvl_files(v->p, &nf);
-            const size_t dl = strlen(v->dir);
             for (uint32_t k = 0; k < n; k++) {
-                const char *rel = l[k].path + (strlen(l[k].path) > dl && !strncmp(l[k].path, v->dir, dl) ? dl : 0);
+                char *const rel = vvr_cat(v->sub, "/", v9_base(l[k].path));      /* as the rows name them */
                 int named = strstr(rel, "/merge-") != NULL;
                 for (uint64_t q = 0; q < nf && !named; q++) named = !(w[q].flags & VVL_F_REMOVED) && w[q].name_len == strlen(rel) && !memcmp(vvl_text(v->p, w[q].name_off), rel, w[q].name_len);
                 if (!named) { if (put++) vu_s(out, ","); vu_q(out, rel); }
+                free(rel);
             }
             vu_files_free(l, n);
         }

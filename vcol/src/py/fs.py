@@ -195,6 +195,12 @@ class FileSystem:
         """What goes into the audit trail: a list of read, change, look, must; [] for nothing. None: what it is now."""
         return self._ask("log")["what"] if what is None else self._ask("log", what=list(what))
 
+    def git(self, do, folder=None, **options):
+        """Code in a folder of this file system, kept with the git that the user has installed: fs.git("on") once, then fs.git("make", "/code"), ("save", "/code", desk="/code", text="first"), ("log", "/code") ..
+        Commands and answers: vcol/src/backend/utils/versioning/external/git/git.h. A word that Python keeps for itself is written with a _ behind it: from_="main"."""
+        ask = {k.rstrip("_"): v for k, v in options.items() if v is not None}
+        return self._ask("git", ask={**ask, "do": do, **({} if folder is None else {"folder": folder})})
+
     def data_files(self, most):
         self._ask("data_files", most=most)
 

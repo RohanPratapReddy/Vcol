@@ -17,7 +17,7 @@ const PLACES: usize = 208;
 const ENCRYPTED: u8 = 3;
 const PARTITION: u8 = 4;
 const ARCHIVE: u8 = 8;
-const LATER: u8 = 16;
+const FILES: u8 = 16;
 const DATABASE: u8 = 32;
 const LOG: u8 = 64;
 /// Byte 53: 0 is a file of data.
@@ -56,8 +56,8 @@ pub(crate) fn check(h: &[u8]) -> Result<()> {
         return history(p);
     }
     zero(&p[53..56], "S16: header")?;
-    need!(f & ENCRYPTED != 2 && f & LATER == 0, unsupported("the file is of a kind that this release does not know"));
-    let odd = (f & ARCHIVE != 0 && f & DATABASE == 0) || (s & DIFF != 0 && s & VERSION == 0) || (f & PARTITION != 0 && s & VERSION != 0) || (f & LOG != 0 && f & (DATABASE | PARTITION) != 0);
+    need!(f & ENCRYPTED != 2, unsupported("the file is of a kind that this release does not know"));
+    let odd = (f & (ARCHIVE | FILES) != 0 && f & DATABASE == 0) || f & (ARCHIVE | FILES) == ARCHIVE | FILES || (s & DIFF != 0 && s & VERSION == 0) || (f & PARTITION != 0 && s & VERSION != 0) || (f & LOG != 0 && f & (DATABASE | PARTITION) != 0);
     need!(!odd, bad("header", "bits that do not go together"));
     Ok(())
 }

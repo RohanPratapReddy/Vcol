@@ -3,6 +3,7 @@ package vcol
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -389,6 +390,74 @@ func TestVersionTree(t *testing.T) {
 	}
 	if _, err := v.Show("no-such-name"); err == nil {
 		t.Fatal("an unknown version")
+	}
+}
+
+func TestFileSystem(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	p := filepath.Join(t.TempDir(), "disk.vcol")
+	if err := MakeFileSystem(p, nil); err != nil {
+		t.Fatal(err)
+	}
+	f, err := OpenFileSystem(p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{f.Folder("/notes", nil), f.KeepVersions(5), f.Put("/notes/a.txt", []byte("hello")), f.Put("/notes/a.txt", []byte("hello again")), f.Put("/notes/none", nil),
+		f.WriteAt("/notes/a.txt", 0, []byte("H")), f.Link("/notes/way", "a.txt"), f.Move("/notes/none", "/notes/empty", false)} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b, err := f.Read("/notes/a.txt"); err != nil || string(b) != "Hello again" {
+		t.Fatalf("Read: %q, %v", b, err)
+	}
+	if b, err := f.ReadAt("/notes/a.txt", 6, 3); err != nil || string(b) != "aga" {
+		t.Fatalf("ReadAt: %q, %v", b, err)
+	}
+	if l, err := f.List("/notes", nil); err != nil || len(l) != 3 || l[0].Name != "a.txt" || l[0].Size != 11 || l[2].Kind != "link" {
+		t.Fatalf("List: %+v, %v", l, err)
+	}
+	if e, err := f.Stat("/notes/empty"); err != nil || e.Kind != "file" || e.Size != 0 {
+		t.Fatalf("Stat: %+v, %v", e, err)
+	}
+	if l, err := f.Versions("/notes/a.txt"); err != nil || len(l) == 0 {
+		t.Fatalf("Versions: %+v, %v", l, err)
+	} else if b, err := f.ReadVersion("/notes/a.txt", l[len(l)-1].No); err != nil || !strings.HasPrefix(strings.ToLower(string(b)), "hello") {
+		t.Fatalf("ReadVersion: %q, %v", b, err)
+	}
+	if b, err := f.Git(map[string]any{"do": "state"}); err != nil || !strings.Contains(string(b), `"name":"Git"`) {
+		t.Fatalf("Git: %s, %v", b, err)
+	}
+	if _, err := f.Git(map[string]any{"do": "log", "folder": "/notes"}); err == nil {
+		t.Fatal("a history where there is none")
+	}
+	if err := f.Remove("/notes/way", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Read("/notes/a.txt"); err == nil {
+		t.Fatal("a closed file system was read")
+	}
+	b, err := View(ctx, map[string]any{"do": "open", "path": p, "place": "notes/a.txt", "kind": "text"})
+	var o struct{ View uint64 }
+	if err != nil || json.Unmarshal(b, &o) != nil || o.View == 0 {
+		t.Fatalf("View open: %s, %v", b, err)
+	}
+	if _, err := View(ctx, map[string]any{"do": "close", "view": o.View}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := Search(ctx, map[string]any{"do": "find", "pattern": "b+", "on": "a\nabbbc\n"}); err != nil || !strings.Contains(string(b), `"line":2`) {
+		t.Fatal(string(b), err)
+	}
+	if b, err := Office(ctx, map[string]any{"do": "state"}); err != nil || !strings.Contains(string(b), "LibreOffice") {
+		t.Fatalf("Office: %s, %v", b, err)
+	}
+	if b, err := Ffmpeg(ctx, map[string]any{"do": "state"}); err != nil || !strings.Contains(string(b), "FFmpeg") {
+		t.Fatalf("Ffmpeg: %s, %v", b, err)
 	}
 }
 

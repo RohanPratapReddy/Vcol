@@ -207,7 +207,10 @@ static int sq_value(Sq *q, WJBuf *o) {                               /* a column
     else if (sq_named(q)) {
         char *n = sq_text(q);
         int bare = q->t == SQ_WORD;
-        if (sq_take(q, "(")) {
+        if (bare && (ieq((uint8_t *)n, strlen(n), "date") || ieq((uint8_t *)n, strlen(n), "timestamp")) && sq_space(q) == '\'') {      /* DATE '2024-05-01': a test compares with the text of it */
+            free(n); if (sq_next(q) != SQ_STR || !wj_utf8(q->s.p, q->s.n)) return -1;
+            wj_quote(q->s.p, q->s.n, 0, o);
+        } else if (sq_take(q, "(")) {
             int len = bare && (ieq((uint8_t *)n, strlen(n), "length") || ieq((uint8_t *)n, strlen(n), "char_length") || ieq((uint8_t *)n, strlen(n), "character_length"));
             if (q->kind == VDB_MYSQL && ieq((uint8_t *)n, strlen(n), "length")) len = 0;      /* counts bytes there */
             free(n);
@@ -497,7 +500,7 @@ static void sq_check(SqDump *s, CvTab *t, const char *name) {
         vu_s(&o, "{\"name\":"); vu_q(&o, name && *name ? name : "check"); vu_s(&o, ",\"test\":"); wjb_put(&o, j.p, j.n); vu_s(&o, "}");
         cv_item(&t->check, (const char *)o.p, o.n);
     } else {                                                         /* kept as text, beside the file */
-        cv_lost(t, "a check: its text is in the companion file", (const char *)in.p, in.n);
+        cv_lost(t, s->c->kind == SQ_VCOL ? "this rule cannot be kept: a CHECK may compare columns of the row with values (=, <>, <, <=, >, >=, BETWEEN, IN, IS NULL), use length(..), AND, OR and NOT, but not compute or call other functions" : "a check: its text is in the companion file", (const char *)in.p, in.n);
         if (wj_utf8(in.p, in.n)) {
             WJBuf one = {0};
             wj_quote(in.p, in.n, 0, &one);

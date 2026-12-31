@@ -12,6 +12,7 @@ Find rows and values.
 | [`find`](#vcol-find) | rows that meet a condition, with their numbers |
 | [`cut`](#vcol-cut) | some of the columns |
 | [`get`](#vcol-get) | one value as it is: a stored file, a long text |
+| [`search`](#vcol-search) | a pattern in files of any kind, archives, file systems, tables and versions _(in development)_ |
 
 ## `vcol grep`
 
@@ -111,6 +112,44 @@ vcol get photos.vcol -c image --row 3 -o photo.jpg
 | `--untrusted` | a file from somebody else: every byte is checked first, by the reader in Rust |
 | `--key FILE` | a public key: the file must be signed with it (with --untrusted) |
 | `--secret-file FILE` | the file is encrypted with the secret in FILE |
+
+## `vcol search`
+
+A pattern in files of any kind, archives, file systems, tables and versions. _In development._
+
+```text
+vcol search PATTERN FILE...
+```
+
+What a file is stands in its first bytes: nobody has to say it. Word and PDF files are searched by their words. Ends with 1 when there is none.
+(a|b) [a-z] \\d \\w \\p{L} ^ $ \\b \* + ? {2,5} (?i); no \\1. The time does not explode with any pattern.
+
+```text
+vcol search timeout server.log
+vcol search "user=\d+ .*(fail|refus)" backup.vcol --name "*.log"
+vcol search needle shop.vcol -t orders
+vcol search "4D 5A ?? 00" game.bin --hex
+vcol search budget report.pdf notes.docx
+vcol search secret files.vcol --versions
+```
+
+| Option | Meaning |
+|---|---|
+| `-i, --ignore-case` | a is A. Without it, letters count when the pattern has a capital one |
+| `--case` | a is never A |
+| `-F, --plain` | no pattern: just these characters |
+| `-w, --word` | only whole words |
+| `--hex` | bytes: "4D 5A ?? 00" |
+| `--across` | a hit may go over the end of a line |
+| `--in FOLDER` | of an archive or a file system: only there |
+| `--name NAMES` | of an archive or a file system: only files that fit, such as \*.log |
+| `-t, --table NAME` | only this table |
+| `--version NAME` | in this version of the file |
+| `--versions` | in the file and all its versions |
+| `-c, --count` | only how many lines or cells there are |
+| `-n, --rows N` | at most N hits |
+| `--binary` | also files that are no text |
+| `--bytes` | a file of Vcol, too, as it lies on the disk |
 
 ---
 

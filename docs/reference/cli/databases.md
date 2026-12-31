@@ -163,6 +163,7 @@ vcol users may change them while it runs; that counts at the next question. Who 
 |---|---|
 | `-k, --key FILE` | NAME.key opens the file of users (vcol users), in place of its password |
 | `--master-file FILE` | read the password of the file of users (or of --key) from FILE |
+| `--of APP` | which app: databases (when nothing is said), hub, archive, files, versions or dataset |
 | `--idle N` | seconds without a page until it ends (30) |
 | `--port N` | always this port, not any free one: for a provider that has to know http://127.0.0.1:N/oauth |
 | `--no-browser` | only show the address, do not open the browser |

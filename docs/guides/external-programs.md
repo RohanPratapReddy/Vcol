@@ -2,7 +2,7 @@
 
 Use the LibreOffice and ffmpeg that you installed yourself.
 
-> **Status:** in development. The code is written, but was not compiled or tested yet and is not published.
+> **Status:** in development. Tested on Linux, not on Windows and macOS, and not published yet.
 
 Vcol can work with a LibreOffice or an ffmpeg that you have installed. **Only if you want that, and only after you have linked it yourself.**
 

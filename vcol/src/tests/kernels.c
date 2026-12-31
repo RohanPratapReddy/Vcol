@@ -268,6 +268,20 @@ static void t_loops(const VKernels *c, const VKernels *k) {
             if (q == 9) { uint64_t m2 = 0; for (uint64_t j = 0; j < n * w; j++) m2 += x[j] == (uint8_t)z; OK(m2 == cnt[0][(uint8_t)z], "count"); }
         }
     }
+    {                                                                 /* texts: few different bytes, so that much is found; the last bytes that may be read lie at the end of the page */
+        const uint64_t gap = rnd() % 70, l = n * w, few = 1 + rnd() % 6; uint8_t *t = in_ - l - gap - 1; for (uint64_t i = 0; i < l + gap + 1; i++) t[i] = rnd() % few ? (uint8_t)(rnd() % 90 + 32) : (uint8_t)"\n\rab\n\r"[rnd() % 6];
+        uint64_t m2 = 0, at = l; for (uint64_t i = 0; i < l; i++) m2 += t[gap + i] == 10 || (t[gap + i] == 13 && t[gap + i + 1] != 10);
+        OK(c->breaks(t + gap, l) == m2 && k->breaks(t + gap, l) == m2, "breaks n %llu", (unsigned long long)l);
+        for (uint64_t i = 0; i < l; i++) if (t[1 + i] == 'a' && t[1 + i + gap] == 'b') { at = i; break; }
+        OK(c->pair(t + 1, l, 'a', 'b', gap) == at && k->pair(t + 1, l, 'a', 'b', gap) == at, "pair n %llu gap %llu", (unsigned long long)l, (unsigned long long)gap);
+    }
+    {                                                                 /* sounds: the same bits on every processor */
+        static double x8[2100]; static float f[3][2100]; static int32_t s[2][2100]; const uint64_t m = n < 2000 ? n : 2000, o = rnd() % 9; const double by = (double)(rnd() % 1000) / 77; float two[2][2]; double sum = 0, big = 0;
+        for (uint64_t i = 0; i < m + o; i++) { x8[i] = (double)(rnd() % 1000000) / 999; for (int j = 0; j < 3; j++) f[j][i] = (float)((int)(rnd() % 20001) - 10000) / 10000; }
+        c->steps(s[0] + o, x8 + o, m, by); k->steps(s[1] + o, x8 + o, m, by); OK(!memcmp(s[0] + o, s[1] + o, m * 4), "steps n %llu", (unsigned long long)m);
+        for (uint64_t i = o; i < m + o; i++) { OK(s[0][i] == (int32_t)(x8[i] * by + 0.4054), "steps"); sum += (double)f[0][i] * f[2][i]; big += fabs((double)f[0][i] * f[2][i]); }
+        c->dot2(two[0], f[0] + o, f[1] + o, f[2] + o, m); k->dot2(two[1], f[0] + o, f[1] + o, f[2] + o, m); OK(!memcmp(two[0], two[1], 8) && fabs(two[0][1] - sum) <= big * 1e-5 + 1e-30, "dot2 n %llu", (unsigned long long)m);
+    }
     if (w >= 4) {
         const double odd[6] = {NAN, INFINITY, -INFINITY, 0.0, -0.0, 1e-42}; const int few = (int)(rnd() % 3), near = (int)(rnd() & 1); double r[2][2];
         for (uint64_t i = 0; i < n; i++) { const double v = few == 0 || (few == 1 && !(rnd() % 9)) ? odd[near ? 3 + rnd() % 2 : rnd() % 6] : near ? (double)(rnd() % 1000) : (double)(rnd() % 100000) / 7 - 5000; const float f = (float)v; if (w == 8) memcpy(x + 8 * i, &v, 8); else memcpy(x + 4 * i, &f, 4); }
@@ -433,6 +447,7 @@ static void bench(const VKernels *k) {
         T("  range64", 8 * N, keep += k->range64(rows, in, N, 0, 0, (uint64_t)(pc - 1)));
     }
     for (int i = 0; i < 8 * N; i++) in[i] = (uint8_t)(32 + rnd() % 90);
+    T("breaks", 8 * N, keep += k->breaks(in, 8 * N - 1)); T("pair", 8 * N, keep += k->pair(in, 8 * N - 9, 1, 2, 8));
     T("utf8, ASCII", 8 * N, keep += (uint64_t)k->utf8(in, 8 * N));
     for (int i = 0; i < N; i++) { const int64_t v = (int64_t)(rnd() % 2000000); memcpy(in + 8 * i, &v, 8); }
     T("scale to f8", 8 * N, k->scale(o, in, N, 100, 8)); T("scale to f4", 4 * N, k->scale(o, in, N, 100, 4));
@@ -452,7 +467,8 @@ static void bench(const VKernels *k) {
         static uint8_t mask[64]; memset(mask, 1, sizeof mask);
         double e, f = 0;
         T("dots, 64 rows of 64", 8 * 4096, k->dots(y, d, rows_, 64, 64)); T("nearest, 64 rows of 64", 4 * 4096, (e = 1e300, keep += k->nearest(d, mask, few, 64, 64, 1, &e, &f))); T("axpy", 8 * 4096, k->axpy(y, x, 1e-9, 4096));
-        T("wave 8 x 8", 100 * 4 * 64, for (int i = 0; i < 100; i++) keep += (uint64_t)k->wave(z, q, in8, across, 8, 4)); T("mix, sound of 256", 10 * 4 * 512, for (int i = 0; i < 10; i++) k->mix(out, pairs, c, 256, 512));
+        T("wave 8 x 8", 100 * 4 * 64, for (int i = 0; i < 100; i++) keep += (uint64_t)k->wave(z, q, in8, across, 8, 4)); T("steps", 100 * 8 * 512, for (int i = 0; i < 100; i++) k->steps(out, x, 512, 3)); T("dot2, 48", 100 * 4 * 48, for (int i = 0; i < 100; i++) { k->dot2(few, few + 64, few + 128, few + 192, 48); keep += few[0] > 0; });
+        T("mix, sound of 256", 10 * 4 * 512, for (int i = 0; i < 10; i++) k->mix(out, pairs, c, 256, 512));
         T("samples to 1", 4 * N, k->samples(o, (const int32_t *)(const void *)in, N, 1, 0)); T("samples to 2", 4 * N, k->samples(o, (const int32_t *)(const void *)in, N, 2, 1));
         static int32_t s1[4096 * 3]; memcpy(s1, in, sizeof s1); for (int i = 0; i < 3 * 4096; i++) s1[i] %= 1000; T("colors", sizeof s1, k->colors(s1, 4096)); T("overlap", 2048, k->overlap(out, s1, s1 + 512, s1 + 1024, s1 + 1536, 512));
     }

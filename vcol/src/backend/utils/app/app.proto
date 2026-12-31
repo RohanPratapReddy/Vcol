@@ -11,11 +11,13 @@ message Ask {
     Login login = 12; Password password = 13; Logout logout = 14; OauthStart oauth_start = 15; OauthWait oauth_wait = 16; Users users = 17; UserSet user_set = 18; UserRemove user_remove = 19;
     Take take = 20; Part part = 21; Work work = 22; Jobs jobs = 23; Follow follow = 24;
     Servers servers = 25; Server server = 26; Ended ended = 28; History history = 29; Node node = 31; Autosave autosave = 32;
+    View view = 33; Link link = 34; Extern extern = 35;                                            // 36 Use and 37 Term: kept for the apps
+    Search search = 38;
   }
   bool quiet = 30;                                       // the page asks by itself, nobody did anything: it does not keep a user signed in
 }
 message Hello  { string code = 1; string secret = 2; }   // the first one of a connection: the code from the address, once, or the secret that Welcome gave
-message List   { uint32 folder = 1; string path = 2; bool all = 3; }      // the .vcol files; all: also those that exports make: .csv, .jsonl, .xlsx, .sql, .redis
+message List   { uint32 folder = 1; string path = 2; bool all = 3; bool every = 4; }      // the .vcol files; all: also those that exports make: .csv, .jsonl, .xlsx, .sql, .redis; every: all files that View opens, only on this computer
 // protect: a new file that only this service can read, with this file of users
 // folder 1000 and more: a server, its number and 1000. as: only between two computers, the number that the file gets
 message Open   { uint32 folder = 1; string path = 2; bool create = 3; uint32 as = 4; bool protect = 5; }
@@ -69,6 +71,35 @@ message Follow { uint64 job = 1; }
 message Node { uint32 file = 1; uint32 do = 2; uint32 folder = 3; string path = 4; string node = 5; string name = 6; }
 // when changes that only wait are saved (utils/autosave/autosave.h): json as there, without path. Done.json is the answer. Only for files on this computer
 message Autosave { uint32 file = 1; string json = 2; }
+// files that are no tables, to look at and to change (utils/viewing/viewing.h). view: a number that the page gives, 1 and more, each only once in a connection. do:
+//   1 open: folder, path and place (a file in that one: "2026/notes.md" in an archive or a file system, "table.column[7]"), kind ("": found out), change, make, as, password; json: {"limit_s","format","separator","header","sheet"} for tables (viewers/data/data.h). Done.json: {"view","kind","state":{..}}
+//   2 ask: json as the viewer wants it (utils/viewers/md/md.h, hex/hex.h, text/text.h, docx/docx.h, pdf/pdf.h, data/data.h, media/media.h). `save` under another name: folder and path here, never a path in json
+//   3 close: change = true throws away what is not saved, else Fail with "conflict" when there is something
+//   4 kind: folder, path and place. Done.json: {"kind","as","sure"}
+//   5 ask without a file: kind markdown, hex or text, and json
+// In answers "path" is the name below its folder; `beside` also gives "folder". Questions are answered in their order, on a thread of their own. When the page goes, what was not saved goes too.
+// Only for files on this computer. With users: looking needs select on the whole file, changing update, a new file create, one in the place of another also drop
+message View { uint32 view = 1; uint32 do = 2; uint32 folder = 3; string path = 4; string place = 5; string kind = 6; bool change = 7; bool make = 8; string as = 9; string password = 10; string json = 11; string copy = 12; }   // copy: open what Extern `look` made, only to look at; without folder and path
+// searching with patterns (utils/viewers/regex/regex.h, part 2). of: 0 no file (json: check, replace, or find with "on"), 1 a file of any kind, 2 the files of an archive, 3 of a file system, 4 the texts of tables. json: the question as there,
+// without the place: path, archive, disk and table are refused in it. Done.json: the answer; "path" of the file itself is its name below the folder. One question looks at 64 MB, at most 256 MB (bytes): "next" goes on. With users: select on the
+// whole file, in a file system it is searched as who has signed in, and encrypted databases are refused. It has a thread of its own; one that has begun is not ended by Cancel, but it is short
+message Search { uint32 of = 1; uint32 folder = 2; string path = 3; string json = 4; }
+// files opened in other programs of this computer (utils/viewers/linker.h). do: 1 apps: name; 2 open: folder, path, place, app, edit, name; 3 list; 4 state, 5 take, 6 close: copy, force (take: anyway, close: drop).
+// Done.json as there, with "folder" and "path" in place of whole paths. Only copies of files in the folders of this service are told. With users only for who may manage them: the programs run as this account
+message Link { uint32 folder = 1; uint32 do = 2; string path = 3; string place = 4; string app = 5; string name = 6; bool edit = 7; string copy = 8; bool force = 9; }
+// the LibreOffice (program 1), the ffmpeg (2) and the git (3) of this computer, which Vcol does not come with (utils/viewers/external, utils/versioning/external). Only when they are switched on, and with users only for who may manage them. do:
+//    1 state: of all three. Done.json: [{"found","name","on","version","site"},..]; version only after 2
+//    2 on: the one that is found in the usual places; another one is linked with `vcol external link NAME PATH`, never from the page. 3 off
+//    4 what it can: LibreOffice {"text":{"read","write"},..}, ffmpeg {"video":[..],"audio":[..]}
+//    5 info, 6 wave (json: columns): only ffmpeg; folder, path. Answers as in ffmpeg.h
+//    7 frame (json: at_ms, width; only ffmpeg), 8 look (json: to, only LibreOffice): a private copy. Done.json: {"copy","to","bytes"}. A pdf is opened with View.copy, the others are read with 10. At most 32; they go with the page
+//    9 convert: folder, path -> to_folder, to_path; json: the other words of libreoffice.h or ffmpeg.h, such as {"width":1280,"replace":true}. Done.json: {"path","folder","to"}
+//   10 read: copy, at, most (up to 1 MiB, which it is without it): Bytes with size and data, then Done, value: how many. 11 close: copy
+// 8 and 9 have a thread of their own, one after the other; ffmpeg tells Progress there (milliseconds). Cancel ends the program; it also ends when the page goes, and then nothing is left of the new file
+//   12 git: folder, path: a file system in a .vcol; json: a question of utils/versioning/external/git/git.h, Done.json: its answer. Files of this computer are never in json: to_folder, to_path is the one that `take` reads or `give`
+//      writes (give answers {"bytes"}). Not only for who may manage the users: git runs with fixed words, and nothing that lies in a repository. With users "by" is who has signed in, and the file system sees the user with that number
+//      (`signin`); one who is not known there needs all rights on the file. It has a thread of its own, too
+message Extern { uint32 program = 1; uint32 do = 2; uint32 folder = 3; string path = 4; uint32 to_folder = 5; string to_path = 6; string json = 7; string copy = 8; uint64 at = 9; uint32 most = 10; }
 message History { uint32 file = 1; uint32 do = 2; string json = 3; }
 
 message Say {
@@ -102,6 +133,6 @@ message Farther { repeated Far server = 1; repeated Key key = 2; bool all = 3; }
 // rights: letters: r read, w change, p programs as well. version: what both sides know, 2: files can be saved there, 3: the history can be seen; key_id is not there when the key lies elsewhere
 message Far     { uint32 no = 1; string name = 2; string address = 3; bool hidden = 4; string key = 5; uint32 state = 6; string rights = 7; string text = 8; sint64 used_ms = 9; uint64 retry_ms = 10; string key_id = 12; string fingerprint = 13; uint32 version = 14; }
 message Key     { string id = 1; string name = 2; string fingerprint = 3; bool locked = 4; string folder = 5; }
-// between two computers only. Bytes: a file that was asked for, with its name first; Became, state: 0 it never came, 1 still at it, 2 over, 3 it stood in a transaction that was not finished, 4 nobody can know, 5 a part of its commands was done; known: that in words; say: its last Say; rows: it had more than that
+// Bytes: between two computers a file that was asked for, with its name first; to the page a piece of a copy (Extern, read). Between two computers only: Became, state: 0 it never came, 1 still at it, 2 over, 3 it stood in a transaction that was not finished, 4 nobody can know, 5 a part of its commands was done; known: that in words; say: its last Say; rows: it had more than that
 message Bytes   { string path = 1; uint64 size = 2; bytes data = 3; }
 message Became  { uint32 state = 1; bytes say = 2; bool rows = 3; string known = 4; }

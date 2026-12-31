@@ -755,7 +755,7 @@ static int vvm_step_do(Vvr *v, const VvmStep *s, uint64_t tip, const char *work,
     if (!rc && out && !p->open) {
         char *path = NULL;
         VvdState *st = &p->st;
-        rc = vvd_flatten_as(v->kind, st, vvm_open_src, p, out, err, errlen);
+        rc = vvd_flatten_as(v->kind, st, vvm_open_src, p, a.path, out, err, errlen);
         if (!rc) rc = vvm_fix(p, v->kind, out, err, errlen);
         if (!rc && v->kind == VVR_DATABASE) {                         /* two sides that are right by themselves can break a rule together */
             Vdb *d = NULL;

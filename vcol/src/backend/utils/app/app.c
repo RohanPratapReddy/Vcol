@@ -4,6 +4,12 @@
 #include "page.h"
 #include "../users/oauth.h"
 typedef struct { const char *path, *type; const uint8_t *p; uint32_t n; int gz; } WapPage;
+typedef struct { const char *of; const WapPage *pages; uint32_t n; } WapApp;
+#if defined(__has_include)
+#if __has_include("apps.h")
+#include "apps.h"                                                     /* written by vcol/src/frontend/tools/pack.mjs: static const WapApp wap_apps[], WAP_NAPPS */
+#endif
+#endif
 #if defined(__has_include)
 #if __has_include("pages.h")
 #include "pages.h"                                                    /* written by `npm run build` in vcol/src/frontend/schema-viewer: static const WapPage wap_pages[], NPAGES */
@@ -61,7 +67,7 @@ typedef struct Wap {
     pthread_mutex_t sm; struct WapServer *server; uint32_t nserver, server_next;      /* far.c: the servers of this person; sm: all of them */
     struct { char state[65], *code, *iss; int no; } away[WAP_CONNS];      /* by slot: what the page of a provider has brought back. no: it said no */
 } Wap;
-typedef struct WapConn { Wap *a; VsoFd fd; uint32_t slot; Wsk w; WapFile *file[WAP_FILES]; uint32_t last;
+typedef struct WapConn { Wap *a; struct WapViews *views; VsoFd fd; uint32_t slot; Wsk w; WapFile *file[WAP_FILES]; uint32_t last;
     VsoLink *l; pthread_mutex_t lm; int broken, may, prog; struct WapNote *note; char who[72]; const char *root; uint8_t token[16]; struct WapConn *next;      /* host.c: it comes over the network instead of w; lm: who writes there */
     struct WapLine *line[WAP_LINES]; uint32_t nline; int cuts, wants, desk_on, desk_busy; pthread_t desk;      /* far.c. cuts: a connection to a server broke; wants: it hears how the servers are; desk: a thread for what takes long */
     int64_t user; int must; VucNow now; uint64_t asked, stayed; VoaFlow flow; int link; uint64_t flow_until; const char *text;      /* user: who has signed in, the same as long as files are open. must: first another password. now: the user as of the last question; asked: when a person did something. flow: a sign-in at a provider that has begun; link: for who is signed in already. text: the permissions of the user of a key (host.c) */
@@ -432,15 +438,17 @@ static int wap_place(const WapConn *c, PbIn r, int folder, uint32_t *no, char **
     *no = (uint32_t)at;
     return vso_path(c->l ? c->root : c->a->folder[at].root, *rel, strlen(*rel), folder, out, err, errlen);
 }
-static int wap_shown(const char *name, size_t m, int all) {            /* the files that pages may see. all: also those that exports make */
+static int wap_viewable(const char *name);
+static int wap_shown(const char *name, size_t m, int all) {            /* the files that pages may see. all: also those that exports make; 2: every file that a view opens (view.c) */
     static const char *const end[] = {".vcol", ".vcolx", ".csv", ".jsonl", ".xlsx", ".sql", ".redis"};
     if (name_kind_of(name, 0) == NAME_CONFIG) return 0;               /* it is what belongs to the files here */
+    if (all & 2) return wap_viewable(name);
     for (size_t k = 0; k < (all ? sizeof end / sizeof *end : 2); k++) { const size_t e = strlen(end[k]); if (m > e && !strcmp(name + m - e, end[k])) return 1; }
     return 0;
 }
 static int wap_list(WapConn *c, WJBuf *o, uint64_t id, PbIn r, char *err, size_t errlen) {
     char *dir, *rel, **name = NULL; uint32_t no; int more = 0;
-    { PbIn q = r; while (pb_next(&q)) if (q.f == 3) more = q.v != 0 && (!c->l || c->may); }      /* over the network only files of Vcol are seen, unless this key can make others */
+    { PbIn q = r; while (pb_next(&q)) { if (q.f == 3) more |= q.v != 0 && (!c->l || c->may); else if (q.f == 4 && !c->l && q.v) more |= 2; } }      /* over the network only files of Vcol are seen, unless this key can make others */
     int rc = wap_place(c, r, 1, &no, &dir, &rel, err, errlen); int64_t n = 0;
     const char *own = wap_text_of(c);
     if (!rc && own && *rel && !rg_text_on(own, dir, 1, NULL)) rc = vu_fail(err, errlen, VU_E_PERM, "this user has no rights there");
@@ -494,6 +502,7 @@ static int wap_begin(WapConn *c, WJBuf *o, uint64_t id, PbIn r, char *err, size_
 }
 #include "host.c"
 #include "far.c"
+#include "view.c"
 static int wap_same(const char *a, const uint8_t *b, uint64_t n) { const size_t m = strlen(a); int x = m != n || !m; for (size_t k = 0; k < m && k < n; k++) x |= a[k] ^ b[k]; return !x; }      /* as long as it takes for a wrong one */
 static int wap_hello(WapConn *c, WJBuf *o, uint64_t id, PbIn r) {
     Wap *a = c->a; int ok = 0;
@@ -562,6 +571,7 @@ static void wap_away_end(WapConn *c) {                                /* of a si
 }
 /* the page has gone, or its user: open files, kept results, a transaction, a login inside a file end. works: long work goes on, and this user hears of it when it is over */
 static void wap_leave(WapConn *c, int works) {
+    wap_view_end(c);
     wap_far_end(c);
     wap_work_let_go(c);
     for (uint32_t k = 0; k < WAP_FILES; k++) if (c->file[k]) { WapFile *f = c->file[k]; c->file[k] = NULL; wap_file_leave_as(f, works ? 1 : 2); }
@@ -572,7 +582,7 @@ static void wap_put_out(WapConn *c, WJBuf *o, int works, const char *why) {     
     wap_leave(c, works); wap_new(o, 0); const uint64_t at = pb_open(o, 13); pb_str(o, 1, why); pb_shut(o, at); (void)wap_out(c, o, 1);
 }
 static int wap_busy(WapConn *c) {
-    int yes = 0;
+    int yes = wap_view_busy(c);
     for (uint32_t k = 0; k < WAP_FILES && !yes; k++) if (c->file[k]) { pthread_mutex_lock(&c->file[k]->mu); for (int z = 0; z < WAP_LANES; z++) yes |= c->file[k]->lane[z].njob || c->file[k]->lane[z].now; yes |= c->file[k]->works != 0; pthread_mutex_unlock(&c->file[k]->mu); }
     for (uint32_t k = 0; k < c->nline && !yes; k++) { pthread_mutex_lock(&c->line[k]->mu); yes = c->line[k]->on != NULL; pthread_mutex_unlock(&c->line[k]->mu); }
     return yes;
@@ -758,6 +768,7 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
     if (kind == 15 || kind == 16) { rc = wap_oauth(c, o, id, (int)kind, pb_in(p, n), err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }
     if (kind != 5 && kind != 9 && (rc = wap_allowed(c, kind >= 17 && kind <= 19, err, sizeof err))) return wap_fail(c, o, id, rc, err);      /* closing and stopping are always right */
     if (kind >= 17 && kind <= 19) { rc = wap_users(c, o, id, (int)kind, pb_in(p, n), err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }
+    if ((kind >= 33 && kind <= 35) || kind == 38) { rc = wap_view(c, id, kind, p, n, err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }      /* view.c */
     PbIn in = pb_in(p, n); uint64_t no = 0, change = 0, one = 0;
     if (!c->l) wap_far_sweep(c);
     if (c->a->o->users && !c->now.manage && wap_is_far(c, kind, in)) { char e[] = "servers are only for who may manage the users: the keys to them belong to this account"; return wap_fail(c, o, id, VU_E_PERM, e); }
@@ -769,7 +780,7 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
     else if (kind == 3) rc = wap_list(c, o, id, pb_in(p, n), err, sizeof err);
     else if (kind == 4) rc = wap_begin(c, o, id, pb_in(p, n), err, sizeof err);
     else if (kind == 28 && c->l) return wap_ended(c, o, id, pb_in(p, n));
-    else if (kind == 9) { wap_cancel(c, no); return wap_done(c, o, id, 0, NULL); }
+    else if (kind == 9) { wap_cancel(c, no); wap_view_cancel(c, no); return wap_done(c, o, id, 0, NULL); }
     else if (kind == 23) return wap_works(c, o, id);
     else if (kind == 24) rc = wap_follow(c, no, id, err, sizeof err);
     else if (kind < 5 || (kind > 11 && (kind < 20 || kind > 24) && kind != 29 && kind != 31 && kind != 32)) rc = vu_fail(err, sizeof err, VU_E_UNSUPPORTED, "this service does not know such a question");
@@ -825,12 +836,20 @@ static int wap_came_back(Wap *a, const char *q) {
     return ok;
 }
 static void wap_hex(char *to, size_t n) { uint8_t r[32]; if (v9_random_bytes(r, n)) memset(r, 0, sizeof r), *to = 0; else for (size_t k = 0; k < n; k++) sprintf(to + 2 * k, "%02x", r[k]); }
-int wap_real(void) { return WAP_REAL; }
+/* the pages of one app; of NULL: the databases. NULL: there are none */
+static const WapPage *wap_app(const char *of, size_t *n) {
+    if (!of) { *n = WAP_NPAGES; return wap_pages; }
+#ifdef WAP_NAPPS
+    for (size_t k = 0; k < WAP_NAPPS; k++) if (!strcmp(of, wap_apps[k].of)) { *n = wap_apps[k].n; return wap_apps[k].pages; }
+#endif
+    *n = 0; return NULL;
+}
+int wap_real(const char *of) { size_t n; return of ? wap_app(of, &n) != NULL : WAP_REAL; }
 static void wap_http(VsoFd fd, const Wap *a, int code, const char *type, const void *body, size_t n, int gz) {
-    char h[1000];
+    char h[1200];
     const int m = snprintf(h, sizeof h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n%sContent-Length: %llu\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
         "Referrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nCross-Origin-Opener-Policy: same-origin\r\n"
-        "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src ws://%s; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n",
+        "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src blob:; font-src 'self'; connect-src ws://%s; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n",
         code, code == 200 ? "OK" : code == 403 ? "Forbidden" : code == 404 ? "Not Found" : "Bad Request", type, gz ? "Content-Encoding: gzip\r\n" : "", (unsigned long long)n, a->host);
     if (!vso_tcp_write(fd, h, (size_t)m, 5000)) (void)vso_tcp_write(fd, body, n, 5000);
 }
@@ -853,7 +872,7 @@ static void wap_talk(WapConn *c) {
         return;
     }
     if (strcmp(q.path, "/ws")) {
-        for (size_t k = 0; k < WAP_NPAGES; k++) if (!strcmp(q.path, wap_pages[k].path)) { const WapPage *p = &wap_pages[k]; wap_http(c->fd, a, 200, p->type, p->p, p->n, p->gz); return; }
+        size_t n; const WapPage *own = wap_app(a->o->of, &n); for (size_t k = 0; k < n; k++) if (!strcmp(q.path, own[k].path)) { const WapPage *p = &own[k]; wap_http(c->fd, a, 200, p->type, p->p, p->n, p->gz); return; }
         wap_no(c->fd, a, 404, "nothing here\n");
         return;
     }
@@ -895,6 +914,7 @@ static char *wap_door(const Wap *a) {
     char *dir, e[300]; uint8_t h[32]; WJBuf b = {NULL, 0, 0};
     if (vos_dir(VOS_RUN, 1, &dir, e, sizeof e)) return NULL;
     for (uint32_t k = 0; k < a->nfolder; k++) wjb_put(&b, a->folder[k].root, strlen(a->folder[k].root) + 1);
+    if (a->o->of) { wjb_put(&b, "of", 3); wjb_put(&b, a->o->of, strlen(a->o->of) + 1); }      /* each app has pages of its own */
     if (a->o->users) wjb_put(&b, "users", 6);                          /* where people sign in and where not are two services */
     SHA256(b.p, (size_t)b.n, h); free(b.p);
     char name[60]; int m = snprintf(name, sizeof name, "app-"); for (int k = 0; k < 16; k++) m += snprintf(name + m, sizeof name - (size_t)m, "%02x", h[k]);
@@ -929,6 +949,7 @@ static int wap_knock(const Wap *a, char *at, size_t room) {
 int wap_serve(const WapServe *o, char *err, size_t errlen) {
     VU_ERR; Wap a; VsoFd l[VSO_LISTENS]; uint32_t nl = 0; int rc = VU_OK; char at[128];
     if (!o || !o->nfolder || !o->stop || !o->ready) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
+    if (o->of && !wap_real(o->of)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "this program was built without the pages of the app '%s'", o->of);
     memset(&a, 0, sizeof a); a.o = o; a.folder = (WapFolder *)edit_xcalloc((size_t)o->nfolder * sizeof *a.folder);
     for (uint32_t k = 0; k < o->nfolder && !rc; k++) {
         char full[PATH_MAX]; V9Stat st;

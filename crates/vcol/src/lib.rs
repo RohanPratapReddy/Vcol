@@ -7,6 +7,7 @@ use std::slice;
 
 pub mod archive;
 pub mod db;
+pub mod fs;
 pub mod log;
 pub mod versions;
 pub mod workers;
@@ -1572,6 +1573,36 @@ mod tests {
         let keys = rows(&[0, 0, 0], &["x", "none", "s1"]).remove(1);
         assert_eq!(t.find_many(1, &keys).unwrap(), vec![vec![2], vec![], vec![0, 6, 10, 14]]);
         drop(t);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(format!("{}.lock", p.display()));
+    }
+    #[test]
+    fn file_system() {
+        use crate::{fs::FileSystem, workers};
+        let p = std::env::temp_dir().join(format!("vcol_rs_disk_{}.vcol", std::process::id()));
+        let name = p.to_str().unwrap();
+        FileSystem::make(name, "").unwrap();
+        let f = FileSystem::open(name, "").unwrap();
+        f.folder("/notes", "").unwrap();
+        f.keep_versions(5).unwrap();
+        f.put("/notes/a.txt", b"hello").unwrap();
+        f.put("/notes/a.txt", b"hello again").unwrap();
+        f.put("/notes/none", b"").unwrap();
+        f.write_at("/notes/a.txt", 0, b"H").unwrap();
+        assert_eq!(f.read("/notes/a.txt").unwrap(), b"Hello again");
+        assert_eq!(f.read_at("/notes/a.txt", 6, 3).unwrap(), b"aga");
+        assert_eq!(f.read("/notes/none").unwrap(), b"");
+        f.rename("/notes/none", "/notes/empty", false).unwrap();
+        assert!(f.list("/notes", r#""most":10"#).unwrap().contains(r#""name":"empty""#) && f.stat("/notes/a.txt").unwrap().contains(r#""size":11"#));
+        assert!(f.versions("/notes/a.txt").unwrap().contains(r#""no":"#));
+        assert!(f.git(r#"{"do":"state"}"#).unwrap().contains("Git"));
+        assert!(f.git(r#"{"do":"log","folder":"/notes"}"#).is_err());
+        f.close().unwrap();
+        let v = workers::view(&format!(r#"{{"do":"open","path":{name:?},"place":"notes/a.txt","kind":"text"}}"#)).unwrap();
+        let n: String = v.chars().skip_while(|c| !c.is_ascii_digit()).take_while(char::is_ascii_digit).collect();
+        workers::view(&format!(r#"{{"do":"close","view":{n}}}"#)).unwrap();
+        assert!(workers::search(r#"{"do":"find","pattern":"b+","on":"a\nabbbc\n"}"#).unwrap().contains("\"line\":2"));
+        assert!(workers::office(r#"{"do":"state"}"#).unwrap().contains("LibreOffice") && workers::ffmpeg(r#"{"do":"state"}"#).unwrap().contains("FFmpeg"));
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(format!("{}.lock", p.display()));
     }

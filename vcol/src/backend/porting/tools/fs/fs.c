@@ -1,10 +1,11 @@
 /* fs.c: part of vcol.c, which includes it behind fs/ and porting/tools/archive/archive.c (ap_n, ap_i, ap_s). See fs.h */
 #include "fs.h"
+#include "../../../utils/versioning/external/external.h"
 
 enum { PFS_MAKE = 1, PFS_OPEN, PFS_CLOSE, PFS_STAT, PFS_LIST, PFS_FOLDER, PFS_PUT, PFS_WRITE, PFS_READ, PFS_CUT, PFS_REMOVE, PFS_MOVE, PFS_LINK, PFS_NAME, PFS_TIME, PFS_ATTRS, PFS_ATTR, PFS_ATTR_SET, PFS_ATTR_REMOVE,
        PFS_VERSIONS, PFS_VERSION_SAVE, PFS_VERSION_READ, PFS_VERSION_RESTORE, PFS_VERSION_DROP, PFS_VERSIONS_KEEP, PFS_PERM, PFS_OWNER, PFS_POLICY, PFS_RULES, PFS_RULE_ADD, PFS_RULE_REMOVE, PFS_WHY,
        PFS_USERS, PFS_USER_ADD, PFS_USER_SUSPEND, PFS_MEMBERS, PFS_MEMBER_ADD, PFS_MEMBER_REMOVE, PFS_TENANTS, PFS_TENANT_ADD, PFS_TENANT_LIMITS, PFS_TENANT_SUSPEND, PFS_TENANT_REMOVE,
-       PFS_LOG, PFS_DATA_FILES, PFS_CHECK, PFS_CLEAN, PFS_JOIN, PFS_ALIKE, PFS_CARE, PFS_CARE_STATE, PFS_CARE_STOP, PFS_MANY };
+       PFS_LOG, PFS_DATA_FILES, PFS_CHECK, PFS_CLEAN, PFS_JOIN, PFS_ALIKE, PFS_CARE, PFS_CARE_STATE, PFS_CARE_STOP, PFS_MANY, PFS_GIT };
 typedef struct { const char *name; int what, change, bytes; const char *need; } PfOp;      /* change: the file is opened for writing. bytes: it takes some. need: what has to be there; "file" and "handle" alone are special */
 static const PfOp pf_ops[] = {
     {"make", PFS_MAKE, 1, 0, "file"}, {"open", PFS_OPEN, 1, 0, "file"}, {"close", PFS_CLOSE, 0, 0, "handle"},
@@ -18,10 +19,10 @@ static const PfOp pf_ops[] = {
     {"member_add", PFS_MEMBER_ADD, 1, 0, "member of"}, {"member_remove", PFS_MEMBER_REMOVE, 1, 0, "member of"}, {"tenants", PFS_TENANTS, 0, 0, ""}, {"tenant_add", PFS_TENANT_ADD, 1, 0, "name"},
     {"tenant_limits", PFS_TENANT_LIMITS, 1, 0, "id bytes_most entries_most"}, {"tenant_suspend", PFS_TENANT_SUSPEND, 1, 0, "id suspended"}, {"tenant_remove", PFS_TENANT_REMOVE, 1, 0, "id"},
     {"log", PFS_LOG, 1, 0, ""}, {"data_files", PFS_DATA_FILES, 1, 0, "most"}, {"check", PFS_CHECK, 0, 0, ""}, {"clean", PFS_CLEAN, 1, 0, ""}, {"join", PFS_JOIN, 1, 0, ""}, {"alike", PFS_ALIKE, 1, 0, ""},
-    {"many", PFS_MANY, 1, 1, "entries"}, {"care", PFS_CARE, 0, 0, "file"}, {"care_state", PFS_CARE_STATE, 0, 0, "care"}, {"care_stop", PFS_CARE_STOP, 0, 0, "care"}
+    {"many", PFS_MANY, 1, 1, "entries"}, {"git", PFS_GIT, 1, 0, "ask"}, {"care", PFS_CARE, 0, 0, "file"}, {"care_state", PFS_CARE_STATE, 0, 0, "care"}, {"care_stop", PFS_CARE_STOP, 0, 0, "care"}
 };
 #define PFS_NAMES " do file handle path user read_only wait_ms idle_ms level mode perm after most text data64 start count size all to replace target name mtime_ms no gap_ms owner group policy own_grants" \
-    " principal effect rights reach from_ms to_ms id who kind tenant signin suspended member of bytes_most entries_most what quick care every_s alike join clean check entries "
+    " principal effect rights reach from_ms to_ms id who kind tenant signin suspended member of bytes_most entries_most what quick care every_s alike join clean check entries ask "
 
 /* ================================================================ what is open, by number: one that was closed is an error and no crash */
 
@@ -390,6 +391,15 @@ static int pf_with(LpOpt *o, const PfOp *op, Vfs *v, const void *data, uint64_t 
         if ((rc = vfs_logged(v, &what, err, errlen))) return rc;
         vu_s(b, "{"); pf_words(b, "what", (uint32_t)what, pf_logs, 4); vu_s(b, "}");
         return VU_OK;
+    }
+    case PFS_GIT: {                                                   /* the answer is that of vcol_git, as it is */
+        const int64_t x = ov_get(&o->d, o->x, "ask");
+        WJBuf ask = {0};
+        if (x < 0 || o->d.node[x].t != WJ_OBJ) return lp_bad(o, "ask", "an object: {\"do\": ..}");
+        wj_dump(&o->d, (uint64_t)x, 0, &ask);
+        rc = vcol_git(v, (const char *)ask.p, ask.n, b, err, errlen);
+        free(ask.p);
+        return rc;
     }
     case PFS_DATA_FILES: return vfs_data_files(v, most, err, errlen);
     case PFS_CHECK: { const int quick = lp_flag(o, "quick"); if (o->rc) return o->rc; rc = vfs_check(v, !quick, &r, err, errlen); break; }

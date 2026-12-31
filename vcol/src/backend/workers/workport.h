@@ -58,6 +58,11 @@ enum {
  *   package        command                             NAME.pkg.vcol, data and what belongs to them as one file: pack, list, check, unpack, join: "command" as in utils/package/package.h
  *   nested         command                             a Vcol file that lies in another one: info, verify, open, close: "command" as in utils/nested/nested.h
  *   autosave       command                             when waiting changes are saved: show, on, off, set, reset: "command" as in utils/autosave/autosave.h
+ *   view           command                             files that are no tables, to look at and to change: Markdown, bytes, texts, Word, PDF, tables, pictures, sounds: kind, open, ask, close, list: "command" as in utils/viewing/viewing.h.
+ *                                                      What is asked of one view is done in the order of the calls
+ *   link           command                             files in a .vcol, opened in other programs of this computer: apps, open, list, state, take, close: "command" as in utils/viewers/linker.h
+ *   office         command                             documents, tables and slides through a LibreOffice that the user has installed and switched on: "command" as in utils/viewers/external/libreoffice/libreoffice.h
+ *   ffmpeg         command                             films and sounds through an ffmpeg of the user: "command" as in utils/viewers/external/ffmpeg/ffmpeg.h
  *   partitions     path do ..                          tables cut into many files: "do" and its options as in utils/partitions/sets.h
  *   archive        path do ..                          a folder as one file: "do" and its options as in porting/tools/archive/archive.h
  *   family         path do ..                          versions and branches beside a file: "do" and its options as in porting/tools/version/version.h

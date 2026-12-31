@@ -19,6 +19,7 @@ What does not work, or not yet.
 - `time`, `interval`, `uuid`, `inet` and `xml` are kept as text, and their form is not tested.
 - `numeric(10,2)` rounds to 2 places but takes more than 10 digits.
 - `CREATE VERSIONS` fails with partitioned tables.
+- Two branches of an archive that were both changed cannot be merged. `vcol ver` does not take file systems, which keep versions of their own.
 - Nothing takes over by itself when a primary is lost.
 
 ## Platforms
@@ -34,14 +35,14 @@ What does not work, or not yet.
 - No package is in a registry; all are built from source.
 - With `-std=c11` the header does not compile; take `-std=gnu11`.
 - Python has no type hints.
-- JavaScript has no types for `FileSystem`; Rust and Go have no file systems.
 - Seals are made only with the program.
 
 ## Viewers
 
-- They are in development and not published.
+- They are in development and not published. Tested on Linux only.
 - Pictures: PNG, JPEG, GIF, BMP, TIFF, QOI, TGA, WebP without loss, and some camera files.
 - Sound: WAV, FLAC, AIFF, AU, MP3, Vorbis. Film: GIF, moving WebP, and AVI with JPEG pictures.
+- Tables: CSV, TSV, JSON, Excel, Parquet. A Parquet file packed with Brotli is refused.
 - H.264, H.265, VP8, VP9, AV1, AAC, Opus and HEIC are not decoded without an [add-on](../guides/add-ons.md).
 
 ---

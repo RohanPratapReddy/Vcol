@@ -19,7 +19,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", src_c.display());
     // vcol.c includes all the others; of a folder cargo looks at everything inside
-    for f in ["vcol.h", "internal.h", "core", "codec", "parse", "write", "read", "table", "kernels", "safe", "utils", "workers", "logging", "db", "porting"] {
+    for f in ["vcol.h", "internal.h", "core", "codec", "parse", "write", "read", "table", "kernels", "safe", "utils", "workers", "logging", "db", "fs", "porting"] {
         println!("cargo:rerun-if-changed={}", inc_dir.join(f).display());
     }
     for var in [
@@ -150,7 +150,7 @@ fn main() {
             .unwrap_or("zlib");
         println!("cargo:rustc-link-lib={}", zlib_name);
         println!("cargo:rustc-link-lib=libcrypto");
-        for l in ["advapi32", "crypt32", "ws2_32", "bcrypt", "user32"] {
+        for l in ["advapi32", "crypt32", "ws2_32", "bcrypt", "user32", "shell32", "ole32", "uuid"] {
             println!("cargo:rustc-link-lib={}", l);
         }
     } else {
@@ -163,7 +163,12 @@ fn main() {
                 println!("cargo:rustc-link-lib=pthread");
             }
             "windows" => {
-                println!("cargo:rustc-link-lib=advapi32");
+                for l in ["advapi32", "shell32", "ole32", "uuid"] {
+                    println!("cargo:rustc-link-lib={}", l);
+                }
+            }
+            "macos" => {
+                println!("cargo:rustc-link-lib=framework=CoreServices");
             }
             "freebsd" | "openbsd" | "netbsd" | "dragonfly" => {
                 println!("cargo:rustc-link-lib=pthread");

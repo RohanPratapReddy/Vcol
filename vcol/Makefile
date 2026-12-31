@@ -20,7 +20,7 @@ ZSTD_CFLAGS ?=
 ZSTD_LIBS   ?= -lzstd
 UNAME_S     := $(shell uname -s 2>/dev/null || echo Unknown)
 ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
-    LIBS     = $(ZSTD_LIBS) -lcrypto -lz -lm -ladvapi32 -lws2_32 -luserenv -lntdll -ldbghelp -lsynchronization -lbcrypt
+    LIBS     = $(ZSTD_LIBS) -lcrypto -lz -lm -ladvapi32 -lws2_32 -luserenv -lntdll -ldbghelp -lsynchronization -lbcrypt -lshell32 -lole32 -luuid
     RUST_TARGET ?= x86_64-pc-windows-gnu
     PICFLAG  =
     CLI_LIBS = -lshell32
@@ -28,6 +28,9 @@ ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
 else ifneq (,$(filter Darwin FreeBSD OpenBSD NetBSD DragonFly,$(UNAME_S)))
     LIBS     = $(ZSTD_LIBS) -lcrypto -lz -lm -lpthread
     PICFLAG  = -fPIC
+ifeq ($(UNAME_S),Darwin)
+    LIBS    += -framework CoreServices
+endif
 else
     LIBS     = $(ZSTD_LIBS) -lcrypto -ldl -lz -lm -lpthread
     PICFLAG  = -fPIC
@@ -58,7 +61,7 @@ all: lib cli
 $(B)/lib/libvcol.so $(B)/test $(B)/cross $(B)/make_vectors $(B)/safe $(B)/vcol $(B)/vcol-query asan fuzz replay install: $(RUST)
 
 # vcol.c includes all the others: one unit for the compiler
-MODULES = $(wildcard $(TOP)/src/backend/*.[ch] $(foreach d,core workers kernels kernels/cpu kernels/cpu/intel kernels/cpu/amd kernels/cpu/arm kernels/cpu/apple kernels/cpu/risc_v kernels/gpu kernels/gpu/nvidia kernels/gpu/amd kernels/gpu/intel kernels/gpu/apple kernels/accelerators kernels/router kernels/router/batch kernels/router/chunk kernels/router/stream kernels/threads kernels/threads/parallel kernels/threads/concurrent codec parse write read table safe utils utils/sys utils/os utils/replication utils/checkpoints utils/recovery utils/cleanup utils/partitions utils/history utils/partitions/lookups utils/archive utils/archive/algo utils/seal utils/seal/mlkem utils/seal/mlkem/src utils/seal/mlkem/src/fips202 utils/seal/mldsa utils/seal/mldsa/src utils/seal/mldsa/src/fips202 utils/seal/argon2 utils/seal/argon2/blake2 utils/blocks utils/dataset utils/config utils/autosave utils/package utils/nested utils/graphs utils/statemachine utils/versioning utils/versioning/lookups utils/perms utils/socks utils/app utils/users utils/addons logging logging/audit logging/crash logging/data logging/db logging/errors logging/format logging/latency logging/leaks logging/levels logging/locks logging/queue logging/race logging/retention logging/sinks logging/telemetry logging/warnings db db/exec db/exec/codecs db/sql db/nosql fs fs/permissions fs/mount porting/tools/fs porting/tools/archive porting/tools/logs porting/tools/version porting/golang porting/rust,$(TOP)/src/backend/$(d)/*.[ch]))
+MODULES = $(wildcard $(TOP)/src/backend/*.[ch] $(foreach d,core workers kernels kernels/cpu kernels/cpu/intel kernels/cpu/amd kernels/cpu/arm kernels/cpu/apple kernels/cpu/risc_v kernels/gpu kernels/gpu/nvidia kernels/gpu/amd kernels/gpu/intel kernels/gpu/apple kernels/accelerators kernels/router kernels/router/batch kernels/router/chunk kernels/router/stream kernels/threads kernels/threads/parallel kernels/threads/concurrent codec parse write read table safe utils utils/sys utils/os utils/replication utils/checkpoints utils/recovery utils/cleanup utils/partitions utils/history utils/partitions/lookups utils/archive utils/archive/algo utils/seal utils/seal/mlkem utils/seal/mlkem/src utils/seal/mlkem/src/fips202 utils/seal/mldsa utils/seal/mldsa/src utils/seal/mldsa/src/fips202 utils/seal/argon2 utils/seal/argon2/blake2 utils/blocks utils/dataset utils/config utils/autosave utils/package utils/nested utils/viewers utils/viewers/md utils/viewers/md/viewer utils/viewers/md/editor utils/viewers/hex utils/viewers/hex/viewer utils/viewers/hex/viewer/exotic utils/viewers/hex/viewer/exotic/base utils/viewers/hex/viewer/exotic/structured utils/viewers/hex/viewer/exotic/text utils/viewers/hex/editor utils/viewers/text utils/viewers/text/viewer utils/viewers/text/editor utils/viewers/docx utils/viewers/docx/viewer utils/viewers/docx/editor utils/viewers/pdf utils/viewers/pdf/viewer utils/viewers/pdf/editor utils/viewers/data utils/viewers/data/formats utils/viewers/data/viewer utils/viewers/data/editor utils/viewers/media utils/viewers/media/images utils/viewers/media/audios utils/viewers/media/videos utils/viewing utils/viewers/external utils/viewers/external/libreoffice utils/viewers/external/ffmpeg utils/graphs utils/statemachine utils/versioning utils/versioning/external utils/versioning/external/git utils/versioning/lookups utils/perms utils/socks utils/app utils/users utils/addons logging logging/audit logging/crash logging/data logging/db logging/errors logging/format logging/latency logging/leaks logging/levels logging/locks logging/queue logging/race logging/retention logging/sinks logging/telemetry logging/warnings db db/exec db/exec/codecs db/sql db/nosql fs fs/permissions fs/mount porting/tools/fs porting/tools/archive porting/tools/logs porting/tools/version porting/golang porting/rust,$(TOP)/src/backend/$(d)/*.[ch])) $(TOP)/src/backend/utils/viewers/hex/tables/tables_data.h
 $(B)/vcol.o: $(MODULES)
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(PICFLAG) -c $(TOP)/src/backend/vcol.c -o $@
@@ -77,7 +80,7 @@ $(B)/lib/libvcol.so: $(B)/vcol.o
 cli: $(B)/vcol $(B)/vcol-query
 $(B)/cli.o: $(wildcard $(TOP)/src/backend/db/cli/*) $(wildcard $(TOP)/src/backend/cmd/*) $(B)/vcol.o
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) -c $(TOP)/src/backend/db/cli/cli.c -o $@
-$(B)/vcol: $(wildcard $(TOP)/src/backend/cmd/* $(TOP)/src/backend/utils/cmd/* $(TOP)/src/backend/utils/addons/*) $(TOP)/src/backend/utils/versioning/cli.c $(B)/cli.o $(B)/vcol.o
+$(B)/vcol: $(TOP)/src/backend/utils/viewers/external/cli.c $(wildcard $(TOP)/src/backend/cmd/* $(TOP)/src/backend/utils/cmd/* $(TOP)/src/backend/utils/addons/*) $(TOP)/src/backend/utils/versioning/cli.c $(B)/cli.o $(B)/vcol.o
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/backend/cmd/cmd.c $(B)/cli.o $(B)/vcol.o $(CLI_RES) -o $@ $(HARD_LINK) $(LIBS) $(CLI_LIBS)
 $(B)/vcol-query: $(TOP)/src/backend/db/cli/main.c $(B)/cli.o $(B)/vcol.o
 	$(CC) $(CFLAGS) $(WARN) $(TOP)/src/backend/db/cli/main.c $(B)/cli.o $(B)/vcol.o $(CLI_RES) -o $@ $(HARD_LINK) $(LIBS) $(CLI_LIBS)
@@ -175,6 +178,18 @@ $(B)/threads: $(TOP)/src/tests/threads.c $(B)/vcol.o $(RUST)
 # file systems inside a file: against a model, damaged files, the core of a mount, writers at the same time, the server for macOS
 $(B)/fs: $(TOP)/src/tests/fs.c $(B)/vcol.o $(RUST)
 	$(CC) $(CFLAGS) -D_GNU_SOURCE $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o -o $@ $(LIBS)
+# code in a file system, with the git of this computer. Not on Windows (fork). Without a git it says so and is content
+$(B)/git: $(TOP)/src/tests/git.c $(B)/vcol.o $(RUST)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o -o $@ $(LIBS)
+check-git: $(B)/git
+	for p in b w c k i p t; do rm -rf $(B)/git.tmp && mkdir -p $(B)/git.tmp && $(B)/git $$p "$$(cd $(B) && pwd)/git.tmp" || exit 1; done
+# the viewers of utils/viewers (tests/viewers.py), every part in a new folder. OFFICE, FFMPEG: whole paths of LibreOffice and ffmpeg, for what goes through them; without them those parts say so
+VIEWS = md hex text docx pdf data media damage_notes damage_tables damage_pictures damage_sounds search threads leaks office films inside
+$(B)/viewers: $(TOP)/src/tests/viewers.c $(B)/vcol.o $(RUST)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o -o $@ $(LIBS)
+check-viewers: $(B)/viewers $(B)/vcol
+	mkdir -p $(B)/viewers.tmp
+	for p in $(VIEWS); do VCOL="$$(cd $(B) && pwd)/vcol" python3 $(TOP)/src/tests/viewers.py $(B)/viewers "$$(mktemp -d "$$(cd $(B) && pwd)/viewers.tmp/XXXXXX")" $$p || exit 1; done
 $(B)/workers: $(TOP)/src/tests/workers.c $(B)/vcol.o $(RUST)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o -o $@ $(LIBS)
 # partition files (SPEC 19.2), checkpoints, sets, the clean-up
@@ -331,7 +346,7 @@ replay:
 
 install: all
 	rm -f $(B)/lib/vcol.pc && $(MAKE) -f $(TOP)/Makefile --no-print-directory $(B)/lib/vcol.pc PREFIX=$(PREFIX)
-	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include/utils $(DESTDIR)$(PREFIX)/include/db/sql $(DESTDIR)$(PREFIX)/include/db/nosql $(DESTDIR)$(PREFIX)/include/porting/golang $(DESTDIR)$(PREFIX)/include/porting/rust $(DESTDIR)$(PREFIX)/include/porting/tools/archive $(DESTDIR)$(PREFIX)/include/porting/tools/fs $(DESTDIR)$(PREFIX)/include/porting/tools/logs $(DESTDIR)$(PREFIX)/include/porting/tools/version $(DESTDIR)$(PREFIX)/include/logging/audit $(DESTDIR)$(PREFIX)/include/logging/crash $(DESTDIR)$(PREFIX)/include/workers $(DESTDIR)$(PREFIX)/include/utils/blocks $(DESTDIR)$(PREFIX)/include/utils/dataset $(DESTDIR)$(PREFIX)/include/utils/config $(DESTDIR)$(PREFIX)/include/utils/autosave $(DESTDIR)$(PREFIX)/include/utils/package $(DESTDIR)$(PREFIX)/include/utils/nested $(DESTDIR)$(PREFIX)/include/utils/partitions
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include/utils $(DESTDIR)$(PREFIX)/include/db/sql $(DESTDIR)$(PREFIX)/include/db/nosql $(DESTDIR)$(PREFIX)/include/porting/golang $(DESTDIR)$(PREFIX)/include/porting/rust $(DESTDIR)$(PREFIX)/include/porting/tools/archive $(DESTDIR)$(PREFIX)/include/porting/tools/fs $(DESTDIR)$(PREFIX)/include/utils/viewers/regex $(DESTDIR)$(PREFIX)/include/porting/tools/logs $(DESTDIR)$(PREFIX)/include/porting/tools/version $(DESTDIR)$(PREFIX)/include/logging/audit $(DESTDIR)$(PREFIX)/include/logging/crash $(DESTDIR)$(PREFIX)/include/workers $(DESTDIR)$(PREFIX)/include/utils/blocks $(DESTDIR)$(PREFIX)/include/utils/dataset $(DESTDIR)$(PREFIX)/include/utils/config $(DESTDIR)$(PREFIX)/include/utils/autosave $(DESTDIR)$(PREFIX)/include/utils/package $(DESTDIR)$(PREFIX)/include/utils/nested $(DESTDIR)$(PREFIX)/include/utils/partitions $(DESTDIR)$(PREFIX)/include/utils/viewing $(DESTDIR)$(PREFIX)/include/utils/viewers $(DESTDIR)$(PREFIX)/include/utils/viewers/md $(DESTDIR)$(PREFIX)/include/utils/viewers/hex $(DESTDIR)$(PREFIX)/include/utils/viewers/text $(DESTDIR)$(PREFIX)/include/utils/viewers/docx $(DESTDIR)$(PREFIX)/include/utils/viewers/pdf $(DESTDIR)$(PREFIX)/include/utils/viewers/data $(DESTDIR)$(PREFIX)/include/utils/viewers/media $(DESTDIR)$(PREFIX)/include/utils/viewers/external $(DESTDIR)$(PREFIX)/include/utils/viewers/external/libreoffice $(DESTDIR)$(PREFIX)/include/utils/viewers/external/ffmpeg $(DESTDIR)$(PREFIX)/include/utils/versioning/external $(DESTDIR)$(PREFIX)/include/utils/versioning/external/git
 	install -m 755 $(B)/vcol $(DESTDIR)$(PREFIX)/bin/vcol
 	install -m 755 $(B)/vcol-query $(DESTDIR)$(PREFIX)/bin/vcol-query
 	install -m 755 $(B)/lib/libvcol.so $(DESTDIR)$(PREFIX)/lib/libvcol.so
@@ -356,6 +371,22 @@ install: all
 	install -m 644 $(TOP)/src/backend/utils/autosave/autosave.h $(DESTDIR)$(PREFIX)/include/utils/autosave/autosave.h
 	install -m 644 $(TOP)/src/backend/utils/package/package.h $(DESTDIR)$(PREFIX)/include/utils/package/package.h
 	install -m 644 $(TOP)/src/backend/utils/nested/nested.h $(DESTDIR)$(PREFIX)/include/utils/nested/nested.h
+	install -m 644 $(TOP)/src/backend/utils/viewing/viewing.h $(DESTDIR)$(PREFIX)/include/utils/viewing/viewing.h
+	install -m 644 $(TOP)/src/backend/utils/viewers/regex/regex.h $(DESTDIR)$(PREFIX)/include/utils/viewers/regex/regex.h
+	install -m 644 $(TOP)/src/backend/utils/viewers/linker.h $(DESTDIR)$(PREFIX)/include/utils/viewers/linker.h
+	install -m 644 $(TOP)/src/backend/utils/viewers/md/md.h $(DESTDIR)$(PREFIX)/include/utils/viewers/md/md.h
+	install -m 644 $(TOP)/src/backend/utils/viewers/hex/hex.h $(DESTDIR)$(PREFIX)/include/utils/viewers/hex/hex.h
+	install -m 644 $(TOP)/src/backend/utils/viewers/text/text.h $(DESTDIR)$(PREFIX)/include/utils/viewers/text/text.h
+	install -m 644 $(TOP)/src/backend/utils/viewers/docx/docx.h $(DESTDIR)$(PREFIX)/include/utils/viewers/docx/docx.h
+	install -m 644 $(TOP)/src/backend/utils/viewers/pdf/pdf.h $(DESTDIR)$(PREFIX)/include/utils/viewers/pdf/pdf.h
+	install -m 644 $(TOP)/src/backend/utils/viewers/data/data.h $(DESTDIR)$(PREFIX)/include/utils/viewers/data/data.h
+	install -m 644 $(TOP)/src/backend/utils/viewers/media/media.h $(DESTDIR)$(PREFIX)/include/utils/viewers/media/media.h
+	install -m 644 $(TOP)/src/backend/utils/viewers/viewers.h $(DESTDIR)$(PREFIX)/include/utils/viewers/viewers.h
+	install -m 644 $(TOP)/src/backend/utils/viewers/external/external.h $(DESTDIR)$(PREFIX)/include/utils/viewers/external/external.h
+	install -m 644 $(TOP)/src/backend/utils/viewers/external/libreoffice/libreoffice.h $(DESTDIR)$(PREFIX)/include/utils/viewers/external/libreoffice/libreoffice.h
+	install -m 644 $(TOP)/src/backend/utils/viewers/external/ffmpeg/ffmpeg.h $(DESTDIR)$(PREFIX)/include/utils/viewers/external/ffmpeg/ffmpeg.h
+	install -m 644 $(TOP)/src/backend/utils/versioning/external/external.h $(DESTDIR)$(PREFIX)/include/utils/versioning/external/external.h
+	install -m 644 $(TOP)/src/backend/utils/versioning/external/git/git.h $(DESTDIR)$(PREFIX)/include/utils/versioning/external/git/git.h
 	install -m 644 $(TOP)/src/backend/utils/partitions/sets.h $(DESTDIR)$(PREFIX)/include/utils/partitions/sets.h
 	install -m 644 $(TOP)/src/backend/db/tables.h $(DESTDIR)$(PREFIX)/include/db/tables.h
 	install -m 644 $(TOP)/src/backend/workers/workport.h $(DESTDIR)$(PREFIX)/include/workers/workport.h
@@ -368,4 +399,4 @@ clean:
 	rm -rf $(B)
 
 
-.PHONY: ptx spirv all lib cli vcol-ver vcol-docker check-docker vectors check check-system check-addons rust-check asan races watch fuzz fuzz-safe replay install clean
+.PHONY: ptx spirv all lib cli vcol-ver vcol-docker check-docker vectors check check-system check-git check-viewers check-addons rust-check asan races watch fuzz fuzz-safe replay install clean

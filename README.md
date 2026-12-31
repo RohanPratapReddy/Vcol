@@ -131,7 +131,7 @@ VColio.create("data.vcol", {"id": [1, 2, 3], "name": ["a", "b", None]})
 with VColio("data.vcol") as t:
     print(t.inspect())
     rows = t.read_dict()
-    hits = t.find("id", 2)
+    hits = t.find("id", "2")
     rel = t.query("SELECT * FROM vcol WHERE id >= 2")
 
 VColio.convert("data.vcol", "data.parquet")   # csv, tsv, json, jsonl, xlsx, parquet, arrow, flatbuffer

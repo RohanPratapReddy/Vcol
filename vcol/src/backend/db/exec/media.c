@@ -47,7 +47,7 @@ static void xg_boxes(const uint8_t *p, uint64_t n, int deep, char kind[4], doubl
             const double s = xg_b32(b + (wide ? 20 : 12)), l = wide ? (double)xg_b64(b + 24) : (double)xg_b32(b + 16);
             if (s > 0) { if (t[1] == 'v') o->seconds = l / s; else { *scale = s; *length = l / s; } }
         }
-        else if (!memcmp(t, "hdlr", 4) && m >= 12) memcpy(kind, b + 8, 4);
+        else if (!memcmp(t, "hdlr", 4) && m >= 12) { if (memcmp(b + 4, "dhlr", 4)) memcpy(kind, b + 8, 4); }      /* MOV: a second one says where the bytes are, not what */
         else if (!memcmp(t, "stsd", 4) && m >= 16) {
             const uint8_t *e = b + 8; const uint64_t r = m - 8;
             if (!memcmp(kind, "vide", 4) && r >= 36) { o->kind = XG_VIDEO; o->codec = xg_box_codec(e + 4); o->w = xg_b16(e + 32); o->h = xg_b16(e + 34); }

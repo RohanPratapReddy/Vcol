@@ -168,6 +168,14 @@ static int nested_right(const uint8_t *p, uint64_t n, char *err, size_t errlen);
 #include "utils/dataset/dataset.c"                /* descriptions, summaries, inputs, sheets and pages of a file */
 #include "utils/partitions/sets.c"               /* tables cut into many files, as commands */
 #include "utils/history/history.c"                    /* what was done to a file, beside it */
+/* ---- viewers and editors for files that are no tables: each uses those above it */
+#include "utils/viewers/md/md.c"                      /* Markdown with formulas */
+#include "utils/viewers/hex/hex.c"                    /* the bytes of any file */
+#include "utils/viewers/text/text.c"                  /* texts of any size */
+#include "utils/viewers/docx/docx.c"                  /* Word files */
+#include "utils/viewers/pdf/pdf.c"                    /* PDF files */
+#include "utils/viewers/data/data.c"                  /* CSV, JSON, Excel, Parquet, changed as tables and kept in their own format */
+#include "utils/viewers/media/media.c"                /* pictures, sound, film */
 #include "utils/autosave/autosave.c"                  /* when waiting changes are saved */
 #include "utils/config/ask.c"                         /* what is in Config.vcol, in and out of it */
 #include "utils/package/package.c"                    /* NAME.pkg.vcol: data and what belongs to them, to send or keep */
@@ -202,3 +210,10 @@ static int nested_right(const uint8_t *p, uint64_t n, char *err, size_t errlen);
 #include "utils/socks/pb.c"                          /* results as Protocol Buffers */
 #include "utils/users/oauth.c"                       /* signing in at a provider, for vcol app */
 #include "utils/app/app.c"                          /* the local service of the database app (vcol app) */
+#include "utils/viewers/linker.c"                     /* files in a .vcol, opened in other programs. The last ones: the headers of the desktop that it needs have many names */
+#include "utils/viewers/external/libreoffice/libreoffice.c"      /* a LibreOffice of the user, when it was linked */
+#include "utils/viewers/external/ffmpeg/ffmpeg.c"      /* an ffmpeg of the user, when it was linked */
+#include "utils/versioning/external/external.c"      /* a git of the user, for code in a file system, when it was linked */
+#include "utils/viewers/viewers.c"                    /* any file in the viewer that fits, also through LibreOffice or ffmpeg */
+#include "utils/viewers/regex/regex.c"                /* patterns, and searching with them in everything */
+#include "utils/viewing/viewing.c"                    /* one way to all viewers; it takes files out and back with the linker */

@@ -57,7 +57,7 @@
 #define VCOL_F_ENC_ALL     3
 #define VCOL_F_PARTITION   4
 #define VCOL_F_ARCHIVE     8                /* always with VCOL_F_DB */
-#define VCOL_F_FS          16               /* for later, refused */
+#define VCOL_F_FS          16               /* a file system (fs/fs.h); always with VCOL_F_DB */
 #define VCOL_F_DB          32
 #define VCOL_F_LOG         64
 #define VCOL_F_CHECKPOINT  128
@@ -153,8 +153,8 @@ static inline const char *vcol_hdr_wrong(const uint8_t *p) {
     if (p[VCOL_OFF_SORT] == VCOL_SORT_PART) return "this is a part of a package: vcol pkg list shows what is in it, when all parts are in one folder";
     if (vcol_hdr_history(p)) return f == VCOL_F_DB && s == (VCOL_S_NEW | VCOL_S_GROWS) && (p[54] == 1 || p[54] == 2 || p[54] == 4 || p[54] == 8) && p[55] <= 5 ? NULL : "bad header of a history";
     if (!(s & VCOL_S_NEW) || s >> 5 || p[53] || p[54] || p[55]) return "bad header";
-    if ((f & VCOL_F_ENC) == 2 || f & VCOL_F_FS) return "the file is of a kind that this release does not know";
-    if ((f & VCOL_F_ARCHIVE && !(f & VCOL_F_DB)) || (s & VCOL_S_DIFF && !(s & VCOL_S_VERSION)) || (f & VCOL_F_PARTITION && s & VCOL_S_VERSION) || (f & VCOL_F_LOG && f & (VCOL_F_DB | VCOL_F_PARTITION))) return "bad header: flags that do not go together";
+    if ((f & VCOL_F_ENC) == 2) return "the file is of a kind that this release does not know";
+    if ((f & (VCOL_F_ARCHIVE | VCOL_F_FS) && !(f & VCOL_F_DB)) || (f & VCOL_F_ARCHIVE && f & VCOL_F_FS) || (s & VCOL_S_DIFF && !(s & VCOL_S_VERSION)) || (f & VCOL_F_PARTITION && s & VCOL_S_VERSION) || (f & VCOL_F_LOG && f & (VCOL_F_DB | VCOL_F_PARTITION))) return "bad header: flags that do not go together";
     return NULL;
 }
 static inline int vcol_hdr_prefix_ok(const uint8_t *p) { return !vcol_hdr_wrong(p); }
@@ -648,6 +648,13 @@ static inline void *v9_dlsym(void *h, const char *sym) { return h ? (void *)GetP
 #ifndef O_BINARY
 #define O_BINARY 0
 #endif
+/* With -std=c11 the system headers keep back what these helpers need, unless _GNU_SOURCE is defined first. A program that only calls the library does not need them */
+#if defined(__STRICT_ANSI__) && !defined(_GNU_SOURCE) && !defined(_DEFAULT_SOURCE) && !defined(__cplusplus)
+#define VCOL_NO_HELPERS 1
+#endif
+#endif
+#ifndef VCOL_NO_HELPERS
+#ifndef _WIN32
 typedef struct stat V9Stat;
 #define v9_fstat(fd, st) fstat((fd), (st))
 #define v9_stat(path, st) stat((path), (st))
@@ -948,6 +955,7 @@ static inline void v9_token(char out[17]) {
     if (v9_random64(&r) != 0) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); r = ((uint64_t)t.tv_nsec << 20) ^ ((uint64_t)t.tv_sec * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)v9_getpid() << 40); }
     snprintf(out, 17, "%016llx", (unsigned long long)r);
 }
+#endif                                                              /* VCOL_NO_HELPERS */
 
 /* ---- memory, threads, compression and settings for all of the library */
 #ifdef __cplusplus

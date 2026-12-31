@@ -129,7 +129,14 @@ static int c_tables(const CArgs *a, const char *file, CTabs *t) {
 static const char *c_kind(const char *p) {
     int v;
     uint8_t m[VCOL_HDR_PREFIX_LEN + 8] = {0};
-    if (vdb_is(p) == 1) return vac_is(p) ? "archive" : "database";
+    FILE *g = v9_fopen(p, "rb"); const size_t gn = g ? fread(m, 1, sizeof m, g) : 0; if (g) fclose(g);
+    if (gn >= VCOL_HDR_PREFIX_LEN && vcol_hdr_prefix_ok(m) && m[VCOL_OFF_FLAGS] & VCOL_F_FS) return "file system";
+    if (vdb_is(p) == 1) {
+        if (vac_is(p)) return "archive";
+        char e[300]; Vfs *v = NULL; VfsOpt o; memset(&o, 0, sizeof o); o.read_only = 1;      /* one made before 2026-12-30 does not say it in its header */
+        if (vfs_open(p, &o, &v, e, sizeof e)) return "database";
+        vfs_close(v, e, sizeof e); return "file system";
+    }
     if (w5box_is(p) == 1) return "table in several segments";
     if ((v = vu_is_vcol(p)) == 1) return "table";
     FILE *f = v9_fopen(p, "rb");

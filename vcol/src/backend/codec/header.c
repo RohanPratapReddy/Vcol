@@ -114,7 +114,7 @@ static uint32_t hdr_new(uint8_t *h, const VHead *k) {
     memset(h, 0, VCOL_HDR_FIRST);
     memcpy(h, VCOL_HDR_MAGIC, VCOL_HDR_MAGIC_LEN);
     memcpy(h + VCOL_HDR_MAGIC_LEN, VCOL_HDR_VERSION, VCOL_HDR_VERSION_LEN);
-    h[VCOL_OFF_FLAGS] = k->flags & (VCOL_F_PARTITION | VCOL_F_ARCHIVE | VCOL_F_DB | VCOL_F_LOG | VCOL_F_CHECKPOINT);
+    h[VCOL_OFF_FLAGS] = k->flags & (VCOL_F_PARTITION | VCOL_F_ARCHIVE | VCOL_F_FS | VCOL_F_DB | VCOL_F_LOG | VCOL_F_CHECKPOINT);
     h[VCOL_OFF_STATE] = (uint8_t)(VCOL_S_NEW | (k->state & (VCOL_S_VERSION | VCOL_S_DIFF | VCOL_S_NO_INNER)));
     h[VCOL_OFF_MAY] = k->may;
     if (k->history) { h[VCOL_OFF_STATE] |= VCOL_S_GROWS; hdr_history_copy(h, k->hist); }
@@ -265,7 +265,7 @@ static uint8_t hdr_use(const uint8_t *p, uint64_t n, const char **why) {
         if (s & VCOL_S_DIFF) no = "a version that holds only differences is no value: put the file in as a package, with its versions";
         else if (f & VCOL_F_PARTITION) no = "one file of a set is no value: put the set in as a package";
         else if (f & VCOL_F_LOG) no = "this is a log, not data";
-        else use = f & VCOL_F_ARCHIVE ? 5 : s & VCOL_S_VERSION ? 3 : f & VCOL_F_DB ? 2 : 1;
+        else use = f & VCOL_F_ARCHIVE ? 5 : f & VCOL_F_FS ? 4 : s & VCOL_S_VERSION ? 3 : f & VCOL_F_DB ? 2 : 1;
     }
     if (why) *why = no;
     return use;

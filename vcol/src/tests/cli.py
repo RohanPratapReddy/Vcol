@@ -1356,6 +1356,106 @@ def branches(v):
     v("ver", "s.vcol", "verify")
     v("ver", "s.vcol", "export", "1", "one.vcol")
     assert v("cat", "one.vcol") == before
+    # another name: its versions go along, and nothing stays behind
+    log = v("ver", "s.vcol", "log", "main")
+    v("mv", "s.vcol", "r.vcol")
+    assert not v.exists("s.versions") and not v.exists("s.vcol") and v.exists("r.versions") and v("ver", "r.vcol", "log", "main") == log and v("cat", "r.vcol@1") == before
+    v("ver", "r.vcol", "verify")
+
+
+def viewers(v):
+    """tables, pictures and sounds of any format: vcol data, vcol media (tests/viewers.py has the viewers themselves)"""
+    v.write("s.csv", CSV)
+    assert "Bob" in v("data", "s.csv") and "12.25" in v("data", "s.csv") and "Bob" not in v("data", "s.csv", "--at", "2", "-n", "1")
+    v("import", "s.csv", "s.vcol")
+    v("data", "s.vcol", code=(FAIL, DATA, USAGE))  # that is what cat and sql are for
+    v("data", "none.csv", code=NOTFOUND)
+    v.write("p.ppm", b"P6\n4 2\n255\n" + bytes(range(24)))
+    assert "4" in v("media", "p.ppm")
+    v("media", "p.ppm", "--do", '{"do":"turn","degrees":90}', "--save", "q.png")
+    assert open(v.path("q.png"), "rb").read(24)[16:] == b"\0\0\0\2\0\0\0\4"
+    v("media", "p.ppm", "--do", '{"do":"nothing"}', "--save", "x.png", code=(FAIL, USAGE))
+    assert not v.exists("x.png")
+
+
+def parted_versions(v):
+    """a version that is stored as what changed, of an archive and of a database with a partitioned table, as a file of its own"""
+    os.makedirs(v.path("one")), os.makedirs(v.path("two"))
+    v.write("one/a.log", "one\n")
+    v.write("two/b.log", "two\n")
+    v("archive", "b.vcol", "pack", "one")
+    v("ver", "b.vcol", "init")
+    v("archive", "b.vcol", "put", "two")
+    v("ver", "b.vcol", "commit", "-m", "x")
+    v("ver", "b.vcol", "branch", "dev")
+    v.write("two/c.log", "three\n")
+    v("archive", "b.vcol@dev", "put", "two")
+    v("ver", "b.vcol", "commit", "dev", "-m", "y")
+    v.write("one/m.log", "four\n")
+    v("archive", "b.vcol", "put", "one/m.log")
+    v("ver", "b.vcol", "commit", "main", "-m", "z")
+    diffs = 0
+    for n in (1, 2, 3, 4):
+        v("ver", "b.vcol", "export", "@%d" % n, "e%d.vcol" % n)
+        assert open(v.path("e%d.vcol" % n), "rb").read(256)[50] & 0x38 == 0x28
+        v("archive", "e%d.vcol" % n, "test")
+        diffs += open(v.path("b.versions/%d.vcol" % n), "rb").read(256)[51] & 8 != 0
+    assert diffs, "none of them was stored as a difference"
+    names = [x.split("\t")[0] for x in v("archive", "e4.vcol", "list").splitlines()[1:]]
+    assert sorted(names) == ["a.log", "m.log", "two", "two/b.log"], names
+    assert v("archive", "e4.vcol", "cat", "m.log") == "four\n"
+    v("init", "d.vcol")
+    v("sql", "d.vcol", "CREATE TABLE t (id int, day int, note text) PARTITION BY RANGE (day) STEP 40")
+    note = lambda k: hashlib.sha256(b"%d" % k).hexdigest()
+    row = lambda k: "(%d, %d, '%s')" % (k, k % 100, note(k))
+    for k in range(0, 5000, 1000):
+        v("sql", "d.vcol", "INSERT INTO t VALUES " + ", ".join(map(row, range(k, k + 1000))))
+    v("ver", "d.vcol", "init")
+    for n in (5000, 5001, 5002):
+        v("sql", "d.vcol", "INSERT INTO t VALUES " + row(n))
+        v("ver", "d.vcol", "commit", "-m", "r%d" % n)
+    v("ver", "d.vcol", "export", "@3", "f.vcol")
+    assert open(v.path("d.versions/3.vcol"), "rb").read(256)[51] & 8
+    ask = "SELECT count(*), sum(id), max(note) FROM t"
+    assert v("sql", "f.vcol", ask, "--tsv").split()[-3:] == ["5002", str(sum(range(5002))), max(map(note, range(5002)))], v("sql", "f.vcol", ask, "--tsv")
+    v("verify", "f.vcol")
+
+
+def app_of(v):
+    """vcol app --of: pages of an app that is not in this program are refused before anything is served"""
+    v("app", ".", "--of", "nothing", "--no-browser", code=USAGE)
+    if not os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../backend/utils/app/apps.h")):
+        v("app", ".", "--of", "hub", "--no-browser", code=(FAIL, USAGE, 4, 5, 6, 7, 8))
+
+
+def search(v):
+    """vcol search: files, archives, file systems, tables, versions. What a file is stands in its header"""
+    v.write("a.log", "".join("line %d %s\n" % (k, "needle=%d" % k if k % 100 == 7 else "hay") for k in range(3000)))
+    out = v("search", r"needle=(\d+)$", "a.log")
+    assert len(out.splitlines()) == 30 and "a.log:8:" in out and "needle=2907" in out, out
+    assert v("search", "NEEDLE", "a.log", code=1) == "" and len(v("search", "NEEDLE", "a.log", "-i").splitlines()) == 30
+    assert len(v("search", "needle", "a.log", "-n", "4").splitlines()) == 4 and v("search", "needle", "a.log", "-c").strip().endswith(":30")
+    v("search", "a(b", "a.log", code=(FAIL, USAGE))
+    v("search", "x", "none.log", code=(FAIL, NOTFOUND))
+    os.mkdir(v.path("logs"))
+    v.write("logs/a.log", open(v.path("a.log")).read())
+    v("archive", "b.vcol", "pack", "logs")
+    v("fs", "f.vcol", "make")
+    v("fs", "f.vcol", "put", "a.log", "/a.log")
+    v.write("t.csv", "id,note\n" + "".join("%d,%s\n" % (k, "a needle here" if k == 5 else "hay") for k in range(50)))
+    v("import", "t.csv", "t.vcol")
+    head = lambda n: open(v.path(n), "rb").read(256)
+    assert (head("f.vcol")[50] & 0x38, head("b.vcol")[50] & 0x38, head("t.vcol")[50] & 0x38) == (0x30, 0x28, 0)
+    assert "file system" in v("ls") and "archive" in v("ls")
+    for f in ("b.vcol", "f.vcol"):
+        out = v("search", "needle=", f)
+        assert len(out.splitlines()) == 30 and "a.log:8:" in out, out
+        assert v("search", "needle=", f, "--name", "*.txt", code=1) == ""
+    assert "[5]" in v("search", "needle", "t.vcol") and "needle here" in v("search", "needle", "t.vcol")
+    # it stays one, also when it is written anew
+    v("fs", "f.vcol", "rm", "/a.log")
+    v("vacuum", "f.vcol")
+    assert head("f.vcol")[50] & 0x38 == 0x30
 
 
 def version_bytes(v):
@@ -1775,7 +1875,7 @@ def main():
     os.environ["VCOL_CONFIG_DIR"] = os.path.join(base, "conf")  # what is approved here is no business of this account
     os.mkdir(os.environ["VCOL_CONFIG_DIR"], 0o700)
     only = os.environ.get("ONLY", "").split()
-    tests = [t for t in (usage, look, change, database, queries, autosave, unfinished, history, pages, config, packages, nested, texts, alone, convert, spreadsheet, looks, packed, several, options, documents, machines, replicas, trees_graphs, safety, rescue, together, work, archive, branches, version_bytes, permissions, network, network_users, sealed, users, terminal) if not only or t.__name__ in only]
+    tests = [t for t in (usage, look, change, database, queries, autosave, unfinished, history, pages, config, packages, nested, texts, alone, convert, spreadsheet, looks, packed, several, options, documents, machines, replicas, trees_graphs, safety, rescue, together, work, archive, branches, viewers, version_bytes, search, app_of, parted_versions, permissions, network, network_users, sealed, users, terminal) if not only or t.__name__ in only]
     bad = 0
 
     def one(t):

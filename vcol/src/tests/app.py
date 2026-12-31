@@ -1,5 +1,5 @@
 """The service of the database app: app.py PROGRAM [NAME ...]. A page that is written here in Python asks it, also as nobody should. With protoc at hand every answer is also read by it."""
-import atexit, base64, gzip, hashlib, json, os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
+import atexit, base64, gzip, hashlib, json, os, random, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
 VCOL = os.path.abspath(sys.argv[1])
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1011,6 +1011,198 @@ def keys(d):                             # rows with the same key replace the ol
     s.end()
 
 
+def views(d):                            # files that are no tables: View, Link and Extern
+    VIEW, LINK, EXTERN = 33, 34, 35
+    OPEN, ASK, CLOSE, KIND, PLAIN = range(1, 6)
+    inside = os.path.join(d, "files")
+    os.makedirs(os.path.join(inside, "notes"))
+    put = lambda name, b: open(os.path.join(inside, name), "wb").write(b)
+    get = lambda name: open(os.path.join(inside, name), "rb").read()
+    put("notes/a.md", b"# Title\n\nSome *text* with $x^2$.\n")
+    put("long.txt", b"".join(b"line %d\n" % k for k in range(200000)))
+    put("t.csv", b"id,name\n" + b"".join(b"%d,name %d\n" % (k, k) for k in range(5000)))
+    put("p.ppm", b"P6\n4 2\n255\n" + bytes(range(24)))
+    put("secret.key", b"32 secret bytes")
+    with open(os.path.join(d, "outside.txt"), "w") as x:
+        x.write("not for the page")
+    subprocess.run([VCOL, "archive", os.path.join(inside, "box.vcol"), "pack", os.path.join(inside, "notes")], check=True, capture_output=True)
+    s = Service(inside)
+    p = Page(s)
+
+    def done(answer):
+        return json.loads(one(one(answer[-1], 10, b""), 2, b"null") or b"null")
+
+    def view(do, *f, q=None):
+        return done((q or p).ask(VIEW, (2, do), *f))
+
+    def ask(no, what, *f, q=None, **o):
+        return view(ASK, (1, no), (11, json.dumps({"do": what, **o})), *f, q=q)
+
+    def shut(no, force=1):
+        view(CLOSE, (1, no), (7, force))
+    kind = lambda name: view(KIND, (3, 0), (4, name))["kind"]
+    assert [kind(x) for x in ("notes/a.md", "long.txt", "t.csv", "p.ppm")] == ["markdown", "text", "data", "media"]
+    assert view(KIND, (3, 0), (4, "box.vcol"), (5, "a.md"))["kind"] == "markdown" and kind("box.vcol") == "vcol"
+    assert d not in str(refused(view, KIND, (3, 0), (4, "box.vcol"), (5, "none.md")))
+    # Markdown: looked at, changed, saved, and saved under another name
+    a = view(OPEN, (1, 1), (3, 0), (4, "notes/a.md"), (7, 1))
+    assert a["view"] == 1 and a["kind"] == "markdown" and a["state"]["path"] == "notes/a.md" and a["state"]["folder"] == 0 and d not in json.dumps(a), a
+    assert "<em>text</em>" in json.dumps(ask(1, "html"))
+    b = view(OPEN, (1, 2), (3, 0), (4, "long.txt"), (7, 1))
+    assert b["kind"] == "text" and ask(2, "find", find="line 199999", **{"case": True})
+    t = time.monotonic()
+    assert "line 100000" in json.dumps(ask(2, "lines", line=100000, count=3))
+    assert time.monotonic() - t < 2
+    word = lambda no, text, q=None: ask(no, "change", changes=[{"from": [1, 0], "to": [1, 4], "text": text}], q=q)
+    word(2, "LINE")
+    fails(-12, view, CLOSE, (1, 2))                       # something is not saved
+    ask(2, "save")
+    assert get("long.txt").startswith(b"LINE 0\nline 1\n") and len(get("long.txt")) == sum(len("line %d\n" % k) for k in range(200000))
+    word(2, "Line")
+    ask(2, "save", (3, 0), (4, "other.txt"))
+    assert get("other.txt").startswith(b"Line 0") and get("long.txt").startswith(b"LINE 0")
+    shut(2)
+    # a table and a picture
+    c = view(OPEN, (1, 3), (3, 0), (4, "t.csv"))
+    assert c["kind"] == "data" and "4999" in json.dumps(ask(3, "rows", at=4990, count=20)) and d not in json.dumps(c), c
+    m = view(OPEN, (1, 4), (3, 0), (4, "p.ppm"), (7, 1))
+    assert (m["state"]["w"], m["state"]["h"]) == (4, 2), m
+    ask(4, "turn", degrees=90)
+    ask(4, "save", (3, 0), (4, "q.png"))
+    assert get("q.png")[16:24] == b"\0\0\0\2\0\0\0\4"
+    # bytes, and a file in an archive
+    h = view(OPEN, (1, 5), (3, 0), (4, "p.ppm"), (6, "hex"))
+    assert h["kind"] == "hex"
+    e = view(OPEN, (1, 6), (3, 0), (4, "box.vcol"), (5, "a.md"))
+    assert e["kind"] == "markdown" and d not in json.dumps(e), e
+    # without a file
+    assert "<strong>" in json.dumps(view(PLAIN, (6, "markdown"), (11, json.dumps({"do": "html", "text": "**x**"}))))
+    # nothing else of this computer
+    away = os.path.join(d, "outside.txt")
+    for name in ("../outside.txt", away, "notes/../../outside.txt", "secret.key", "notes", "", "nothing.txt", "a\\..\\b"):
+        refused(view, OPEN, (1, 20), (3, 0), (4, name))
+        refused(view, KIND, (3, 0), (4, name))
+    for f in (1, 7, 1 << 31, 1 << 40):
+        refused(view, OPEN, (1, 20), (3, f), (4, "t.csv"))
+    for o in ({"path": away}, {"do": "open", "path": away}, {"path": away, "program": "ffmpeg"}):
+        try:                                                          # words of its own are for tables only: whatever comes, it is not that file
+            r = view(OPEN, (1, 20), (3, 0), (4, "t.csv"), (11, json.dumps(o)))
+            assert "not for" not in json.dumps(r) and "4999" in json.dumps(ask(20, "rows", at=4990, count=20)), r
+            shut(20)
+        except Fail as x:
+            assert d not in str(x), x
+    refused(ask, 1, "save", path=away)
+    refused(ask, 1, "save", (3, 0), (4, "../new.txt"))
+    refused(ask, 1, "save", (3, 0), (4, "new.vcol"))
+    refused(view, OPEN, (1, 1), (3, 0), (4, "t.csv"))                 # that number is taken
+    refused(view, OPEN, (1, 0), (3, 0), (4, "t.csv"))
+    refused(ask, 77, "state")
+    refused(view, ASK, (1, 1), (11, "no json"))
+    refused(view, ASK, (1, 1), (11, "[" * 5000))
+    refused(view, 99)
+    refused(view, PLAIN, (6, "markdown"), (11, json.dumps({"do": "html", "path": away})))
+    for k in range(200):                                              # noise
+        try:
+            p.ask(VIEW, *[(random.randrange(1, 14), random.choice((random.randrange(1 << 40), os.urandom(9)))) for _ in range(random.randrange(6))])
+        except Fail:
+            pass
+    assert "<em>text</em>" in json.dumps(ask(1, "html")) and not os.path.exists(os.path.join(d, "new.txt"))
+    # another page has views of its own
+    q = Page(s, secret=p.secret)
+    refused(ask, 1, "state", q=q)
+    view(OPEN, (1, 1), (3, 0), (4, "t.csv"), q=q)
+    # two pages change one file: the second one is told
+    view(OPEN, (1, 2), (3, 0), (4, "other.txt"), (7, 1), q=q)
+    view(OPEN, (1, 8), (3, 0), (4, "other.txt"), (7, 1))
+    word(2, "ONE!", q)
+    ask(2, "save", q=q)
+    word(8, "TWO!")
+    refused(ask, 8, "save")
+    assert get("other.txt").startswith(b"ONE! 0")
+    shut(8)
+    # too many
+    n = 0
+    for k in range(100, 140):
+        try:
+            view(OPEN, (1, k), (3, 0), (4, "notes/a.md"), q=q)
+            n += 1
+        except Fail as x:
+            assert "close one first" in str(x), x
+    assert n == 30, n
+    q.close()                                                         # with all of it open
+    # other programs
+    link = lambda *f: done(p.ask(LINK, *f))
+    assert isinstance(link((2, 1), (6, "a.png"))["apps"], list) and link((2, 3)) == []
+    refused(link, (2, 4), (8, "0123456789abcdef"))
+    refused(link, (2, 2), (1, 0), (3, "../outside.txt"), (5, "system:usual"))
+    r = done(p.ask(EXTERN, (2, 1)))
+    assert [x["name"] for x in r] == ["LibreOffice", "FFmpeg", "Git"] and not any(x["on"] for x in r), r
+    refused(p.ask, EXTERN, (1, 2), (2, 5), (3, 0), (4, "../outside.txt"))
+    refused(p.ask, EXTERN, (1, 1), (2, 8), (3, 0), (4, "t.csv"))       # it is not switched on
+    # many questions at once come back in their order; then the page goes in the middle of it
+    no = [p.send(VIEW, (2, ASK), (1, 3), (11, json.dumps({"do": "rows", "at": k, "count": 1}))) for k in range(40)]
+    assert all("name %d" % k in json.dumps(done(p.wait(x))) for k, x in enumerate(no))
+    for k in range(30):
+        p.send(VIEW, (2, ASK), (1, 1), (11, '{"do":"html"}'))
+    p.close()
+
+
+def search(d):                           # Search: patterns in files, archives, file systems and tables; and what the page may not
+    inside = os.path.join(d, "files")
+    os.makedirs(os.path.join(inside, "logs"))
+    at = lambda *n: os.path.join(inside, *n)
+    run = lambda *a: subprocess.run([VCOL, *a], check=True, capture_output=True)
+    with open(at("logs", "a.log"), "w") as x:
+        x.write("".join("line %d %s\n" % (k, "needle" if k % 100 == 7 else "hay") for k in range(3000)))
+    with open(at("t.csv"), "w") as x:
+        x.write("id,note\n1,hay\n2,needle\n")
+    with open(at("secret.key"), "w") as x:
+        x.write("needle needle needle needle nee")
+    with open(os.path.join(d, "outside.txt"), "w") as x:
+        x.write("needle outside")
+    run("import", at("t.csv"), at("t.vcol"))
+    run("archive", at("b.vcol"), "pack", at("logs"))
+    run("fs", at("f.vcol"), "make")
+    run("fs", at("f.vcol"), "put", at("logs", "a.log"), "/a.log")
+    s = Service(inside)
+    p = Page(s)
+
+    def ask(of, name_=None, **o):
+        path = name_
+        o.setdefault("do", "find")
+        o.setdefault("pattern", "needle")
+        return json.loads(one(one(p.ask(38, (1, of), (2, 0), *([(3, path)] if path else []), (4, json.dumps(o)))[-1], 10, b""), 2))
+    a = ask(1, "logs/a.log")
+    assert len(a["hits"]) == 30 and a["hits"][0]["path"] == "logs/a.log" and a["hits"][0]["line"] == 8 and d not in json.dumps(a), a["hits"][:2]
+    some, go = [], {}
+    while go is not None:
+        r = ask(1, "logs/a.log", most=7, **({"next": go} if go else {}))
+        some += r["hits"]
+        go = r["next"]
+    assert some == a["hits"]
+    for of, name, n in ((2, "b.vcol", 30), (3, "f.vcol", 30), (4, "t.vcol", 1)):
+        r = ask(of, name)
+        assert len(r["hits"]) == n and d not in json.dumps(r), r
+    assert ask(0, do="replace", pattern="(a)(b)", text="ab", **{"with": "$2$1"})["text"] == "ba" and not ask(0, do="check", pattern="(")["good"]
+    away = os.path.join(d, "outside.txt")
+    for name in ("../outside.txt", away, "secret.key", "logs", "none"):
+        assert d not in str(refused(ask, 1, name))
+    for o in ({"path": away}, {"archive": away}, {"disk": away}, {"table": away}, {"on": "x"}):
+        refused(ask, 1, "logs/a.log", **o)
+    refused(ask, 0, **{"table": away})
+    refused(ask, 5, "t.vcol")
+    refused(ask, 2, "t.csv")
+    refused(ask, 1, "logs/a.log", bytes=0)
+    refused(ask, 1, "logs/a.log", next={"path": 5})
+    for k in range(150):                                              # noise
+        try:
+            p.ask(38, *[(random.randrange(1, 6), random.choice((random.randrange(5), os.urandom(9), b'{"do":"find","pattern":"a"}'))) for _ in range(random.randrange(6))])
+        except Fail:
+            pass
+    assert len(ask(1, "logs/a.log")["hits"]) == 30
+    p.close()
+
+
 def folder(d):                           # a folder of mongodump
     import struct as st
     doc = lambda n: (lambda b: st.pack("<i", len(b) + 5) + b + b"\0")(b"\x10_id\0" + st.pack("<i", n) + b"\x02who\0" + st.pack("<i", 4) + b"Ann\0")
@@ -1846,7 +2038,105 @@ def left(d):
     s.end()
 
 
-TESTS = {f.__name__: f for f in (values, autosave, pages, rights, signin, nodes, permitted, protected, idle, oauth, broken, together, texts, ends, works, limits, types, keys, folder, pieces, stay, workers, left, history)}
+def code(d):
+    """code in a file system, with the git of this computer: off until it is switched on, and with users only what each of them may"""
+    if not shutil.which("git"):
+        return print("  no git: left out")
+    EXTERN, GIT, G = 35, 12, 3
+    data, files = os.path.join(d, "data"), os.path.join(d, "files")
+    for x in (data, files):
+        os.mkdir(x)
+    env = {k: os.path.join(d, k) for k in ("VCOL_CACHE_DIR", "VCOL_STATE_DIR")}
+    full = {**os.environ, **env, "VCOL_DATA_DIR": data, "VCOL_CONFIG_DIR": data}
+
+    def run(*a, ok=True):
+        r = subprocess.run([VCOL, *a], env=full, capture_output=True, text=True)
+        assert not ok or r.returncode == 0, (a, r)
+        return r.stdout + r.stderr
+
+    def git(p, what, folder="/code", to=None, path="c.vcol", **k):
+        m = one(p.ask(EXTERN, (1, G), (2, GIT), (4, path), *([(6, to)] if to else []), (7, json.dumps({"do": what, "folder": folder, **k})))[-1], 10, b"")
+        return json.loads(one(m, 2, b"null") or b"null")
+    f, by = os.path.join(files, "c.vcol"), {"name": "Page", "mail": "p@example.org"}
+    run("fs", f, "make")
+    run("fs", f, "mkdir", "/code")
+    s = Service(files, data=data, env=env)
+    p = Page(s)
+    assert [x["name"] for x in json.loads(one(one(p.ask(EXTERN, (2, 1))[-1], 10), 2))] == ["LibreOffice", "FFmpeg", "Git"]
+    no = fails(-14, lambda: git(p, "make", by=by))
+    assert "/" + "home" not in no and d not in no, no
+    a = one(one(p.ask(EXTERN, (1, G), (2, 2))[-1], 10), 2).decode()
+    assert json.loads(a)["on"] is True and "/git" not in a.replace("//git-scm.com", ""), a
+    git(p, "make", by=by)
+    c = git(p, "write", text="one", by=by, changes=[{"path": "a.txt", "text": "hello\n"}])["commit"]
+    assert git(p, "log")[0]["id"] == c and git(p, "log")[0]["name"] == "Page" and git(p, "files")[0]["name"] == "a.txt"
+    assert git(p, "give", to="all.bundle")["bytes"] == os.path.getsize(os.path.join(files, "all.bundle"))
+    fails(-3, lambda: git(p, "give", to="all.bundle"))
+    git(p, "give", to="all.bundle", replace=True)
+    subprocess.run(["git", "clone", "-q", os.path.join(files, "all.bundle"), os.path.join(d, "clone")], check=True, capture_output=True)
+    assert open(os.path.join(d, "clone", "a.txt")).read() == "hello\n"
+    git(p, "take", folder="/two", to="all.bundle", by=by)
+    assert git(p, "files", folder="/two")[0]["name"] == "a.txt"
+    fails(-4, lambda: p.ask(EXTERN, (1, G), (2, GIT), (4, "c.vcol"), (7, json.dumps({"do": "give", "folder": "/code", "to": os.path.join(d, "out")}))))
+    fails(-4, lambda: p.ask(EXTERN, (1, G), (2, GIT), (4, "c.vcol"), (7, json.dumps({"do": "take", "folder": "/n", "from": os.path.join(d, "clone"), "by": by}))))
+    for q in ('{"do":"on"}', '{"do":"info","do":"off","folder":"/code"}', '[]', '{', '{"do":"info log","folder":"/code"}'):
+        fails(-1, lambda: p.ask(EXTERN, (1, G), (2, GIT), (4, "c.vcol"), (7, q)))
+    fails(-1, lambda: git(p, "info", path="../c.vcol"))
+    s.end()
+
+    # with users: ann is known in the file system and may read and write /code, ben is known and may not, eve is not known, boss has every right
+    def put(name, text):
+        with open(os.path.join(d, name), "w") as o:
+            o.write(text + "\n")
+        return os.path.join(d, name)
+    master, no_ = put("master", "the password of the file"), {}
+    run("users", "init", "--master-file", master)
+    for name, may in (("boss", "all, users"), ("ann", "select, insert, update, delete"), ("ben", "select, insert, update, delete"), ("eve", "select, insert, update, delete"), ("low", "select")):
+        run("users", "add", name, "--password-file", put(name, name + " password"), "--permissions", may, "--master-file", master)
+    for x in [json.loads(x) for x in run("users", "list", "--json", "--master-file", master).splitlines() if x[:1] == "{"]:
+        no_[x["name"]] = str(x.get("idx", x.get("number", x.get("id"))))
+    for name in ("ann", "ben", "low"):
+        run("fs", f, "user-add", name, "--signin", no_[name])
+    run("fs", f, "rule", "/code", "ann", "grant", "all")
+    run("fs", f, "rule", "/code", "low", "grant", "all")
+    run("fs", f, "mkdir", "/own")
+    run("fs", f, "put", put("x.txt", "only for ann"), "/own/x.txt")
+    run("fs", f, "chown", "ann", "/own/x.txt")
+    run("fs", f, "chown", "ann", "/own")
+    run("fs", f, "chmod", "0700", "/own")
+    s = Service(files, more=("--master-file", master), data=data, env=env)
+
+    first = Page(s)
+    fails(-4, lambda: git(first, "log"))
+    first.ask(12, (1, "ann"), (2, "ann password"))
+
+    def as_(name):
+        q = Page(s, secret=first.secret)
+        q.ask(12, (1, name), (2, name + " password"))
+        return q
+    ann, ben, eve, low, boss = first, as_("ben"), as_("eve"), as_("low"), as_("boss")
+    git(ann, "write", text="from ann", by={"name": "boss", "mail": "x@example.org"}, changes=[{"path": "a.txt", "text": "ann\n"}])
+    assert (git(ann, "log")[0]["name"], git(ann, "log")[0]["title"]) == ("ann", "from ann")
+    fails(-4, lambda: git(ben, "write", text="x", by=by, changes=[{"path": "a.txt", "text": "ben\n"}]))
+    fails(-4, lambda: git(eve, "log"))
+    assert git(low, "log")[0]["title"] == "from ann"
+    fails(-4, lambda: git(low, "write", text="x", by=by, changes=[{"path": "a.txt", "text": "low\n"}]))      # the file system would let them, the rights on the file do not
+    fails(-4, lambda: git(low, "give", to="stolen.bundle"))
+    assert git(boss, "log")[0]["title"] == "from ann"
+    # searching sees what the one who has signed in may read; who that is, is not the page's to say
+    look = lambda q, **o: [h["path"] for h in json.loads(one(one(q.ask(38, (1, 3), (2, 0), (3, "c.vcol"), (4, json.dumps({"do": "find", "pattern": "only for ann", **o})))[-1], 10, b""), 2))["hits"]]
+    for name, q, sees in (("ann", ann, True), ("boss", boss, False), ("ben", ben, False), ("low", low, False)):
+        for o in ({}, {"user": 1}, {"user": 0}, {"user": 2}, {"user": 3}):
+            assert look(q, **o) == (["/own/x.txt"] if sees else []), (name, o, look(q, **o))
+    for o in ({}, {"user": 1}):
+        fails(-4, lambda: look(eve, **o))
+    fails(-4, lambda: ann.ask(EXTERN, (1, G), (2, 3)))                 # only who manages the users switches it
+    boss.ask(EXTERN, (1, G), (2, 3))
+    fails(-14, lambda: git(ann, "log"))
+    s.end()
+
+
+TESTS = {f.__name__: f for f in (values, autosave, pages, rights, signin, code, nodes, permitted, protected, idle, oauth, broken, together, texts, ends, works, limits, types, keys, folder, pieces, stay, workers, left, history, views, search)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

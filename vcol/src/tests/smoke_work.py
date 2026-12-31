@@ -72,6 +72,38 @@ def main():
         assert len(vcol.history(many, kind="drop", who=None)["entries"]) == 1
         assert vcol.history(many, "off")["on"] is False
         assert vcol.config(d, "check")["wrong"] == 0 and any(f["name"].startswith("many.") for f in vcol.config(many)["files"]), vcol.config(many)
+        disk, note = os.path.join(d, "disk.vcol"), os.path.join(d, "note.md")
+        vcol.FileSystem.make(disk)
+        with vcol.FileSystem(disk) as fs:
+            fs.folder("/notes")
+            fs.keep_versions(5)
+            fs.put("/notes/a.txt", b"hello")
+            fs.put("/notes/a.txt", "hello again")
+            fs.put("/notes/none", b"")
+            fs.write("/notes/a.txt", 0, b"H")
+            assert fs.read("/notes/a.txt") == b"Hello again" and fs.read("/notes/a.txt", 6, 3) == b"aga" and fs.read("/notes/none") == b""
+            assert [e["name"] for e in fs.list("/notes")] == ["a.txt", "none"] and fs.stat("/notes/a.txt")["size"] == 11
+            assert fs.read_version("/notes/a.txt", fs.versions("/notes/a.txt")[-1]["no"]).lower().startswith(b"hello")
+            assert fs.git("state")["name"] == "Git", fs.git("state")
+            try:
+                fs.git("log", "/notes")
+                raise AssertionError("a history where there is none")
+            except vcol.VcolError:
+                pass
+        with open(note, "w") as f:
+            f.write("# Title\n\nSome *text*.\n")
+        assert vcol.view("kind", note)["kind"] == "markdown"
+        v = vcol.view("open", note, change=True)["view"]
+        assert "<em>text</em>" in str(vcol.view("ask", view=v, ask={"do": "html"}))
+        vcol.view("close", view=v)
+        v = vcol.view("open", disk, place="notes/a.txt", kind="text")["view"]
+        assert vcol.view("ask", view=v, ask={"do": "find", "find": "again"}) and len(vcol.view("list")) == 1
+        vcol.view("close", view=v)
+        with open(os.path.join(d, "find.log"), "w") as f:
+            f.write("a\nneedle 12\n")
+        r = vcol.search("find", pattern=r"needle \d+", path=os.path.join(d, "find.log"))
+        assert len(r["hits"]) == 1 and r["hits"][0]["line"] == 2, r
+        assert vcol.office("state")["name"] == "LibreOffice" and vcol.ffmpeg("state")["name"] == "FFmpeg" and vcol.link("list") is not None
         box = os.path.join(d, "many.pkg.vcol")
         assert vcol.package("pack", what=[many], to=box)["files"] >= 2 and vcol.package("check", path=box)["wrong"] == 0
         assert "many.vcol" in [f["name"] for f in vcol.package("list", path=box)["files"]]
