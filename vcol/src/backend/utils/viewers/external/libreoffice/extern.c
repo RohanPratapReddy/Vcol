@@ -384,7 +384,7 @@ static int xtn_wrap(const XtnRoom *r, const char *name, const char *const *argv,
     if (root) xtn_mine(a, vu_join("read=", root));
     if (!strcmp(entry, "office")) {                                   /* the packages of Linux keep its settings (registry, sofficerc) in /etc/libreoffice, and fonts are set up in /etc/fonts */
         static const char *const etc[] = {"/etc/libreoffice", "/etc/fonts"};
-        for (size_t k = 0; k < sizeof etc / sizeof *etc; k++) { struct stat s; if (!stat(etc[k], &s) && S_ISDIR(s.st_mode)) xtn_mine(a, vu_join("read=", etc[k])); }
+        for (size_t k = 0; k < sizeof etc / sizeof *etc; k++) { V9Stat s; if (!v9_stat(etc[k], &s) && V9_ISDIR(s.st_mode)) xtn_mine(a, vu_join("read=", etc[k])); }
 #if defined(__linux__)
         xtn_arg(a, "sock=/tmp");                                      /* its pipe: only a socket may be made there */
 #endif
