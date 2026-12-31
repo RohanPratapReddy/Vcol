@@ -2,6 +2,8 @@
 #include "app.h"
 #ifdef VCOL_UTILS_INSIDE
 #include "page.h"
+#include "wire.h"
+#include "door.h"
 #include "../users/oauth.h"
 typedef struct { const char *path, *type; const uint8_t *p; uint32_t n; int gz; } WapPage;
 typedef struct { const char *of; const WapPage *pages; uint32_t n; } WapApp;
@@ -60,26 +62,27 @@ typedef struct WapFile { struct WapConn *c; uint32_t no, folder; char *path; pth
     RgCap *cap; uint32_t turn; int64_t user; char *given; } WapFile;      /* works: long work that is not over; left: its page has gone, the thread for long work ends that and then this. who, may: it is asked from another computer (host.c), by whom, and whether that one may change something. line, born, server, dead, there: it lies on a server (far.c), and path is only a place for files on their way there. cap: what the user may do in this file, NULL: there are no users; turn: counts the changes of it; user: its number; given: the permissions as a text, from which cap was made. prog: programs can be changed as well; root: the folder of who asks from afar; note: note.c */
 typedef struct { char *root, *name; } WapFolder;
 typedef struct Wap {
-    const WapServe *o; pthread_mutex_t mu; pthread_cond_t gone; uint32_t n, pages; uint64_t alone; VsoFd fd[WAP_CONNS]; char on[WAP_CONNS]; int closing;      /* alone: since when nobody is there */
+    const WapServe *o; pthread_mutex_t mu; pthread_cond_t gone; uint32_t n, pages; uint64_t alone; char on[WAP_CONNS]; int closing;      /* alone: since when nobody is there */
     char code[33], secret[65], host[32], origin[48]; uint64_t code_until; WapFolder *folder; uint32_t nfolder;
     pthread_mutex_t wm; WapWork *work; uint64_t works; WapFile *left; char again[65], *door;      /* wm: the list of work; left: files whose page has gone, with mu; again: who shows this gets a new code; door: the file in which it stands, while somebody may need it */
     int host_side; char *hide; uint8_t run[16]; pthread_mutex_t em; struct WapEnd *ends; struct WapConn *conn; WapWaits *waits;      /* host.c; em: ends, conn and waits */
     pthread_mutex_t sm; struct WapServer *server; uint32_t nserver, server_next;      /* far.c: the servers of this person; sm: all of them */
     struct { char state[65], *code, *iss; int no; } away[WAP_CONNS];      /* by slot: what the page of a provider has brought back. no: it said no */
 } Wap;
-typedef struct WapConn { Wap *a; struct WapViews *views; VsoFd fd; uint32_t slot; Wsk w; WapFile *file[WAP_FILES]; uint32_t last;
-    VsoLink *l; pthread_mutex_t lm; int broken, may, prog; struct WapNote *note; char who[72]; const char *root; uint8_t token[16]; struct WapConn *next;      /* host.c: it comes over the network instead of w; lm: who writes there */
+typedef struct WapConn { Wap *a; struct WapViews *views; VsoFd fd; uint32_t slot; const VcolDoorLine *out; int known; WJBuf o; WapFile *file[WAP_FILES]; uint32_t last;      /* out: the way to the page; o: what the thread of this connection writes into */
+   
+    VsoLink *l; pthread_mutex_t lm; int broken, may, prog; struct WapNote *note; char who[72]; const char *root; uint8_t token[16]; struct WapConn *next;      /* host.c: it comes over the network, by l, instead of out; lm: who writes there. broken: nobody hears it any more */
     struct WapLine *line[WAP_LINES]; uint32_t nline; int cuts, wants, desk_on, desk_busy; pthread_t desk;      /* far.c. cuts: a connection to a server broke; wants: it hears how the servers are; desk: a thread for what takes long */
     int64_t user; int must; VucNow now; uint64_t asked, stayed; VoaFlow flow; int link; uint64_t flow_until; const char *text;      /* user: who has signed in, the same as long as files are open. must: first another password. now: the user as of the last question; asked: when a person did something. flow: a sign-in at a provider that has begun; link: for who is signed in already. text: the permissions of the user of a key (host.c) */
 } WapConn;
 
-/* ---- answers. o: WSK_ROOM free bytes, then one Say */
-static void wap_new(WJBuf *o, uint64_t id) { static const uint8_t z[WSK_ROOM]; o->n = 0; wjb_put(o, z, sizeof z); if (id) pb_num(o, 1, id); }
+/* ---- answers. o: one Say */
+static void wap_new(WJBuf *o, uint64_t id) { o->n = 0; if (id) pb_num(o, 1, id); }
 static int wap_out(WapConn *c, WJBuf *o, int end) {
     if (end) pb_num(o, 2, 1);
-    if (!c->l) return wsk_send(&c->w, 2, o->p, o->n - WSK_ROOM);
+    if (!c->l) return __atomic_load_n(&c->broken, __ATOMIC_ACQUIRE) || vcol_door_say(c->out, o->p, o->n) ? -1 : 0;
     char e[80]; pthread_mutex_lock(&c->lm);
-    if (!c->broken && vso_say(c->l, VSO_M_SAID, 0, o->p + WSK_ROOM, o->n - WSK_ROOM, e, sizeof e)) { c->broken = 1; vso_fd_stop(c->fd); }
+    if (!c->broken && vso_say(c->l, VSO_M_SAID, 0, o->p, o->n, e, sizeof e)) { c->broken = 1; vso_fd_stop(c->fd); }
     const int bad = c->broken; pthread_mutex_unlock(&c->lm); return bad ? -1 : 0;
 }
 static void wap_mute(const Wap *a, char *text) { if (a->hide) vso_hide(text, a->hide); for (uint32_t k = 0; k < a->nfolder; k++) vso_hide(text, a->folder[k].root); }
@@ -366,7 +369,7 @@ static void *wap_lane(void *own) {
         else if (j->kind == 31) wap_node(l, j, &o);
         else if (j->w) wap_work(l, j);
         else wap_page(l, j, &o);
-        if (*f->who && l->change == 1 && j->id) { wap_note_end(f->note, j->id, l->d && l->d->in, l->rows, o.p + WSK_ROOM, o.n > WSK_ROOM ? o.n - WSK_ROOM : 0); wap_end_is(f, j->id, &o, l->d && l->d->in, l->rows); }
+        if (*f->who && l->change == 1 && j->id) { wap_note_end(f->note, j->id, l->d && l->d->in, l->rows, o.p, o.n); wap_end_is(f, j->id, &o, l->d && l->d->in, l->rows); }
         if (o.cap > 1u << 20) { free(o.p); memset(&o, 0, sizeof o); }
         const int was = j->w && !j->off;                              /* here off says: not counted */
         OPENSSL_cleanse(j->p, (size_t)j->n); free(j->p); free(j);                   /* a password may stand in it */
@@ -759,10 +762,14 @@ static int wap_autosave(WapConn *c, WapFile *f, PbIn r, WJBuf *out, char *err, s
 }
 /* 0: go on */
 static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
-    PbIn r = pb_in(q->p, q->n); uint64_t id = 0; uint32_t kind = 0; const uint8_t *p = NULL; uint64_t n = 0; char err[600] = ""; int rc = VU_OK, quiet = 0;
+    uint64_t id = 0; uint32_t kind = 0; const uint8_t *p = NULL; uint64_t n = 0; char err[600] = "", why[200]; int rc = VU_OK, quiet = 0;
+    const int seen = vcol_safe_wire_ask(q->p, q->n, c->l ? 2 : *known, &id, why, sizeof why);      /* before anything here reads it */
+    if (seen < 0) return -1;
+    if (seen) { rc = seen == 2 ? vu_fail(err, sizeof err, VU_E_UNSUPPORTED, "%s", why) : vu_fail(err, sizeof err, VU_E_ARG, "a broken question: %s", why); return wap_fail(c, o, id, rc, err); }
+    PbIn r = pb_in(q->p, q->n);
     while (pb_next(&r)) { if (r.f == 1 && r.w == 0) id = r.v; else if (r.f == 30 && r.w == 0) quiet = r.v != 0; else if (r.w == 2 && r.f > 1) { kind = r.f; p = r.s; n = r.v; } }
-    if (r.bad || !id || (!*known && kind != 2)) { if (!c->l) wsk_close(&c->w, 1008); return -1; }
-    if (!*known) { *known = wap_hello(c, o, id, pb_in(p, n)); if (!*known) wsk_close(&c->w, 1008); return *known ? 0 : -1; }
+    if (r.bad || !id || (!*known && kind != 2)) return -1;
+    if (!*known) { *known = wap_hello(c, o, id, pb_in(p, n)); return *known ? 0 : -1; }
     if (!quiet) c->asked = sys_mono_ms();                             /* the page did not ask by itself: somebody is there */
     if (kind >= 12 && kind <= 14) { rc = wap_sign(c, o, id, (int)kind, pb_in(p, n), err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }
     if (kind == 15 || kind == 16) { rc = wap_oauth(c, o, id, (int)kind, pb_in(p, n), err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }
@@ -845,68 +852,55 @@ static const WapPage *wap_app(const char *of, size_t *n) {
     *n = 0; return NULL;
 }
 int wap_real(const char *of) { size_t n; return of ? wap_app(of, &n) != NULL : WAP_REAL; }
-static void wap_http(VsoFd fd, const Wap *a, int code, const char *type, const void *body, size_t n, int gz) {
-    char h[1200];
-    const int m = snprintf(h, sizeof h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n%sContent-Length: %llu\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
-        "Referrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nCross-Origin-Opener-Policy: same-origin\r\n"
-        "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src blob:; font-src 'self'; connect-src ws://%s; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n",
-        code, code == 200 ? "OK" : code == 403 ? "Forbidden" : code == 404 ? "Not Found" : "Bad Request", type, gz ? "Content-Encoding: gzip\r\n" : "", (unsigned long long)n, a->host);
-    if (!vso_tcp_write(fd, h, (size_t)m, 5000)) (void)vso_tcp_write(fd, body, n, 5000);
-}
-static void wap_no(VsoFd fd, const Wap *a, int code, const char *why) { wap_http(fd, a, code, "text/plain; charset=utf-8", why, strlen(why), 0); }
-static void wap_talk(WapConn *c) {
-    Wap *a = c->a; WskAsk q; int known = 0;
-    if (wsk_hear_head(c->fd, &q, sys_mono_ms() + 10000)) { wap_no(c->fd, a, 400, "no request\n"); return; }
-    if (strcmp(q.host, a->host)) { wap_no(c->fd, a, 403, "not under this name\n"); return; }
-    if (strcmp(q.method, "GET")) { wap_no(c->fd, a, 400, "only GET\n"); return; }
-    if (!strncmp(q.path, "/again/", 7) && !*q.origin) {               /* vcol app was started once more: a new code for the page that it opens */
-        char code[33]; pthread_mutex_lock(&a->mu); const int ok = a->door && wap_same(a->again, (const uint8_t *)q.path + 7, strlen(q.path + 7));
+static int wap_text_page(VcolDoorPage *o, int code, const char *text) { o->kind = "text/plain; charset=utf-8"; snprintf(o->text, sizeof o->text, "%s", text); return code; }
+
+/* ---- what is behind the door (door.h) */
+static int wap_get(void *ctx, const char *path, int origin, VcolDoorPage *o) {
+    Wap *a = (Wap *)ctx;
+    if (!strncmp(path, "/again/", 7) && !origin) {                    /* vcol app was started once more: a new code for the page that it opens */
+        char code[33]; pthread_mutex_lock(&a->mu); const int ok = a->door && wap_same(a->again, (const uint8_t *)path + 7, strlen(path + 7));
         if (ok) { wap_hex(a->code, 16); a->code_until = *a->code ? sys_mono_ms() + 30000 : 0; }
         memcpy(code, a->code, sizeof code); pthread_mutex_unlock(&a->mu);
-        if (ok && *code) wap_http(c->fd, a, 200, "text/plain; charset=utf-8", code, strlen(code), 0); else wap_no(c->fd, a, 403, "no\n");
-        return;
+        return ok && *code ? wap_text_page(o, 200, code) : wap_text_page(o, 403, "no\n");
     }
-    if (!strncmp(q.path, "/oauth?", 7)) {
-        const int ok = wap_came_back(a, q.path + 7); OPENSSL_cleanse(q.path, sizeof q.path);
-        if (ok) wap_http(c->fd, a, 200, "text/html; charset=utf-8", wap_back, sizeof wap_back - 1, 0); else wap_no(c->fd, a, 404, "nobody waits for this here\n");
-        return;
+    if (!strncmp(path, "/oauth?", 7)) {
+        if (!wap_came_back(a, path + 7)) return wap_text_page(o, 404, "nobody waits for this here\n");
+        o->kind = "text/html; charset=utf-8"; o->body = (const uint8_t *)wap_back; o->n = sizeof wap_back - 1; return 200;
     }
-    if (strcmp(q.path, "/ws")) {
-        size_t n; const WapPage *own = wap_app(a->o->of, &n); for (size_t k = 0; k < n; k++) if (!strcmp(q.path, own[k].path)) { const WapPage *p = &own[k]; wap_http(c->fd, a, 200, p->type, p->p, p->n, p->gz); return; }
-        wap_no(c->fd, a, 404, "nothing here\n");
-        return;
-    }
-    if (strcmp(q.origin, a->origin)) { wap_no(c->fd, a, 403, "not from this page\n"); return; }
-    if (wsk_begin(&c->w, c->fd, &q, "vcol-app-1")) { wap_no(c->fd, a, 400, "no WebSocket\n"); return; }
-    WJBuf in = {NULL, 0, 0}, o = {NULL, 0, 0}; const uint64_t late = sys_mono_ms() + 10000;
-    while (!__atomic_load_n(&a->closing, __ATOMIC_RELAXED)) {
-        const int64_t k = wsk_message(&c->w, &in, known ? WAP_ASK : 4096, known ? sys_mono_ms() + 30000 : late);
-        if (known && (k > 0 || k == VSO_AGAIN)) wap_stay(c, &o);
-        if (k == VSO_AGAIN && known) { if (sys_mono_ms() - c->w.heard > 90000 || wsk_ping(&c->w)) break; continue; }      /* a browser answers a ping by itself */
-        if (k <= 0) break;
-        const int was = known;
-        if (wap_ask(c, &in, &o, &known)) break;
-        if (!was && known) { pthread_mutex_lock(&a->mu); a->pages++; pthread_mutex_unlock(&a->mu); }
-        if (in.p) OPENSSL_cleanse(in.p, (size_t)in.n);
-        in.n = 0;
-        if (in.cap > 1u << 20) { free(in.p); memset(&in, 0, sizeof in); }
-    }
-    pthread_mutex_lock(&c->w.w); c->w.gone = 1; pthread_mutex_unlock(&c->w.w);      /* nobody writes there any more */
-    wap_leave(c, 1);
-    if (known) { pthread_mutex_lock(&a->mu); if (!--a->pages) a->alone = sys_mono_ms(); pthread_mutex_unlock(&a->mu); }
-    if (in.p) OPENSSL_cleanse(in.p, (size_t)in.n);
-    wsk_end(&c->w); free(in.p); free(o.p);
+    size_t n; const WapPage *own = wap_app(a->o->of, &n);
+    for (size_t k = 0; k < n; k++) if (!strcmp(path, own[k].path)) { o->kind = own[k].type; o->body = own[k].p; o->n = own[k].n; o->gzip = own[k].gz; return 200; }
+    return wap_text_page(o, 404, "nothing here\n");
 }
-static void *wap_thread(void *own) {
-    WapConn *c = (WapConn *)own; Wap *a = c->a;
-    wap_talk(c);
-    OPENSSL_thread_stop();                                           /* what it keeps for this thread: once the last one has said that it is gone, the program may end */
+static void *wap_come(void *ctx, const VcolDoorLine *line) {
+    Wap *a = (Wap *)ctx; WapConn *c = (WapConn *)calloc(1, sizeof *c); if (!c) return NULL;
     pthread_mutex_lock(&a->mu);
-    a->on[c->slot] = 0; vso_fd_stop(c->fd); vso_fd_close(c->fd); a->n--;
+    const int ok = a->n < WAP_CONNS && !a->closing;
+    if (ok) { while (a->on[c->slot]) c->slot++; a->on[c->slot] = 1; a->n++; }
+    pthread_mutex_unlock(&a->mu);
+    if (!ok) { free(c); return NULL; }
+    c->a = a; c->fd = VSO_NOFD; c->out = line; return c;
+}
+static void wap_waited(void *guest) { WapConn *c = (WapConn *)guest; if (c->known) wap_stay(c, &c->o); }
+static int wap_asked(void *guest, uint8_t *p, uint64_t n) {
+    WapConn *c = (WapConn *)guest; Wap *a = c->a; const WJBuf in = {p, n, n}; const int was = c->known;
+    wap_waited(c);
+    const int bad = wap_ask(c, &in, &c->o, &c->known);
+    if (!was && c->known) { pthread_mutex_lock(&a->mu); a->pages++; pthread_mutex_unlock(&a->mu); }
+    OPENSSL_cleanse(p, (size_t)n);
+    return bad ? 1008 : 0;
+}
+static void wap_gone(void *guest) {
+    WapConn *c = (WapConn *)guest; Wap *a = c->a;
+    __atomic_store_n(&c->broken, 1, __ATOMIC_RELEASE);                /* nobody writes there any more */
+    wap_leave(c, 1);
+    free(c->o.p);
+    OPENSSL_thread_stop();                                            /* what it keeps for this thread: once the last one has said that it is gone, the program may end */
+    pthread_mutex_lock(&a->mu);
+    if (c->known && !--a->pages) a->alone = sys_mono_ms();
+    a->on[c->slot] = 0; a->n--;
     pthread_cond_signal(&a->gone);
     pthread_mutex_unlock(&a->mu);
     free(c);
-    return NULL;
 }
 /* A service that still has work, or an end that nobody has heard, can be found again by the same person: vcol app for the same folders opens a page of that one. The file lies in a folder that only
  * this account can read, and only as long as no page is there */
@@ -983,33 +977,22 @@ int wap_serve(const WapServe *o, char *err, size_t errlen) {
         const uint32_t idle = o->idle_ms ? o->idle_ms : 30000;
         a.alone = sys_mono_ms(); a.code_until = a.alone + 30000;
         uint64_t saw = a.alone;
-        o->ready(o->ctx, at);
-        while (!__atomic_load_n(o->stop, __ATOMIC_RELAXED)) {
-            VsoPoll p; char who[80]; memset(&p, 0, sizeof p); p.fd = l[0]; p.events = POLLIN;
-            const int r = vso_poll(&p, 1, 1000);
+        const VcolDoorHouse house = {&a, wap_get, wap_come, wap_asked, wap_waited, wap_gone}; char why[200] = "";
+        VcolDoor *door = vcol_door_open((int64_t)l[0], a.host, WAP_ASK, &house, why, sizeof why);
+        if (door) o->ready(o->ctx, at); else rc = vu_fail(err, errlen, VU_E_IO, "%s: %s", a.host, why);
+        while (door && !__atomic_load_n(o->stop, __ATOMIC_RELAXED)) {
+            for (int k = 0; k < 10 && !__atomic_load_n(o->stop, __ATOMIC_RELAXED); k++) v9_sleep_ms(100);
             if (o->users && sys_mono_ms() - saw >= WAP_SEE_MS) { saw = sys_mono_ms(); wap_left_see(&a); }
             const int news = wap_work_any(&a);                       /* work that no page listens to, or an end that nobody has heard: that one is kept for longer */
             pthread_mutex_lock(&a.mu); const uint64_t now = sys_mono_ms(); const int nobody = !a.pages && !a.left && now > a.alone + (uint64_t)idle * (news ? 20 : 1) && now > a.code_until;
             if (news && !a.pages && !a.door) wap_door_open(&a); else if (a.door && (!news || a.pages)) wap_door_shut(&a);
             pthread_mutex_unlock(&a.mu);
             if (nobody) break;
-            if (r <= 0) continue;
-            const VsoFd fd = vso_tcp_accept(l[0], who);
-            if (fd == VSO_NOFD) { if (!vso_again()) v9_sleep_ms(50); continue; }
-            WapConn *c = (WapConn *)calloc(1, sizeof *c); pthread_t t; int ok = 0;
-            pthread_mutex_lock(&a.mu);
-            if (c && a.n < WAP_CONNS) {
-                while (a.on[c->slot]) c->slot++;
-                c->a = &a; c->fd = fd;
-                if (!pthread_create(&t, NULL, wap_thread, c)) { pthread_detach(t); a.on[c->slot] = 1; a.fd[c->slot] = fd; a.n++; ok = 1; }
-            }
-            pthread_mutex_unlock(&a.mu);
-            if (!ok) { free(c); vso_fd_close(fd); }
         }
         __atomic_store_n(&a.closing, 1, __ATOMIC_RELAXED);
-        vso_fd_close(l[0]);
+        pthread_mutex_lock(&a.mu); wap_left_stop(&a); pthread_mutex_unlock(&a.mu);
+        vcol_door_close(door);
         pthread_mutex_lock(&a.mu);
-        for (int k = 0; k < WAP_CONNS; k++) if (a.on[k]) vso_fd_stop(a.fd[k]);
         wap_left_stop(&a);
         while (a.n || a.left) pthread_cond_wait(&a.gone, &a.mu);      /* a change that has begun is finished; long work ends */
         wap_door_shut(&a);

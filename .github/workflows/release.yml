@@ -384,6 +384,8 @@ jobs:
           cargo publish -p vcol-safe --allow-dirty --manifest-path vcol/src/backend/_safe/Cargo.toml
           cargo publish -p vcol-addons --allow-dirty --manifest-path vcol/src/backend/_safe/Cargo.toml
           cargo publish -p vcol-safe-fs --allow-dirty --manifest-path vcol/src/backend/_safe/Cargo.toml
+          cargo publish -p vcol-safe-wire --allow-dirty --manifest-path vcol/src/backend/_safe/Cargo.toml
+          cargo publish -p vcol-door --allow-dirty --manifest-path vcol/src/backend/_safe/Cargo.toml
           cargo publish -p vcol-safe-ffi --allow-dirty --manifest-path vcol/src/backend/_safe/Cargo.toml
           cargo publish -p vcol-sys --allow-dirty
           cargo publish -p vcol --allow-dirty

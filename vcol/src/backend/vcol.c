@@ -206,7 +206,6 @@ static int nested_right(const uint8_t *p, uint64_t n, char *err, size_t errlen);
 #include "utils/socks/protocol.c"                    /* messages, and files sent as pieces */
 #include "utils/socks/server.c"
 #include "utils/socks/client.c"
-#include "utils/socks/ws.c"                          /* a WebSocket, for pages in a browser */
 #include "utils/socks/pb.c"                          /* results as Protocol Buffers */
 #include "utils/users/oauth.c"                       /* signing in at a provider, for vcol app */
 #include "utils/app/app.c"                          /* the local service of the database app (vcol app) */

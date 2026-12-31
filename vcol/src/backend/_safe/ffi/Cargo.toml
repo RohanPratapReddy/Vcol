@@ -21,3 +21,5 @@ flate2 = { version = ">=1.0.25, <1.2", optional = true }
 vcol-safe = { version = "0.1.0", path = "..", default-features = false, features = ["aead"] }
 vcol-addons = { version = "0.1.0", path = "../addons" }                  # decoders that users bring along
 vcol-safe-fs = { version = "0.1.0", path = "../fs" }                     # file systems inside a file
+vcol-safe-wire = { version = "0.1.0", path = "../wire" }                 # messages of pages and other computers
+vcol-door = { version = "0.1.0", path = "../door" }                         # the port, requests and WebSockets of the local service

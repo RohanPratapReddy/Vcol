@@ -218,7 +218,9 @@ static int wap_hear(VsoLink *l, pthread_mutex_t *wm, uint64_t *heard, uint64_t *
         if (r != 1) return vu_fail(err, errlen, VU_E_IO, "the connection broke");
     }
     const int rc = vso_hear(l, m, in, VSO_ANSWER_MOST, 45000, NULL, err, errlen);
-    *heard = sys_mono_ms(); return rc > 0 ? vu_fail(err, errlen, VU_E_IO, "the connection broke") : rc ? rc : 1;
+    *heard = sys_mono_ms(); char why[200];
+    if (!rc && m->kind == VSO_M_SAID && vcol_safe_wire_say(in->p, in->n, why, sizeof why)) return vu_fail(err, errlen, VU_E_IO, "the server sent a broken answer: %s", why);
+    return rc > 0 ? vu_fail(err, errlen, VU_E_IO, "the connection broke") : rc ? rc : 1;
 }
 static void wap_ask_new(WJBuf *o, uint64_t id) { o->n = 0; pb_num(o, 1, id); }
 
@@ -279,7 +281,7 @@ static void wap_line_became(WapLine *n, uint64_t id, PbIn r, WJBuf *o) {      /*
     pthread_mutex_unlock(&n->mu);
     if (!x) { free(known); return; }
     if (state == 1) { v9_sleep_ms(200); (void)wap_line_ended(n, x); free(known); return; }
-    if (state == 2 && p && !rows) { static const uint8_t z[WSK_ROOM]; o->n = 0; wjb_put(o, z, sizeof z); wjb_put(o, p, m); (void)wap_out(n->c, o, 0); }      /* it is the answer, late */
+    if (state == 2 && p && !rows) { o->n = 0; wjb_put(o, p, m); (void)wap_out(n->c, o, 0); }      /* it is the answer, late */
     else if (state == 2) (void)wap_cut(n->c, o, id, 1, "The connection to the server broke. It was done, only its answer is lost");
     else if (state >= 4) { snprintf(t, sizeof t, "The server was started anew while this was on its way. %s", known ? known : "Whether it was done is not known: look before you do it again"); (void)wap_cut(n->c, o, id, 1, t); }
     else (void)wap_cut(n->c, o, id, 2, "The connection to the server broke before this was done");
@@ -297,7 +299,7 @@ static void wap_line_heard(WapLine *n, const WJBuf *in, WJBuf *o) {   /* one Say
         pthread_mutex_unlock(&n->mu);
         if (!x) return;                                               /* nobody waits for it */
     }
-    static const uint8_t z[WSK_ROOM]; o->n = 0; wjb_put(o, z, sizeof z); wjb_put(o, in->p, in->n); (void)wap_out(n->c, o, 0);
+    o->n = 0; wjb_put(o, in->p, in->n); (void)wap_out(n->c, o, 0);
     if (x && (end || fail)) { if (fail && x->opens) __atomic_store_n(&x->opens->dead, 1, __ATOMIC_RELEASE); wap_on_free(x); }
     if (o->cap > 4u << 20) { free(o->p); memset(o, 0, sizeof *o); }
 }
@@ -479,7 +481,7 @@ static int wap_try(const WapWay *w, WJBuf *out, char *err, size_t errlen) {     
     uint8_t token[16]; WapThere there; VsoLink *l; VsoMsg m; WJBuf in = {NULL, 0, 0}, q = {NULL, 0, 0}; uint64_t files = 0;
     int rc = v9_random_bytes(token, 16) ? vu_fail(err, errlen, VU_E_OTHER, "no random numbers") : wap_dial(w, token, &l, &there, err, errlen); if (rc) return rc;
     wap_ask_new(&q, 1); pb_shut(&q, pb_open(&q, 3));
-    if (!(rc = vso_say(l, VSO_M_APP, 0, q.p, q.n, err, errlen)) && !(rc = vso_hear(l, &m, &in, VSO_ANSWER_MOST, 15000, NULL, err, errlen)) && m.kind == VSO_M_SAID) {
+    if (!(rc = vso_say(l, VSO_M_APP, 0, q.p, q.n, err, errlen)) && !(rc = vso_hear(l, &m, &in, VSO_ANSWER_MOST, 15000, NULL, err, errlen)) && m.kind == VSO_M_SAID && !vcol_safe_wire_say(in.p, in.n, NULL, 0)) {
         PbIn r = pb_in(in.p, in.n); while (pb_next(&r)) if (r.f == 4 && r.w == 2) { PbIn e = pb_in(r.s, r.v); while (pb_next(&e)) if (e.f == 1 && e.w == 2) { PbIn x = pb_in(e.s, e.v); int dir = 0; while (pb_next(&x)) dir |= x.f == 2 && x.v; files += !dir; } }
     }
     vso_link_close(l); free(in.p); free(q.p); if (rc) return rc > 0 ? vu_fail(err, errlen, VU_E_IO, "the server has ended the connection") : rc;

@@ -1,4 +1,4 @@
-/* app.h: the local service of the database app (`vcol app`). Internal, not installed. Pages in a browser on this computer talk to it over a WebSocket (utils/socks/ws.c) with the messages of app.proto.
+/* app.h: the local service of the database app (`vcol app`). Internal, not installed. Pages in a browser on this computer talk to it over a WebSocket with the messages of app.proto. The port and the WebSocket are in Rust (door.h), and so is the first look at every message (wire.h).
  * It has no logic of its own: questions go to vdb_exec and vdb_do, and nothing is stored.
  *
  * WHO MAY. Only 127.0.0.1. Host and Origin have to be exactly this service, so no other website reaches it, also not by tricks with names. The first page needs the code from the address, which counts once
@@ -14,7 +14,7 @@
  * What came later than users: long work belongs to who began it, and nobody else hears of it. It ends when the rights of that user change. Files that it writes need the right to create at their place (and to drop,
  * when something is there). A copy of a protected database is protected too. Servers are for who has the right users only: the keys to them are those of this account, and no permission here reaches over there.
  *
- * THREADS. One for each page. Each open file has three more, made when they are first needed: one reads, one changes, one does long work, each with a handle of its own, so reading never waits for a change. Long work goes on
+ * THREADS. One waits for all connections (the door), one for each page. Each open file has three more, made when they are first needed: one reads, one changes, one does long work, each with a handle of its own, so reading never waits for a change. Long work goes on
  * when its page has gone, and the service with it; a page that comes back, or vcol app started again for the same folders, finds it. Everybody sleeps when nothing is asked; only a file that is being looked at is asked twice a second whether somebody has changed it. */
 #ifndef VCOL_APP_H
 #define VCOL_APP_H

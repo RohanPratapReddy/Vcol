@@ -27,6 +27,8 @@ Camera files: this product includes DNG technology under license by Adobe System
 | OpenSSL 3 (`libcrypto`) | Apache-2.0 |
 | Rust: `aes-gcm`, `chacha20poly1305`, `sha2`, `hmac`, `hkdf`, `argon2`, `ml-kem`, `ml-dsa`, `zeroize`, `flate2`, `lepton_jpeg` | Apache-2.0, or a choice with MIT |
 | Rust: `ed25519-dalek` | BSD-3-Clause |
+| Rust: `tokio`, `mio`, `bytes` | MIT |
+| Rust: `socket2`, `pin-project-lite`, `libc`, `windows-sys`, `windows-link` | a choice of Apache-2.0 and MIT |
 
 They come from your system or are built along. Ready-built packages may contain them.
 

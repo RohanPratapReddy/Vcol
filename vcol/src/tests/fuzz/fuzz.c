@@ -19,7 +19,7 @@
  *                 FUZZ_LOOKUP_SEEDS=FOLDER ./fuzz_lookup -runs=1
  *   -DFUZZ_CARD   columns for a graphics card, one made of ordinary memory (src/tests/card.h): the same bytes as without it, or the same refusal, and nothing beside the blocks. First
  *                 inputs: card seeds FOLDER
- *   -DFUZZ_WEB    what a page in a browser may send (utils/socks/ws.c, pb.c). First byte: '0' the head of a request, '1' frames, '2' a message
+ *   -DFUZZ_WEB    what a page or another computer may send (utils/app/wire.h, pb.c). First byte: '0' to '2' who, as for vcol_safe_wire_ask; else the reader alone. Requests and frames: _safe/door/tests
  * All but the first three, FUZZ_TREES, FUZZ_WEB and FUZZ_CARD write small files into $TMPDIR (required: a folder in memory).
  * With -DFUZZ_REPLAY as well (any compiler, no libFuzzer) it is a program that replays files: ./replay FILE... */
 #if defined(FUZZ_CARD) || defined(FUZZ_WEB)                                 /* the whole library, before any header of the system */
@@ -561,19 +561,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *p, size_t n) {
     const int what = *p++;
     uint8_t *q = (uint8_t *)malloc(n + 1); if (n) memcpy(q, p, n);      /* a place of its own: one byte too far is seen */
     q = (uint8_t *)realloc(q, n ? n : 1);
-    if (what == '0') {
-        WskAsk a;
-        if (!wsk_parse((const char *)q, n, &a)) for (const char *h = a.host; *h; h++) if (((uint8_t)*h < 32 && *h != '\t') || (uint8_t)*h > 126) abort();
-    } else if (what == '1') {
-        int fd[2]; static Wsk w; WJBuf o = {NULL, 0, 0};
-        if (n > 65536 || socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) { free(q); return 0; }
-        vso_unblock(fd[0]); vso_unblock(fd[1]);
-        memset(&w, 0, sizeof w); w.fd = fd[0]; pthread_mutex_init(&w.w, NULL);
-        if (!vso_tcp_write(fd[1], q, n, 100)) {
-            shutdown(fd[1], SHUT_WR);
-            for (int k = 0; k < 10000; k++) { if (wsk_message(&w, &o, 32768, sys_mono_ms() + 100) != 1) break; if (o.n > 32768) abort(); o.n = 0; }
-        }
-        pthread_mutex_destroy(&w.w); close(fd[0]); close(fd[1]); free(o.p);
+    uint64_t id; char why[200];
+    if (what < '3') {                                                 /* what Rust lets through, the reader in C has to take as well */
+        if (!vcol_safe_wire_ask(q, n, what - '0', &id, why, sizeof why)) { PbIn r = pb_in(q, n); uint64_t seen = 0; while (pb_next(&r)) if (r.f == 1) seen = r.v; if (r.bad || !id || seen != id) abort(); }
+        if (!vcol_safe_wire_say(q, n, why, sizeof why)) { PbIn r = pb_in(q, n); while (pb_next(&r)) {} if (r.bad) abort(); }
     } else {
         PbIn r = pb_in(q, n); VdbCell c;
         while (pb_next(&r)) if (r.w == 2) { PbIn in = pb_in(r.s, r.v); while (pb_next(&in)) {} if (!pb_cell(r.s, r.v, &c) && c.n && c.type >= VDB_T_DECIMAL) for (uint64_t k = 0; k < c.n; k++) *(volatile const char *)&c.p[k]; }

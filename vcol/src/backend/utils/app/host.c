@@ -30,7 +30,7 @@ static void wap_end_is(WapFile *f, uint64_t id, const WJBuf *o, int open, int ro
     WapEnd *e = wap_end_of(a, c->token, c->who, id);
     if (e) {
         e->over = 1; e->open = open; e->rows = rows; e->at = sys_mono_ms();
-        if (o->n > WSK_ROOM && o->n < 65536) { e->n = o->n - WSK_ROOM; e->p = (uint8_t *)edit_xmalloc((size_t)e->n); memcpy(e->p, o->p + WSK_ROOM, (size_t)e->n); }
+        if (o->n && o->n < 65536) { e->n = o->n; e->p = (uint8_t *)edit_xmalloc((size_t)e->n); memcpy(e->p, o->p, (size_t)e->n); }
     }
     pthread_mutex_unlock(&a->em);
 }

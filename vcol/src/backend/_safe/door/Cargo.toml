@@ -1,0 +1,18 @@
+[package]
+name = "vcol-door"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "The door of the local service of Vcol: the port, the requests of a browser and its WebSockets. What is asked goes to the C library"
+
+[lib]
+name = "vcol_door"
+
+[dependencies]
+tokio = { version = "1.53", default-features = false, features = ["rt", "net", "time", "sync", "io-util"] }
+zeroize = "1.9.1"
+
+# tokio brings it along. macOS: writing to a page that has gone would end the program with a signal
+[target.'cfg(target_vendor = "apple")'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }

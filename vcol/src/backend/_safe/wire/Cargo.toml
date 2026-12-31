@@ -1,0 +1,12 @@
+[package]
+name = "vcol-safe-wire"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "The first look at every message that the service of Vcol gets from a page or from another computer. Needs nothing but the standard library"
+
+[lib]
+name = "vcol_safe_wire"
+
+[dependencies]

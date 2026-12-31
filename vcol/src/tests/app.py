@@ -447,6 +447,19 @@ def broken(d):
     m = msg((1, p.no), (LIST, b""))
     p.s.sendall(p.frame(2, m[:1], fin=0) + p.frame(9, b"are you there") + b"".join(p.frame(0, m[k:k + 1], fin=k == len(m) - 1) for k in range(1, len(m))))
     assert p.hear() == (10, b"are you there") and one(p.wait(p.no)[0], 4) is not None
+    p = new()                            # what breaks a rule of app.proto gets its answer, the connection stays, and nothing that stood there is said again
+    for why, kind, body in (("Query.sql: it is there twice", QUERY, msg((2, "SELECT 1"), (2, "SELECT 2"))), ("Query: a field that it does not have", QUERY, msg((2, "SELECT 1"), (77, 1))), ("Login.password: no UTF-8", 12, msg((1, "ann"), (2, b"hush\xff"))),
+                            ("Query.change: neither yes nor no", QUERY, msg((4, 2))), ("List.folder: a number that is too high", LIST, msg((1, 1 << 32))), ("Open.as: only another computer says that", OPEN, msg((2, "x.vcol"), (4, 1))),
+                            ("Ask.ended: only another computer", 28, b""), ("Ask.hello: it was said already", HELLO, msg((1, "x")))):
+        p.no += 1
+        p.got[p.no] = []
+        p.s.sendall(p.frame(2, msg((1, p.no), (kind, body))))
+        said = fails(-1, p.wait, p.no)
+        assert why in said and "hush" not in said, said
+    fails(-14, p.ask, 4000)              # a question that nobody knows
+    assert p.ask(LIST)
+    p.no += 1
+    assert gone(p, p.frame(2, msg((1, p.no), (LIST, b""), (CLOSE, b"")))) == 1008      # two questions in one
     for k in range(250):
         p = new()
         q = msg((1, 9), (r.randrange(2, 13), msg((1, 1), (2, "SELECT 1"), (3, r.randbytes(9)), (4, r.randrange(3)), (5, 5))))

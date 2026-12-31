@@ -14,6 +14,10 @@ use vcol_safe::{boxes, reader, Error, Limits, OpenOptions, PartsFile, Password, 
 pub use vcol_addons::ffi as addons;
 /// The second look at a file system inside a file. fs/check.h declares it for C.
 pub use vcol_safe_fs::ffi as fs;
+/// Messages of pages and other computers: utils/app/wire.h.
+pub use vcol_safe_wire::ffi as wire;
+/// The port and the WebSockets of the local service: utils/app/door.h.
+pub use vcol_door::ffi as door;
 
 /// SHA-256 of the byte `tag`, unless it is negative, and `n` bytes at `p` behind it into 32 bytes at `out`.
 pub type Hasher = unsafe extern "C" fn(tag: c_int, p: *const u8, n: usize, out: *mut u8);
