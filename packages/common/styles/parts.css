@@ -28,7 +28,7 @@
 .note.plain { background: var(--bar); color: var(--ink); }
 .note + *, * + .note { margin-top: 24px; }
 
-.path { display: flex; align-items: center; gap: 10px; min-width: 0; font-size: 16px; line-height: 24px; }
+.path { display: flex; align-items: center; gap: 10px; min-width: 0; font-size: calc(16px * var(--text-size)); line-height: 24px; }
 .path > button { overflow: hidden; color: var(--mut); text-overflow: ellipsis; white-space: nowrap; }
 .path > button:hover { text-decoration: underline; }
 .path > button:last-of-type { color: var(--ink); font-weight: 700; }
@@ -106,13 +106,13 @@ table.plain td.cut { max-width: 0; }
 .big-choice { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; column-gap: 14px; align-items: start; padding: 17px 20px; border: 1px solid var(--line); border-radius: 8px; background: var(--surf); }
 .big-choice:not(:disabled):hover { background: var(--bar); }
 .big-choice > .mut { grid-column: 2 / -1; margin-top: 6px; }
-.big-choice b { font: 700 14px/20px var(--sans); }
+.big-choice b { font: 700 calc(14px * var(--text-size))/20px var(--sans); }
 
 /* ---- the search over everything */
 .shade { position: fixed; z-index: 25; inset: 48px 0 0; background: light-dark(rgb(238 240 242 / 88%), rgb(11 13 15 / 88%)); }
 .find { position: absolute; z-index: 26; top: 36px; bottom: 64px; left: 50%; display: flex; flex-direction: column; width: 780px; max-width: calc(100vw - 40px); border: 2px solid var(--field); border-radius: 10px; background: var(--surf); transform: translateX(-50%); }
 .find-box { display: flex; flex: none; align-items: center; gap: 12px; height: 40px; margin: 20px 20px 14px; padding: 0 12px; border: 1px solid var(--blu); border-radius: 6px; }
-.find-box > input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; font-size: 15px; font-weight: 600; }
+.find-box > input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; font-size: calc(15px * var(--text-size)); font-weight: 600; }
 .find > v-seg { flex: none; margin: 0 20px 6px; }
 .find > .line { flex: none; padding: 12px 20px 16px; }
 .find-list { flex: 1; min-height: 0; overflow: auto; padding: 0 20px 10px; }
@@ -123,7 +123,7 @@ table.plain td.cut { max-width: 0; }
 
 /* ---- the terminal: a grid of characters */
 .term { position: relative; display: flex; flex-direction: column; min-height: 0; background: var(--surf); }
-.term-box { flex: 1; min-width: 0; min-height: 0; overflow: hidden; padding: 6px 12px; outline: none; cursor: text; font: 600 12.5px/20px var(--mono); font-variant-ligatures: none; }
+.term-box { flex: 1; min-width: 0; min-height: 0; overflow: hidden; padding: 6px 12px; outline: none; cursor: text; font: 600 calc(12.5px * var(--code-size))/20px var(--mono); font-variant-ligatures: none; }
 .term-row { height: 20px; white-space: pre; user-select: text; }
 /* ten digits, to measure how wide one is: it has to keep its own width */
 .term-probe { position: absolute; visibility: hidden; white-space: pre; }

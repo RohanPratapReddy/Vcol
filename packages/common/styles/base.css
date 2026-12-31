@@ -1,11 +1,11 @@
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html, body { height: 100%; margin: 0; overflow: hidden; }
-body { background: var(--surf); color: var(--ink); font: 500 13px/18px var(--sans); }
+body { background: var(--surf); color: var(--ink); font: 500 calc(13px * var(--text-size))/18px var(--sans); }
 h1, h2, h3, p, dl, dd, pre, ul { margin: 0; padding: 0; }
-h1 { font: 700 20px/28px var(--sans); }
-h2 { font: 700 14px/20px var(--sans); }
-h3 { font: 600 13px/18px var(--sans); }
+h1 { font: 700 calc(20px * var(--text-size))/28px var(--sans); }
+h2 { font: 700 calc(14px * var(--text-size))/20px var(--sans); }
+h3 { font: 600 calc(13px * var(--text-size))/18px var(--sans); }
 button, input, select, textarea { color: inherit; font: inherit; }
 button { padding: 0; border: 0; background: none; text-align: left; cursor: pointer; }
 button:disabled, [aria-disabled='true'] { color: var(--off); cursor: default; }
@@ -19,10 +19,10 @@ input::placeholder, textarea::placeholder { color: var(--mut); opacity: 1; }
 .blu { color: var(--blu); }
 .teal { color: var(--teal); }
 .pur { color: var(--pur); }
-.num { color: var(--num); font: 600 13px/18px var(--mono); font-variant-ligatures: none; }
-.mono, code { font: 600 13px/18px var(--mono); font-variant-ligatures: none; }
+.num { color: var(--num); font: 600 calc(13px * var(--code-size))/18px var(--mono); font-variant-ligatures: none; }
+.mono, code { font: 600 calc(13px * var(--code-size))/18px var(--mono); font-variant-ligatures: none; }
 .mut { color: var(--mut); }
-.small { color: var(--mut); font-size: 12px; line-height: 18px; }
+.small { color: var(--mut); font-size: calc(12px * var(--text-size)); line-height: 18px; }
 .strong { font-weight: 700; }
 .half { font-weight: 600; }
 .end { margin-left: auto; text-align: right; }
@@ -46,7 +46,7 @@ input::placeholder, textarea::placeholder { color: var(--mut); opacity: 1; }
 
 .field { min-width: 0; height: 32px; padding: 0 10px; border: 1px solid var(--field); border-radius: 6px; background: var(--surf); }
 .field[aria-invalid='true'] { border-color: var(--amb); }
-.field.mono { font: 600 13px/18px var(--mono); }
+.field.mono { font: 600 calc(13px * var(--code-size))/18px var(--mono); }
 textarea.field { height: auto; padding: 8px 10px; line-height: 20px; resize: vertical; }
 .pick { position: relative; display: inline-flex; min-width: 0; }
 .pick select { width: 100%; padding-right: 30px; appearance: none; text-overflow: ellipsis; }

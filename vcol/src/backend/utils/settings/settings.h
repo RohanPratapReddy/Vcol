@@ -41,6 +41,7 @@ int vcol_settings_setup(const char *folder, char **out, char *err, size_t errlen
  * before the file, and what a caller says before both. start: 0 or VU_E_: the file cannot be understood, and then nobody knows what is switched off in it */
 int vcol_settings_start(char *err, size_t errlen);
 int vcol_settings_loaded(void);
+int vcol_settings_fresh(void);                                            /* for programs that stay: reads the file again when it was changed (1). One that is damaged changes nothing */
 const char *vcol_setting(const char *key);                               /* as a text; NULL: the default counts */
 const char *vcol_setting_var(const char *name);                          /* a variable, else what the file says instead of it */
 int64_t vcol_setting_num(const char *key, int64_t none);

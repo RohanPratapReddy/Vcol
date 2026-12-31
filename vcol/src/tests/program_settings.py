@@ -92,11 +92,12 @@ def seconds(p):                                                      # what lies
     try:
         for k in 1, 2, 3: os.write(a, b'INSERT INTO t VALUES (%d);\n' % k)
         until(lambda: size() > 64); until(lambda: size() <= 64)       # what lay in it is in the file now, and nobody asked
+        p.run('sql', 's.vcol', 'INSERT INTO t VALUES (4)'); assert size() <= 64, size()      # a command that ends does not wait for the time, also when somebody else has the file open
         os.write(a, b'\\q\n'); x.wait(30)
     finally:
         if x.poll() is None: x.kill(); x.wait()
         os.close(a)
-    assert '3' in p.run('sql', 's.vcol', 'SELECT count(*) FROM t')
+    assert '4' in p.run('sql', 's.vcol', 'SELECT count(*) FROM t')
 
 def versions(p):
     p.set('versions.keepOldValues', 'true'); p.run('set', 'sales.vcol', 'price=99', '-w', 'id = 1'); assert '1' in p.run('log', 'sales.vcol')
@@ -136,6 +137,8 @@ def service(p):                                                      # what the 
         assert q('set', set={'appearance.theme': 'dark', 'terminal.mouse': False, 'appearance.ownColors': {'command': '#7a3ff2'}})['changed'] == 3 and '"dark"' in p.text() and p.run('settings', 'get', 'terminal.mouse') == 'false\n'
         q('set', set={'appearance.theme': None}); assert p.run('settings', 'get', 'appearance.theme') == 'system\n' and {x['key'] for x in q('show', only='appearance')['settings']} < set(l)
         for w in {'permissions.confirm': 'never'}, {'utilities.git': True}, {'log.level': 'off'}, {'appearance.theme': 'pink'}, {}: refused(q, 'set', set=w)
+        p.set('appearance.theme', 'light', 'utilities.git', 'false'); assert {x['key']: x['value'] for x in q('show')['settings']}['appearance.theme'] == 'light'      # changed outside, while the service runs
+        good = p.text(); p.put('{"appearance.theme": '); assert {x['key']: x['value'] for x in q('show')['settings']}['appearance.theme'] == 'light'; p.put(good)      # half written: what was read before counts
         s.end()
     finally:
         if old is None: del os.environ['VCOL_CONFIG_DIR']

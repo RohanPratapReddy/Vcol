@@ -1030,12 +1030,13 @@ int wap_serve(const WapServe *o, char *err, size_t errlen) {
         wap_ready(&a);
         const uint32_t idle = o->idle_ms ? o->idle_ms : 30000;
         a.alone = sys_mono_ms(); a.code_until = a.alone + 30000;
-        uint64_t saw = a.alone;
+        uint64_t saw = a.alone; (void)vcol_settings_fresh();
         const VcolDoorHouse house = {&a, wap_get, wap_come, wap_asked, wap_waited, wap_gone}; char why[200] = "";
         VcolDoor *door = vcol_door_open((int64_t)l[0], a.host, WAP_ASK, &house, why, sizeof why);
         if (door) o->ready(o->ctx, at); else rc = vu_fail(err, errlen, VU_E_IO, "%s: %s", a.host, why);
         while (door && !__atomic_load_n(o->stop, __ATOMIC_RELAXED)) {
             for (int k = 0; k < 10 && !__atomic_load_n(o->stop, __ATOMIC_RELAXED); k++) v9_sleep_ms(100);
+            (void)vcol_settings_fresh();                             /* somebody has changed settings.json: from now on it is so */
             if (o->users && sys_mono_ms() - saw >= WAP_SEE_MS) { saw = sys_mono_ms(); wap_left_see(&a); }
             const int held = wap_mounted(&a), news = wap_work_any(&a);                       /* work that no page listens to, or an end that nobody has heard: that one is kept for longer */
             pthread_mutex_lock(&a.mu); const uint64_t now = sys_mono_ms(); const int nobody = !held && !a.pages && !a.left && now > a.alone + (uint64_t)idle * (news ? 20 : 1) && now > a.code_until;

@@ -13,6 +13,7 @@ import { CodeTab } from '../../database/src/app/state/code-tab';
 import { Exports } from '../../database/src/app/state/exports';
 import type { OpenFile } from '../../database/src/app/state/files';
 import { Imports } from '../../database/src/app/state/imports';
+import { sameLooks } from '../../../packages/common/frame/look';
 import { Prefs } from '../../database/src/app/state/prefs';
 import { Queries } from '../../database/src/app/state/queries';
 import { Rights } from '../../database/src/app/state/rights';
@@ -64,7 +65,18 @@ export class DatabaseUse extends Use {
     this.work.askForFiles = () => void this.choose();
     this.work.showSide = () => this.shell.left.set(true);
     runInInjectionContext(injector, () => {
-      effect(() => this.prefs.theme.set(this.shell.theme()));
+      // one look for all parts of the window; the window keeps it
+      this.prefs.led = true;
+      if (this.shell.fresh) this.shell.dress({ size: this.prefs.size(), code: this.prefs.code(), colours: this.prefs.colours(), own: this.prefs.own() });
+      this.prefs.wear(this.shell.looks());
+      effect(() => {
+        const l = this.shell.looks();
+        untracked(() => sameLooks(l, this.prefs.looks()) || this.prefs.wear(l));
+      });
+      effect(() => {
+        const l = this.prefs.looks();
+        untracked(() => this.shell.dress(l));
+      });
       effect(() => {
         const f = this.work.files.active();
         this.place.set(f ? { folder: f.folder, path: f.path } : null);

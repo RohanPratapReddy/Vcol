@@ -86,7 +86,7 @@ One file with all settings of the program: how it looks, what it logs and for ho
 - A line that is missing, or that says the default, changes nothing.
 - A name that does not exist, or a value that does not fit, is left out, and Vcol says so with the line. In `permissions` and `utilities` the strict side counts then: a part whose value cannot be read is off.
 - A file that is damaged, or that other accounts can write to: only `vcol settings`, `commands`, `help`, `lists`, `setup` and `version` work until it is repaired.
-- The programs `vcol`, `vcol-query`, `vcol-ver` and the service behind `vcol app` read it when they start. A program of your own that uses the library does so only when it calls `vcol_settings_start`.
+- The programs `vcol`, `vcol-query`, `vcol-ver` and the service behind `vcol app` read it when they start; `vcol app` also while it runs, about a second after the file was changed, and its windows follow when you come back to them. A program of your own that uses the library does so only when it calls `vcol_settings_start`.
 - It is a comfort and a guard against mistakes, not a lock: whoever can write the file can change it.
 - Never in it: passwords, keys and tokens, users, approvals, and which programs may start.
 
@@ -133,7 +133,7 @@ One file with all settings of the program: how it looks, what it logs and for ho
 | `history.maxEntries` | `65536` | Of a new history; 0: any number |
 | `database.checkpointMb` | `4` | What waits in FILE.wal goes into the file when it is so large. Larger: commits get slower |
 | `database.checkpointCommits` | `1000` | .. or after so many commits |
-| `database.checkpointSeconds` | `0` | .. or after so long, while a program has the file open; 0: only by size and number |
+| `database.checkpointSeconds` | `0` | .. or after so long; 0: only by size and number. A command that ends does it at once |
 | `database.durability` | `"full"` | normal: faster with a WAL, but a power cut may take the last commits [full \| normal] |
 | `database.waitSeconds` | `10` | So long a change waits for others that write |
 | `database.idleSeconds` | `0` | Old values leave the file when nobody wrote for so long; 0: 2 seconds, and more for a large file |

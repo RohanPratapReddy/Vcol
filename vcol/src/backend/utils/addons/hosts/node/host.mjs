@@ -1,6 +1,6 @@
 // host.mjs: the host for libraries in JavaScript and TypeScript (.dmp/design/addon-libraries.md). `vcol addon attach NAME --node DIR` lays it beside a copy of the library and
 // functions.json, and registers the folder as an add-on; Vcol starts it behind its locks. It speaks the messages of addon-functions.md section 6, like vcol_addon.py.
-// JavaScript says no types: they come from the words of the user, or from simple lines of a .d.ts file: export function f(a: number, b: string): number;
+// JavaScript says no types: they come from the words of the user, or from simple lines of a .d.ts or .ts file: export function f(a: number, b: string): number;
 // Anything more complicated needs a word. Vcol never guesses.
 import { readFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -26,13 +26,13 @@ function parseType(s) {
 const TS = { number: 'number', string: 'text', boolean: 'yesno', bigint: 'whole', Date: 'time', Uint8Array: 'bytes', 'number[]': 'list of number', Float64Array: 'list of number' };
 function fromDts(text) {                                            // name -> {in: [[name, type, optional]], out}
   const out = new Map();
-  const re = /export\s+(?:declare\s+)?function\s+([A-Za-z_]\w*)\s*\(([^()]*)\)\s*:\s*(?:Promise<\s*)?([\w\[\]]+)\s*>?\s*;/g;
+  const re = /export\s+(?:declare\s+)?function\s+([A-Za-z_]\w*)\s*\(([^()]*)\)\s*:\s*(?:Promise<\s*)?([\w\[\]]+)\s*>?\s*[;{]/g;      // in a .ts file the body follows
   for (const m of text.matchAll(re)) {
     const ins = []; let ok = true;
     for (const p of m[2].split(',').map((x) => x.trim()).filter(Boolean)) {
-      const q = /^([A-Za-z_]\w*)(\?)?\s*:\s*([\w\[\]]+)$/.exec(p);
+      const q = /^([A-Za-z_]\w*)(\?)?\s*:\s*([\w\[\]]+)(\s*=[^]*)?$/.exec(p);      // "= 0.2": may be left out, and the library says what counts then
       if (!q || !TS[q[3]]) { ok = false; break; }
-      ins.push([q[1], TS[q[3]], q[2] ? 'null' : null]);
+      ins.push([q[1], TS[q[3]], q[2] || q[4] ? 'null' : null]);
     }
     if (ok && TS[m[3]]) out.set(m[1], { in: ins, out: TS[m[3]] });
   }
@@ -134,13 +134,14 @@ async function find(cfg) {
     const file = join(HERE, 'lib', m); let mod;
     try { mod = await import(pathToFileURL(file).href); } catch (e) { never.push({ call: m, why: `it cannot be loaded: ${String(e.message || e).slice(0, 160)}` }); continue; }
     const dts = [file.replace(/\.(m?[jt]s)$/, '.d.ts'), file.replace(/\.(m?js)$/, '.d.mts')].find((p) => existsSync(p));
-    const types = file.endsWith('.ts') ? fromDts(readFileSync(file, 'utf8').replace(/\{[^]*?\n\}/g, ';')) : dts ? fromDts(readFileSync(dts, 'utf8')) : new Map();
+    const types = file.endsWith('.ts') ? fromDts(readFileSync(file, 'utf8').replace(/^\s*\/\/.*$|\/\*[^]*?\*\//gm, '')) : dts ? fromDts(readFileSync(dts, 'utf8')) : new Map();
     for (const [n, f] of Object.entries(mod)) {
       if (typeof f !== 'function' || n.startsWith('_') || /^class\s/.test(Function.prototype.toString.call(f))) continue;
       const call = `${m}.${n}`; seen.add(call);
       const w = words.get(call), t = types.get(n);
       try {
         if (w) { if (w.on === false) continue; fns.push({ name: (w.name || n).toUpperCase(), call: f, inputs: (w.in || []).map((i) => ({ name: i.name, t: parseType(i.type), def: i.default === undefined || i.default === null ? null : typeof i.default === 'string' ? i.default : JSON.stringify(i.default), rep: !!i.repeated })), out: parseType(w.out), kind: KIND[w.kind || 'row'], same: !!w.same, about: '' }); ready.push({ call, name: (w.name || n).toUpperCase(), from: 'word' }); }
+        else if (t && t.in.some(([, b]) => b.startsWith('list '))) word.push({ call, why: 'it takes a list: a word says whether that is a whole column ("kind": "all" or "list")' });
         else if (t) { fns.push({ name: n.toUpperCase(), call: f, inputs: t.in.map(([a, b, d]) => ({ name: a, t: parseType(b), def: d, rep: false })), out: parseType(t.out), kind: 1, same: false, about: '' }); ready.push({ call, name: n.toUpperCase(), from: 'types' }); }
         else word.push({ call, why: `JavaScript says no types: give them, or a .d.ts beside it (${f.length} inputs)` });
       } catch (e) { word.push({ call, why: `the word for it is wrong: ${e.message}` }); }

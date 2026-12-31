@@ -654,6 +654,11 @@ export class Connection {
     return json ? (parse(json) as R) : null;
   }
 
+  /** Settings of the program that a page may see or change: {do: 'show'} or {do: 'set'} (backend/utils/app/use/tool.c). */
+  settings(ask: object): Promise<unknown> {
+    return this.long(ASK.USE, new PbWriter().text(1, 'settings').uint(2, 0).text(3, '').text(4, JSON.stringify(ask)), {});
+  }
+
   /** Long work that began in a page, or a connection, that is gone. */
   async jobs(): Promise<readonly Left[]> {
     let left: readonly Left[] = [];

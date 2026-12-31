@@ -212,6 +212,26 @@ int vcol_settings_start(char *err, size_t errlen) {
     free(dir); free(own); if (rc) return rc;
     __atomic_store_n(&vst_now, b, __ATOMIC_RELEASE); sys_settings_from(vst_ask); return VU_OK;
 }
+/* A program that stays, such as the service: is the file another one than when it was looked at last? Then it is read again. One that cannot be understood, half written perhaps, changes nothing:
+ * what was read before still counts, and it is looked at again when it is another one once more. -> 1: it was read again */
+int vcol_settings_fresh(void) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static V9Stat was; static int began;
+    char *dir, *own, e[1200]; V9Stat st; int is = 0; memset(&st, 0, sizeof st);
+    if (!vcol_settings_loaded()) return 0;
+    vst_two(&dir, &own); char *f = vu_path(dir, "settings.json"); if (v9_stat(f, &st)) memset(&st, 0, sizeof st);
+    free(f); free(dir); free(own);
+#if defined(_WIN32)
+    const long ns = 0, before = 0;
+#elif defined(__APPLE__)
+    const long ns = st.st_mtimespec.tv_nsec, before = was.st_mtimespec.tv_nsec;
+#else
+    const long ns = st.st_mtim.tv_nsec, before = was.st_mtim.tv_nsec;
+#endif
+    pthread_mutex_lock(&mu);
+    if (!began || st.st_mtime != was.st_mtime || ns != before || st.st_size != was.st_size || st.st_ino != was.st_ino) { was = st; is = began; began = 1; }
+    pthread_mutex_unlock(&mu);
+    return is && !vcol_settings_start(e, sizeof e);
+}
 int vcol_settings_loaded(void) { return __atomic_load_n(&vst_now, __ATOMIC_ACQUIRE) != NULL; }
 int vcol_settings_put(int what, uint32_t n, const char *const *w, int *changed, char *err, size_t errlen) {
     char *dir = NULL; int rc = vst_find(1, &dir, NULL, NULL, err, errlen); *changed = 0;

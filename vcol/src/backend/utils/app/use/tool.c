@@ -105,6 +105,7 @@ static int wt_sign(const WuAsk *q, const char *path, const char *other, WJBuf *o
 /* settings.json: {"do":"show"[,"only"]} -> {"settings":[..],"wrong":[..]} as vcol_settings_show says; {"do":"set","set":{"appearance.theme":"dark", "terminal.mouse":null}}: null is the default -> {"changed"}.
  * A page changes only how things look; what is allowed, kept or logged is changed with vcol settings or in the file. With users the file belongs to the account of the service: only who may manage them changes it */
 static int wu_settings(WuAsk *q, WJBuf *out) {
+    (void)vcol_settings_fresh();
     static const char *const mine[] = {"appearance.", "terminal."}; const int boss = !q->a->o->users || q->manage; int rc = VU_OK;
     if (wu_is(q, "show")) {
         char *only = wu_text(q, "only"), *j = NULL;

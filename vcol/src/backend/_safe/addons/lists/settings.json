@@ -98,7 +98,7 @@
   "database.checkpointMb": 4,
   // .. or after so many commits
   "database.checkpointCommits": 1000,
-  // .. or after so long, while a program has the file open; 0: only by size and number
+  // .. or after so long; 0: only by size and number. A command that ends does it at once
   "database.checkpointSeconds": 0,
   // normal: faster with a WAL, but a power cut may take the last commits [full | normal]
   "database.durability": "full",

@@ -6,7 +6,7 @@ static int c_id(CArgs *a) {
     c_put(&q, new ? "{\"do\":\"new\"" : "{\"do\":\"show\""); c_set_text(&q, "path", c_path(a->pos[new])); c_put(&q, "}");
     const int rc = vcol_identity((const char *)q.p, q.n, &out, err, sizeof err); free(q.p); if (rc) { free(out.p); return c_say(rc, "%s", err); }
     wj_init(&j); const int64_t x = wj_parse(&j, out.p, out.n); c_out_open(&o, c_form(a), 2, cols);
-    for (int k = 0; k < 5; k++) { const int64_t v = c_member(&j, x, key[k]); if (v < 0 || j.node[v].t == WJ_NULL) { if (k == 2) c_note("a file from before there were uids. It gets one when all of it is written anew: vcol compact"); continue; } c_out(&o, CT_TEXT, key[k], strlen(key[k])); c_out_node(&o, &j, v); }
+    for (int k = 0; k < 5; k++) { const int64_t v = c_member(&j, x, key[k]); if (v < 0 || j.node[v].t == WJ_NULL) { if (k == 2) c_note("a file from before there were uids. It gets one when all of it is written anew: vcol fold"); continue; } c_out(&o, CT_TEXT, key[k], strlen(key[k])); c_out_node(&o, &j, v); }
     c_out_close(&o); wj_free(&j); free(out.p); return CX_OK;
 }
 static int c_filelog(CArgs *a) {

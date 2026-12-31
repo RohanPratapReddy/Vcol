@@ -1,14 +1,10 @@
 import { keep, kept } from './keep';
-import { Injectable, effect, signal } from '@angular/core';
+import { Injectable, computed, effect, inject, signal, untracked } from '@angular/core';
+import { CODE, Connection, VcolError } from '../wire/connection';
 import { ACTIONS, ActionId, keyOf, problemOf } from './keys';
-
-export type Theme = 'system' | 'light' | 'dark';
-export const SIZES = ['small', 'normal', 'large', 'largest'] as const;
-export type Size = (typeof SIZES)[number];
-export type Colours = 'standard' | 'blind' | 'own';
-/** The colours of code that a person can choose. */
-export const OWN_COLOURS = [['command', 'Commands'], ['table', 'Tables'], ['number', 'Numbers'], ['text', 'Text'], ['program', 'Programs'], ['variable', 'Variables']] as const;
-export type ColourName = (typeof OWN_COLOURS)[number][0];
+import { Colours, LookKeeper, Looks, OWN_COLOURS, Own, SIZES, Size, Theme, Where, looksOf, showLooks } from './look';
+export { OWN_COLOURS, SIZES } from './look';
+export type { ColourName, Colours, Size, Theme } from './look';
 
 interface Stored {
   readonly theme: Theme;
@@ -20,7 +16,8 @@ interface Stored {
   readonly size: Size;
   readonly code: Size;
   readonly colours: Colours;
-  readonly own: Readonly<Partial<Record<ColourName, string>>>;
+  readonly own: Own;
+  readonly where?: Where;
   /** The results open by themselves when something runs. */
   readonly panels: boolean;
   readonly bars: boolean;
@@ -40,7 +37,8 @@ export const SIDE = { least: 180, most: 520, first: FIRST.width } as const;
  * How the app looks, for this person on this computer.
  *
  * In a cookie, not in localStorage: the service gets a new port each time, and only cookies are shared between ports. Every program on
- * 127.0.0.1 sees it, so nothing about files or data may ever go in here.
+ * 127.0.0.1 sees it, so nothing about files or data may ever go in here. Theme, colours and sizes are kept in settings.json, for all
+ * windows of Vcol (look.ts); here is only the copy for the next start.
  */
 @Injectable({ providedIn: 'root' })
 export class Prefs {
@@ -59,34 +57,47 @@ export class Prefs {
   readonly tell = signal(this.stored.tell);
   readonly tab = signal(this.stored.tab);
   readonly keys = signal(this.stored.keys);
+  readonly looks = computed<Looks>(() => ({ theme: this.theme(), colours: this.colours(), own: this.own(), size: this.size(), code: this.code() }));
+  /** Inside the hub the window around it does this for all its parts. */
+  led = false;
+  private readonly link = inject(Connection);
+  private readonly where = signal<Where>(this.stored.where);
+  private readonly keeper: LookKeeper = new LookKeeper(
+    (ask) => this.link.settings(ask),
+    looksOf({ ...this.stored }),
+    this.stored.where,
+    (l) => this.wear(l),
+    () => this.where.set(this.keeper.where),
+    (e) => e instanceof VcolError && e.code === CODE.LOST,
+  );
   private readonly system = matchMedia('(prefers-color-scheme: dark)');
   private readonly systemDark = signal(this.system.matches);
 
   constructor() {
     this.system.addEventListener('change', (e) => this.systemDark.set(e.matches));
     effect(() => {
-      const theme = this.theme();
-      const root = document.documentElement;
-      if (theme === 'system') delete root.dataset['theme'];
-      else root.dataset['theme'] = theme;
+      if (this.link.ready() && !this.led) untracked(() => void this.keeper.begin());
+    });
+    // it may have been changed in an editor, or by another window, meanwhile
+    addEventListener('focus', () => this.link.ready() && !this.led && void this.keeper.begin());
+    effect(() => {
+      const l = this.looks();
+      document.documentElement.dataset['bars'] = this.bars() ? 'on' : 'off';
+      showLooks(l);
+      if (!this.led) untracked(() => this.keeper.change(l));
     });
     effect(() => {
-      const d = document.documentElement.dataset;
-      d['size'] = this.size();
-      d['code'] = this.code();
-      d['colours'] = this.colours();
-      d['bars'] = this.bars() ? 'on' : 'off';
-      const style = document.documentElement.style;
-      for (const [name] of OWN_COLOURS) {
-        const c = this.colours() === 'own' ? this.own()[name] : undefined;
-        if (c) style.setProperty(`--${name}`, c);
-        else style.removeProperty(`--${name}`);
-      }
-    });
-    effect(() => {
-      const all: Stored = { theme: this.theme(), side: this.side(), width: this.width(), at: this.at(), pin: this.pinMenu(), size: this.size(), code: this.code(), colours: this.colours(), own: this.own(), panels: this.panels(), bars: this.bars(), tell: this.tell(), tab: this.tab(), keys: this.keys() };
+      const all: Stored = { theme: this.theme(), side: this.side(), width: this.width(), at: this.at(), pin: this.pinMenu(), size: this.size(), code: this.code(), colours: this.colours(), own: this.own(), where: this.where(), panels: this.panels(), bars: this.bars(), tell: this.tell(), tab: this.tab(), keys: this.keys() };
       keep(NAME, JSON.stringify(all));
     });
+  }
+
+  wear(l: Looks): void {
+    this.theme.set(l.theme);
+    this.colours.set(l.colours);
+    this.own.set(l.own);
+    this.size.set(l.size);
+    this.code.set(l.code);
   }
 
   dark(): boolean {
@@ -121,15 +132,12 @@ function read(): Stored {
     if (!raw) return FIRST;
     const x = JSON.parse(raw) as Partial<Stored>;
     return {
-      theme: x.theme === 'light' || x.theme === 'dark' ? x.theme : 'system',
+      ...looksOf(x as Readonly<Record<string, unknown>>),
+      where: x.where === 'file' || x.where === 'due' || x.where === 'here' ? x.where : undefined,
       side: x.side !== false,
       width: typeof x.width === 'number' && x.width >= SIDE.least && x.width <= SIDE.most ? x.width : FIRST.width,
       at: x.at === 'right' ? 'right' : 'left',
       pin: x.pin === true,
-      size: SIZES.includes(x.size!) ? x.size! : 'normal',
-      code: SIZES.includes(x.code!) ? x.code! : 'normal',
-      colours: x.colours === 'blind' || x.colours === 'own' ? x.colours : 'standard',
-      own: Object.fromEntries(OWN_COLOURS.flatMap(([n]) => (/^#[0-9a-f]{6}$/.test(x.own?.[n] ?? '') ? [[n, x.own![n]!]] : []))),
       panels: x.panels !== false,
       bars: x.bars === true,
       tell: x.tell === true,

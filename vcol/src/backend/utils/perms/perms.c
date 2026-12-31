@@ -113,7 +113,7 @@ static int id_new(const char *path, char *err, size_t errlen) {
     uint8_t h[HDR_READ], was[VCOL_UID_LEN], d[32]; VcolPerms p; W5Lock l;
     int rc = vfi_is(path) ? vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: it lies in another file", path) : prm_read(path, &p, h, err, errlen);
     if (rc) return rc;
-    if (!vcol_hdr_ident(h)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a file without a uid. It gets one when all of it is written anew (vcol compact)", path);
+    if (!vcol_hdr_ident(h)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a file without a uid. It gets one when all of it is written anew (vcol fold)", path);
     if (vcol_hdr_placed(h)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: %s, and is known there by its uid", path, h[VCOL_OFF_STATE] & VCOL_S_VERSION ? "it is a version" : "a file of a set of partitions");
     if (p.sealed || p.signed_) return vu_fail(err, errlen, VU_E_PERM, "%s: it is %s. Take that off first", path, p.sealed ? "sealed" : "signed");
     { char *sig = vu_join(path, ".sig"); V9Stat st; const int is = !v9_stat(sig, &st); free(sig); if (is) return vu_fail(err, errlen, VU_E_PERM, "%s: it is signed (%s.sig). Take that off first", path, vcf_last(path)); }

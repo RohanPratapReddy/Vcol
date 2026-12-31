@@ -33,8 +33,25 @@
   --s3: light-dark(#d859a8, #df60ae);
   --s4: light-dark(#519c03, #60ac25);
 
+  /* chosen in settings.json, appearance */
+  --text-size: 1;
+  --code-size: 1;
+
   --sans: 'IBM Plex Sans', system-ui, sans-serif;
   --mono: 'Azeret Mono', ui-monospace, monospace;
 }
 :root[data-theme='light'] { color-scheme: light; }
 :root[data-theme='dark'] { color-scheme: dark; }
+:root[data-size='small'] { --text-size: 0.92; }
+:root[data-size='large'] { --text-size: 1.12; }
+:root[data-size='largest'] { --text-size: 1.24; }
+:root[data-code='small'] { --code-size: 0.92; }
+:root[data-code='large'] { --code-size: 1.12; }
+:root[data-code='largest'] { --code-size: 1.24; }
+/* blue and orange in place of green and red; the lightness differs, too */
+:root[data-colours='blind'] {
+  --num: light-dark(#a33c00, #ffab70);
+  --grn: light-dark(#0b4fa8, #86bdff);
+  --grnbg: light-dark(#e3effc, #14283f);
+  --redbg: light-dark(#fdebdc, #3f2410);
+}

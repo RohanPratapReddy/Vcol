@@ -1,7 +1,8 @@
-import { Injectable, Type, computed, inject, signal } from '@angular/core';
+import { Injectable, Type, computed, effect, inject, signal, untracked } from '@angular/core';
 import type { MenuItem } from '../ui/menu';
-import { VcolError, messageOf } from '../wire/connection';
+import { CODE, VcolError, messageOf } from '../wire/connection';
 import { Link, Place } from '../wire/link';
+import { LookKeeper, Looks, Where, looksOf, sameLooks, showLooks } from './look';
 import { Joined, Page, Use } from './use';
 
 export interface Question {
@@ -36,7 +37,10 @@ export interface Job {
 const LOOK = 'vcol-look';
 /** How the window looks. No name of a file is ever in it. */
 interface Look {
+  /** From before settings.json had it: also there when nobody had chosen it. */
   readonly theme?: 'light' | 'dark';
+  readonly looks?: Readonly<Record<string, unknown>>;
+  readonly where?: Where;
   readonly left?: boolean;
   readonly right?: boolean;
 }
@@ -60,7 +64,23 @@ export class Shell {
   readonly joined = signal<Joined | null>(null);
   readonly pages = signal<readonly Page[]>([]);
   readonly now = signal<Page | null>(null);
-  readonly theme = signal<'light' | 'dark'>(this.look.theme ?? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+  private readonly system = matchMedia('(prefers-color-scheme: dark)');
+  private readonly dark = signal(this.system.matches);
+  /** Theme, colours and sizes: the same in all windows of Vcol, and kept in settings.json. */
+  readonly looks = signal<Looks>(looksOf(this.look.looks ?? { theme: this.look.theme === (this.system.matches ? 'dark' : 'light') ? 'system' : this.look.theme }));
+  /** What is seen now, also when the theme is that of the computer. */
+  readonly theme = computed<'light' | 'dark'>(() => {
+    const t = this.looks().theme;
+    return t === 'system' ? (this.dark() ? 'dark' : 'light') : t;
+  });
+  private readonly keeper = new LookKeeper(
+    (ask) => this.link.settings(ask),
+    this.looks(),
+    this.look.where,
+    (l) => this.wear(l),
+    () => this.show(),
+    (e) => e instanceof VcolError && e.code === CODE.LOST,
+  );
   /** Too narrow for three parts side by side: the list and the details lie over the page, one at a time, and only when they are asked for. */
   private readonly slim = matchMedia('(max-width: 900px)');
   readonly narrow = signal(this.slim.matches);
@@ -82,6 +102,12 @@ export class Shell {
 
   constructor() {
     this.show();
+    this.system.addEventListener('change', (e) => this.dark.set(e.matches));
+    effect(() => {
+      if (this.link.ready()) untracked(() => void this.keeper.begin());
+    });
+    // it may have been changed in an editor, or by another window, meanwhile
+    addEventListener('focus', () => this.link.ready() && void this.keeper.begin());
     this.slim.addEventListener('change', (e) => {
       this.narrow.set(e.matches);
       this.left.set(!e.matches && this.wide.left);
@@ -90,14 +116,28 @@ export class Shell {
   }
 
   private show(): void {
-    document.documentElement.dataset['theme'] = this.theme();
+    showLooks(this.looks());
     if (!this.narrow()) this.wide = { left: this.left(), right: this.right() };
-    const v: Look = { theme: this.theme(), ...this.wide };
+    const v: Look = { looks: { ...this.looks() }, where: this.keeper.where, ...this.wide };
     document.cookie = `${LOOK}=${encodeURIComponent(JSON.stringify(v))}; path=/; max-age=31536000; samesite=strict`;
   }
   turnTheme(): void {
-    this.theme.update((t) => (t === 'dark' ? 'light' : 'dark'));
+    this.dress({ theme: this.theme() === 'dark' ? 'light' : 'dark' });
+  }
+  private wear(l: Looks): void {
+    this.looks.set(l);
     this.show();
+  }
+  /** Somebody has chosen how it looks. */
+  dress(v: Partial<Looks>): void {
+    const l = { ...this.looks(), ...v };
+    if (sameLooks(l, this.looks())) return;
+    this.wear(l);
+    this.keeper.change(l);
+  }
+  /** Nothing has been brought together with settings.json yet: what an app kept for itself may still go in. */
+  get fresh(): boolean {
+    return !this.look.where;
   }
   turn(what: 'left' | 'right' | 'below'): void {
     this[what].update((v) => !v);

@@ -1,4 +1,5 @@
 import { Component, Injector, Type, computed, inject, input } from '@angular/core';
+import { ColourName, OWN_COLOURS, SIZES } from '../../../packages/common/frame/look';
 import { Shell } from '../../../packages/common/frame/shell';
 import { LeftGroup, Page, Tool, Use } from '../../../packages/common/frame/use';
 import { Icon } from '../../../packages/common/ui/icon';
@@ -211,7 +212,18 @@ class Others {
   template: `
     <div class="body">
       <div class="head"><h1>Look</h1><span class="mut">for all uses together</span></div>
-      <section class="block"><h2>Colours</h2><v-choice name="Colours" [of]="[['light', 'light'], ['dark', 'dark']]" [value]="shell.theme()" (valueChange)="$event !== shell.theme() && shell.turnTheme()" /></section>
+      <section class="block"><h2>Theme</h2><v-choice name="Theme" [of]="themes" [value]="shell.looks().theme" (valueChange)="shell.dress({ theme: $event })" /></section>
+      <section class="block"><h2>Colours</h2><v-choice name="Colours" [of]="colours" [value]="shell.looks().colours" (valueChange)="shell.dress({ colours: $event })" />
+        @if (shell.looks().colours === 'own') {
+          <div class="ticks">
+            @for (c of names; track c[0]) {
+              <label><input #x type="color" [value]="shell.looks().own[c[0]] ?? '#808080'" (input)="paint(c[0], x.value)" /> {{ c[1] }}</label>
+            }
+          </div>
+        }
+      </section>
+      <section class="block"><h2>Size of the text</h2><v-choice name="Size of the text" [of]="sizes" [value]="shell.looks().size" (valueChange)="shell.dress({ size: $event })" /></section>
+      <section class="block"><h2>Size of code and tables</h2><v-choice name="Size of code and tables" [of]="sizes" [value]="shell.looks().code" (valueChange)="shell.dress({ code: $event })" /></section>
       <section class="block"><h2>Parts of the window</h2><div class="ticks"><v-tick [value]="shell.left()" (valueChange)="shell.turn('left')">list at the left</v-tick><v-tick [value]="shell.right()" (valueChange)="shell.turn('right')">details at the right</v-tick></div></section>
     </div>
   `,
@@ -219,6 +231,13 @@ class Others {
 class LookPage {
   readonly u = input.required<SettingsUse>();
   protected readonly shell = inject(Shell);
+  protected readonly themes = [['system', 'as the computer'], ['light', 'light'], ['dark', 'dark']] as const;
+  protected readonly names = OWN_COLOURS;
+  protected readonly colours = [['standard', 'as delivered'], ['blind', 'blue and orange, not green and red'], ['own', 'own colours for code']] as const;
+  protected readonly sizes = SIZES.map((s) => [s, s] as const);
+  protected paint(name: ColourName, colour: string): void {
+    this.shell.dress({ own: { ...this.shell.looks().own, [name]: colour } });
+  }
 }
 
 const KEYS = [['Find anything, in all files', 'Alt K or Ctrl K'], ['Next page, the page before', 'Ctrl Tab, Ctrl Shift Tab'], ['Close the page', 'Ctrl W'], ['Open what is chosen', 'Enter'], ['Choose more', 'Ctrl click, Shift click'], ['End a choice, close a window', 'Escape']] as const;

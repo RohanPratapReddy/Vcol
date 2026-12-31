@@ -96,7 +96,7 @@ pub const ALL: &[Setting] = &[
 
     s("database.checkpointMb", Number(1, 1024), "4", "", "What waits in FILE.wal goes into the file when it is so large. Larger: commits get slower"),
     s("database.checkpointCommits", Number(1, 1_000_000), "1000", "", ".. or after so many commits"),
-    s("database.checkpointSeconds", Number(0, 31_536_000), "0", "", ".. or after so long, while a program has the file open; 0: only by size and number"),
+    s("database.checkpointSeconds", Number(0, 31_536_000), "0", "", ".. or after so long; 0: only by size and number. A command that ends does it at once"),
     s("database.durability", Word(&["full", "normal"]), "\"full\"", "", "normal: faster with a WAL, but a power cut may take the last commits"),
     s("database.waitSeconds", Number(1, 86_400), "10", "", "So long a change waits for others that write"),
     s("database.idleSeconds", Number(0, 86_400), "0", "", "Old values leave the file when nobody wrote for so long; 0: 2 seconds, and more for a large file"),

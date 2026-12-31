@@ -81,7 +81,7 @@ For Python there is a small helper, `sdks/python/vcol_addon.py`: mark functions 
 | Language | Functions found from | Words needed |
 |---|---|---|
 | Python | annotations | where an input or the result has none |
-| JavaScript, TypeScript | a `.d.ts` beside the module (simple lines) | for everything else |
+| JavaScript, TypeScript | a `.d.ts` beside the module, or the `.ts` file itself (simple lines; Node 24 or later) | for everything else, such as lists |
 | Java, Kotlin | public static methods of the jar | for a name with several meanings |
 | Ruby | names only; `tax_rates.rb` needs `module TaxRates` | always |
 | C, C++, Rust | nothing: built from your words with your compiler (`vcol dev on g++`, `on rust`) | always |

@@ -263,6 +263,28 @@ def javascript(h):
     assert "below zero" in r.get("error", ""), r
 
 
+def typescript(h):
+    if not have("node") or int(subprocess.run(["node", "-p", "process.versions.node.split('.')[0]"], capture_output=True, text=True).stdout) < 24:
+        return SKIPPED.append("typescript: no node that reads .ts files (24 or later)")
+    h.write("ts/shop.ts", '''export interface Rate { value: number }
+/** export function never(a: number): number; */
+export function price(net: number, rate: number = 0.5): number { return net * (1 + rate); }
+export function hello(name: string): string {
+  const inner = { a: name };
+  return `hi ${inner.a}`;
+}
+export function all(x: number[]): number { let s = 0; for (const v of x) s += v; return s; }
+''')
+    attach(h, "typescript", h.dir + "/ts")
+    h("addon", "look", "pricing-js", "--json")
+    look = [json.loads(l) for l in h.out.splitlines() if l.strip()]
+    assert {r["call"] for r in look if r["group"] == "ready"} == {"shop.ts.price", "shop.ts.hello"}, look
+    assert any(r["call"] == "shop.ts.all" for r in look), look                    # a list: it is not guessed, and the others work all the same
+    assert h.try_("PRICING.PRICE", "100")["result"] == 150                        # the default of the library
+    assert h.try_("PRICING.PRICE", "100", "0.25")["result"] == 125
+    assert h.try_("PRICING.HELLO", "a")["result"] == "hi a"
+
+
 JAVA = '''
 package tax;
 public final class Rates {
@@ -838,7 +860,7 @@ def office_types(h):
 
 def main():
     tests = [by_hand, in_sql, blanks_and_errors, where_and_limit, wrong_answers, hanging, missing, never_code, formulas,
-             python, javascript, java, cpp, rust, refused_words, no_words_for_c, office_unlinked, office, ffmpeg, python_helper, work_sockets,
+             python, javascript, typescript, java, cpp, rust, refused_words, no_words_for_c, office_unlinked, office, ffmpeg, python_helper, work_sockets,
              python_exact, python_package, words_defaults, lazy_inputs, large_blocks, stored, javascript_exact, java_exact, kotlin, ruby, stand_in, cpp_exact, rust_exact, limits, office_types]
     if sys.argv[3:]:
         tests = [t for t in tests if t.__name__ in sys.argv[3:]]

@@ -3981,6 +3981,7 @@ int vdb_close(Vdb *d, char *err, size_t errlen) {
             if (!rc && (wait || old)) vt_erase(vt_tx, -1);
             rc = vd_leave(d, &l, rc, err, errlen);
         } else if (!alone && wait && !vd_enter(d, 0, &l, e, sizeof e)) { vt_erase(vt_tx, -1); vd_leave(d, &l, VU_OK, e, sizeof e); }      /* what the readers do not need */
+        if (!alone && r->walfd >= 0 && r->wal_txn > r->wal_first && sys_setting_num("database.checkpointSeconds", 0) && !vd_enter(d, 1, &l, e, sizeof e)) { vt_tx->moves = 1; vd_leave(d, &l, VU_OK, e, sizeof e); }      /* others have it open, and this program will not be there when the time is over */
         d->o.wait_ms = was;
         td_drop(d);                                                  /* the steps above are changes as well */
     }
