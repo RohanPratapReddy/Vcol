@@ -1,0 +1,17 @@
+[package]
+name = "vcol-tui"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/RohanPratapReddy/Vcol"
+description = "The terminal interface of vcol"
+
+# no dependencies: the terminal, the keys and JSON are our own code, all work on files is done by the program vcol
+[dependencies]
+
+[profile.release]
+panic = "unwind"          # the terminal is put back in order when something breaks
+strip = true
+
+# a workspace of its own
+[workspace]
