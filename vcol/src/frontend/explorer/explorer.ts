@@ -161,7 +161,7 @@ export class ExplorerUse extends Use {
       void this.look();
     }
   }
-  private async look(): Promise<void> {
+  override async look(): Promise<void> {
     const found: { place: Place; size: number; mtime: number }[] = [];
     for (let f = 0; f < this.link.folders().length; f++) for (const e of (await this.shell.try(() => this.link.list(f, ''))) ?? []) if (!e.folder && e.path.endsWith('.vcol')) found.push({ place: { folder: f, path: e.path }, size: e.size, mtime: e.mtime });
     found.sort((a, b) => b.mtime - a.mtime);

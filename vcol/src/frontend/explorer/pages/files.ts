@@ -121,6 +121,8 @@ export class Files {
     const f = all.filter((i) => i.kind === 'folder').length;
     return [f ? plural(f, 'folder') : '', all.length - f ? plural(all.length - f, 'file') : ''].filter(Boolean).join(', ');
   });
+  /** What it said about the chosen one, so that it goes with it. */
+  private told = '';
   constructor() {
     effect(() => {
       this.items();
@@ -130,8 +132,9 @@ export class Files {
       const c = this.picked();
       const u = this.u();
       u.picked.set(c);
-      if (c.length === 1) u.status.set(c[0]!.kind === 'folder' ? c[0]!.name : `${c[0]!.name}, ${size(c[0]!.size)}`);
+      if (c.length === 1) u.status.set((this.told = c[0]!.kind === 'folder' ? c[0]!.name : `${c[0]!.name}, ${size(c[0]!.size)}`));
       else if (this.closed()) u.status.set(`${u.folder().slice(1)}: you may see the name, not more`);
+      else if (this.told && untracked(u.status) === this.told) u.status.set(`You see what ${u.fs()?.user()} may see`);
     });
   }
   protected up(k: number): void {

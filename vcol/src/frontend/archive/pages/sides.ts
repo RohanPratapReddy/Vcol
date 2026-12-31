@@ -25,7 +25,7 @@ import type { Item } from '../model';
           <p class="small">{{ u().older()?.count() ? count(u().older()!.count()) + ' are kept. Any file can be got from any of them.' : 'None is kept yet.' }}</p>
           <button type="button" class="link" (click)="u().earlier()">Show them</button>
         </section>
-        <section class="part"><p class="small">An archive opens in "Look". Nothing can be changed until you switch at the top right.</p></section>
+        <section class="part" [hidden]="u().change()"><p class="small">An archive opens in "Look". Nothing can be changed until you switch at the top right.</p></section>
       } @else {
         <section class="part"><h3>Who made it?</h3><p class="small">{{ i.sealed_by ? 'The seal names a key. Whose key it is, you have to know.' : 'Nobody sealed it. Whether it is whole can be tested, but not who sent it.' }}</p></section>
       }

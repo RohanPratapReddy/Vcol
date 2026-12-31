@@ -126,6 +126,8 @@ export class Contents {
     const f = all.filter((i) => i.folder).length;
     return `${plural(f, 'folder')}, ${plural(all.length - f, 'file')}`;
   });
+  /** What it said about the chosen one, so that it goes with it. */
+  private told = '';
   constructor() {
     effect(() => {
       this.items();
@@ -135,7 +137,8 @@ export class Contents {
       const c = this.picked();
       const u = this.u();
       u.picked.set(c);
-      if (c.length === 1) u.status.set(`${c[0]!.name}, ${size(c[0]!.size)}`);
+      if (c.length === 1) u.status.set((this.told = `${c[0]!.name}, ${size(c[0]!.size)}`));
+      else if (this.told && untracked(u.status) === this.told) u.status.set(`${plural(u.archive()!.total().files, 'file')} packed in ${size(u.archive()!.info()!.size)}`);
     });
   }
   protected up(k: number): void {

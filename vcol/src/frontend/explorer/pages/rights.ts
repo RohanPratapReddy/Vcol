@@ -86,7 +86,7 @@ export class Rights {
       return { e: e as Entry, rules: [...(own as readonly RuleRow[]).filter((r) => r.reach !== 'below' || (e as Entry).kind === 'folder'), ...(higher as readonly (readonly RuleRow[])[]).flat().filter((r) => r.reach !== 'this')] };
     },
   });
-  protected readonly was = computed(() => this.all.value()?.e.perm ?? 0);
+  protected readonly was = computed(() => (this.all.value()?.e.perm ?? 0) % 0o10000);
   protected readonly perm = linkedSignal(() => this.was());
   private readonly e = computed(() => this.all.value()?.e);
   protected readonly names = computed(() => rightsOf(this.e()?.mode ?? 'linux'));

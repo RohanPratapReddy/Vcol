@@ -36,7 +36,7 @@ export class ArchiveUse extends Use {
   /** Archives in the folders of the service, newest first. */
   readonly known = signal<readonly { readonly place: Place; readonly size: number; readonly mtime: number }[]>([]);
   readonly older = signal<VersionsPlace | null>(null);
-  private readonly change = signal(false);
+  readonly change = signal(false);
 
   constructor(injector: Injector) {
     super(injector);
@@ -141,7 +141,7 @@ export class ArchiveUse extends Use {
       void this.look();
     }
   }
-  private async look(): Promise<void> {
+  override async look(): Promise<void> {
     const found: { place: Place; size: number; mtime: number }[] = [];
     for (let f = 0; f < this.link.folders().length; f++) for (const e of (await this.shell.try(() => this.link.list(f, ''))) ?? []) if (!e.folder && e.path.endsWith('.vcol')) found.push({ place: { folder: f, path: e.path }, size: e.size, mtime: e.mtime });
     found.sort((a, b) => b.mtime - a.mtime);

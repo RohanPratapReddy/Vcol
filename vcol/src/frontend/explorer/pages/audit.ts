@@ -82,8 +82,8 @@ export class Audit {
 export class AuditSide {
   readonly u = input.required<ExplorerUse>();
   protected readonly line = CHOSEN;
-  private readonly log = resource({ params: () => this.u().fs()?.facts(), loader: () => this.u().fs()!.ask<readonly string[]>({ do: 'log' }) });
-  private readonly on = linkedSignal(() => this.log.value() ?? []);
+  private readonly log = resource({ params: () => this.u().fs()?.facts(), loader: () => this.u().fs()!.ask<{ readonly what: readonly string[] }>({ do: 'log' }) });
+  private readonly on = linkedSignal(() => this.log.value()?.what ?? []);
   protected has(w: string): boolean {
     return this.on().includes(w);
   }

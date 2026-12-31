@@ -82,10 +82,11 @@ export class Care {
   }
   private async clean(): Promise<void> {
     const a = this.u().archive()!;
-    const r = await this.shell.try(() => this.shell.job('archive', `Clean ${a.name}`, (stop) => a.ask<{ bytes_gone: number }>({ do: 'clean' }, { stop })));
-    if (!r) return;
-    this.shell.say(r.bytes_gone ? `${size(r.bytes_gone)} left the file` : 'There was nothing to take out');
+    const before = a.info()?.size ?? 0;
+    if (!(await this.shell.try(() => this.shell.job('archive', `Clean ${a.name}`, (stop) => a.ask({ do: 'clean' }, { stop }))))) return;
     await this.u().again();
+    const gone = before - (a.info()?.size ?? 0);
+    this.shell.say(gone > 0 ? `${size(gone)} left the file` : 'There was nothing to take out');
   }
   private async anew(): Promise<void> {
     const a = this.u().archive()!;
