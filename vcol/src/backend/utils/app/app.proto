@@ -11,7 +11,7 @@ message Ask {
     Login login = 12; Password password = 13; Logout logout = 14; OauthStart oauth_start = 15; OauthWait oauth_wait = 16; Users users = 17; UserSet user_set = 18; UserRemove user_remove = 19;
     Take take = 20; Part part = 21; Work work = 22; Jobs jobs = 23; Follow follow = 24;
     Servers servers = 25; Server server = 26; Ended ended = 28; History history = 29; Node node = 31; Autosave autosave = 32;
-    View view = 33; Link link = 34; Extern extern = 35;                                            // 36 Use and 37 Term: kept for the apps
+    View view = 33; Link link = 34; Extern extern = 35; Use use = 36; Term term = 37;
     Search search = 38;
   }
   bool quiet = 30;                                       // the page asks by itself, nobody did anything: it does not keep a user signed in
@@ -100,6 +100,13 @@ message Link { uint32 folder = 1; uint32 do = 2; string path = 3; string place =
 //      writes (give answers {"bytes"}). Not only for who may manage the users: git runs with fixed words, and nothing that lies in a repository. With users "by" is who has signed in, and the file system sees the user with that number
 //      (`signin`); one who is not known there needs all rights on the file. It has a thread of its own, too
 message Extern { uint32 program = 1; uint32 do = 2; uint32 folder = 3; string path = 4; uint32 to_folder = 5; string to_path = 6; string json = 7; string copy = 8; uint64 at = 9; uint32 most = 10; }
+// what the pages of the five uses ask besides tables (use/use.c). of: file archive fs versions pages blocks places config package perms; ask: JSON with "do" and the words of the engine for it, without whole paths, handles and who asks: the
+// service puts those in, and refuses them here. folder, path: the file; to_folder, to_path: a second one; data: bytes that come in. Done.json, or for bytes: Bytes with size and data, then Done, value: how many. Progress; Cancel ends it.
+// Two threads: what is short never waits for what is long
+message Use { string of = 1; uint32 folder = 2; string path = 3; string ask = 4; uint32 to_folder = 5; string to_path = 6; bytes data = 7; }
+// `vcol tui` for one file in a terminal of its own on the computer of the service (use/term.c). do: 1 open: folder, path, cols, rows, ask (what changes something is asked first; else it only looks); its output comes as Bytes under the id
+// of this question, and Done when it has ended. 2 keys: data. 3 size: cols, rows. 4 end. term: a number that the page gives. There is no shell and no other program. With users only for who may manage them
+message Term { uint32 term = 1; uint32 do = 2; uint32 cols = 3; uint32 rows = 4; uint32 folder = 5; string path = 6; bytes data = 7; bool ask = 8; }
 message History { uint32 file = 1; uint32 do = 2; string json = 3; }
 
 message Say {

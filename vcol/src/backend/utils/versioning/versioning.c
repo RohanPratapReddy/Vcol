@@ -921,12 +921,12 @@ int vvr_commit(Vvr *v, const VvrCommit *o, uint64_t *version, char *err, size_t 
     free(path);
     return rc;
 }
-/* one table of the working file as in the newest version */
-static int vvr_discard_table(Vvr *v, uint32_t branch, const char *path, const char *database, const char *table, char *err, size_t errlen) {
+/* one table of the working file as in this version. as: beside it, under this name */
+static int vvr_table_back(Vvr *v, uint64_t version, const char *as, const char *path, const char *database, const char *table, char *err, size_t errlen) {
     VvdChain c;
     Vdb *d = NULL;
     VdbOpt o = {0};
-    int rc = vvr_chain(v, vvl_branches(v->p, NULL)[branch].newest, &c, err, errlen);
+    int rc = vvr_chain(v, version, &c, err, errlen);
     if (rc) return rc;
     const VvdState *st = vvd_top(&c);
     char *dbn = database && *database ? v9_strdup(database) : NULL, *tmp = NULL;
@@ -934,9 +934,11 @@ static int vvr_discard_table(Vvr *v, uint32_t branch, const char *path, const ch
     if (!dbn && st->ndb) dbn = v9_strdup(st->db[0]);
     const int64_t k = dbn ? vvd_tab_find(st, dbn, table) : -1;
     if (k >= 0 && st->t[k].parts) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s is partitioned: discard the whole working file, or export the version and copy the table", table);
+    else if (as && k < 0) rc = vu_fail(err, errlen, VU_E_NOTFOUND, "the version has no table %s", table);
     else if (!(rc = vdb_open(path, &o, &d, err, errlen)) && !(rc = vdb_use(d, dbn, err, errlen))) {
         int late = 0;
-        if (k >= 0) {
+        if (as) rc = vdb_rows(d, as, err, errlen) >= 0 ? vu_fail(err, errlen, VU_E_EXISTS, "there is a table %s already", as) : vvd_table_new(&c, d, path, (uint32_t)k, as, &late, err, errlen);      /* late: it refers to no other table, as it is a copy */
+        else if (k >= 0) {
             const VvdTab *t = &st->t[k];
             tmp = vvr_cat(table, "~again", "");
             char e[300];
@@ -967,10 +969,40 @@ int vvr_discard(Vvr *v, const char *branch, const char *database, const char *ta
     if (table && *table && v->kind == VVR_DATABASE) {
         char *path = NULL;
         const uint64_t w = vvl_branches(v->p, NULL)[b].work;
-        if (w != VVL_NONE && !(rc = vvr_file(v, w, &path, err, errlen))) rc = vvr_discard_table(v, (uint32_t)b, path, database, table, err, errlen);
+        if (w != VVL_NONE && !(rc = vvr_file(v, w, &path, err, errlen))) rc = vvr_table_back(v, vvl_branches(v->p, NULL)[b].newest, NULL, path, database, table, err, errlen);
         free(path);
     } else rc = vvr_point(v, (uint32_t)b, VVL_NONE, 1, err, errlen);
     w5box_unlock(&l);
+    return rc;
+}
+/* the working file of the open branch (or one table in it; as: beside that, under this name) becomes what it was in this version. It is a change like any other: no version goes, and what was not committed is lost */
+int vvr_back(Vvr *v, uint64_t version, const char *database, const char *table, const char *as, char *err, size_t errlen) {
+    VVR_BEGIN(v);
+    const int64_t b = vvr_branch_row(v, NULL, err, errlen);
+    if (b < 0) return VU_E_NOTFOUND;
+    int rc = vvr_ver_ok(v, version, err, errlen);
+    if (rc || (rc = vvr_may_change(v, (uint32_t)b, 0, err, errlen))) return rc;
+    if (as && (v->kind != VVR_DATABASE || !table || !*table)) return vu_fail(err, errlen, VU_E_ARG, "only a table of a database file can stand beside another one");
+    W5Lock l;
+    if ((rc = vvr_branch_lock(v, (uint32_t)b, &l, err, errlen))) return rc;
+    char *path = NULL, *tmp = NULL;
+    PlkFile now;
+    int changed;
+    if (vvm_waits(v, (uint32_t)b)) rc = vu_fail(err, errlen, VU_E_CONFLICT, "a merge into this branch waits for decisions: finish or stop it first");
+    else if (!(rc = vvr_work_locked(v, (uint32_t)b, &path, err, errlen))) {
+        if (v->kind == VVR_DATABASE && table && *table) rc = vvr_table_back(v, version, as, path, database, table, err, errlen);
+        else if (v->kind == VVR_SET) rc = vvs_out(v, version, path, VU_REPLACE, err, errlen);
+        else {
+            free(path); path = NULL;
+            if (!(rc = vvr_work_bytes(v, (uint32_t)b, &path, &now, &changed, err, errlen))) {
+                if (!(tmp = tmp_name(path, "next"))) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
+                else if (!(rc = vvr_export(v, version, tmp, VU_CREATE, err, errlen))) rc = vvr_swap(v, path, &now, tmp, err, errlen);
+            }
+        }
+    }
+    if (tmp) vvr_drop_file(tmp);
+    w5box_unlock(&l);
+    free(tmp); free(path);
     return rc;
 }
 
@@ -1416,6 +1448,7 @@ int vvr_who(Vvr *v, uint64_t version, const char *database, const char *table, c
     int64_t col = s ? w5set_find_name(s, (const uint8_t *)column, (uint32_t)strlen(column)) : -1;
     if (!rc && col < 0) rc = vu_fail(err, errlen, VU_E_NOTFOUND, "the table has no column '%s'", column);
     WJBuf val = {0}, old = {0};
+    uint64_t above = VVL_NONE;                                        /* its row in the version before that */
     if (!rc) rc = vvr_cell(s, (uint32_t)col, row, &val, err, errlen);
     for (int found = 0; !rc && !found;) {
         const VvlVersion x = *vvr_ver(v, version);
@@ -1436,9 +1469,10 @@ int vvr_who(Vvr *v, uint64_t version, const char *database, const char *table, c
             uint64_t before = VVL_NONE;
             for (uint64_t k = 0; k < e.n; k++) if (row >= e.r[k].b && row - e.r[k].b < e.r[k].n) before = e.r[k].a + (row - e.r[k].b);
             const VvdDCol *q = &e.col[col];
+            above = before;
             found = before == VVL_NONE || q->ca == VVL_NONE32;
             for (uint64_t k = 0; k < q->n && !found; k++) if (q->pb[k] == row) { found = 1; rc = vvr_cell(p, q->ca, before, &old, err, errlen); }
-            if (!found) { row = before; col = q->ca; }
+            if (!found) { row = before; col = q->ca; above = VVL_NONE; }
         }
         if (!rc && col < 0) found = 1;
         vvd_delta_free(&e); free(full); free(key);
@@ -1450,6 +1484,7 @@ int vvr_who(Vvr *v, uint64_t version, const char *database, const char *table, c
     if (!rc) {
         vu_f(out, "{\"version\":%llu,\"row\":%llu,\"value\":", VVD_U(version), VVD_U(row)); wjb_put(out, val.p, val.n);
         vu_s(out, ",\"before\":"); if (old.n) wjb_put(out, old.p, old.n); else vu_s(out, "null");
+        if (above != VVL_NONE) vu_f(out, ",\"row_before\":%llu", VVD_U(above));
         vu_s(out, ",\"by\":"); vvr_version_json(v, vvr_ver(v, version), out); vu_s(out, "}}");
     }
     free(val.p); free(old.p);

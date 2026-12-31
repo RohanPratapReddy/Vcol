@@ -1,6 +1,6 @@
 /* view.c: part of app.c. Files that are no tables, for the page: View (33) through utils/viewing, Link (34) through utils/viewers/linker.c, Extern (35): outside.c. See app.proto.
  *
- * Six threads for a connection, made when they are needed: one for the viewers, one for other programs, two for LibreOffice and ffmpeg, one for git, one for searching (search.c), so that a large file which is taken out for another program holds up nobody who types. Each answers in the order of
+ * Eight threads for a connection, made when they are needed: one for the viewers, one for other programs, two for LibreOffice and ffmpeg, one for git, one for searching (search.c), two for the uses (use/use.c: short and long), so that a large file which is taken out for another program holds up nobody who types. Each answers in the order of
  * the questions. Everything about a view, also whether it is open, belongs to the first thread; only the queues are shared.
  *
  * The page names files as always: a folder of this service and a name below it. No whole path comes from it, and none goes to it. The rights are looked at for every question, by the thread that answers it. */
@@ -10,16 +10,16 @@
 #include "../viewers/external/external.h"
 #include "../versioning/external/external.h"
 
-#define WAP_SIDES 6
+#define WAP_SIDES 8
 #define WAP_COPIES 32                                                 /* files that LibreOffice or ffmpeg made for one page to look at */
 #define WAP_VIEWS 32                                                  /* open views of one page */
 enum { WAPV_OPEN = 1, WAPV_ASK, WAPV_CLOSE, WAPV_KIND, WAPV_PLAIN };
 enum { WAPL_APPS = 1, WAPL_OPEN, WAPL_LIST, WAPL_STATE, WAPL_TAKE, WAPL_CLOSE };
-typedef struct WapAsked { struct WapAsked *next; uint64_t id; int off, save; uint8_t *p; uint64_t n; char *text, *name; int64_t user; } WapAsked;      /* text: the permissions of who asks, NULL: there are no users. save: it writes a file. user, name: who has signed in, 0: there are no users */
+typedef struct WapAsked { struct WapAsked *next; uint64_t id; int off, save; uint8_t *p; uint64_t n; char *text, *name; int64_t user; int manage; } WapAsked;      /* text: the permissions of who asks, NULL: there are no users. save: it writes a file. user, name: who has signed in, 0: there are no users */
 typedef struct { WapConn *c; int link, on, quit, busy; volatile int stop; uint64_t now; pthread_t t; pthread_mutex_t mu; pthread_cond_t some; WapAsked *first, *last; uint32_t n; } WapSide;
 typedef struct { uint64_t no; uint32_t folder; char *rel, *place; int change, copied; VcolView *v; } WapView;
 typedef struct { char id[17], *rel, *path; uint64_t folder; } WapCopy;      /* folder, rel: the file it was made of */
-typedef struct WapViews { WapSide side[WAP_SIDES]; WapView v[WAP_VIEWS]; pthread_mutex_t cmu; WapCopy copy[WAP_COPIES]; } WapViews;      /* link: 0 viewers, 1 programs, 2 short and 3 long work of LibreOffice and ffmpeg */
+typedef struct WapViews { WapSide side[WAP_SIDES]; WapView v[WAP_VIEWS]; pthread_mutex_t cmu; WapCopy copy[WAP_COPIES]; struct WuState *state; } WapViews;      /* link: 0 viewers, 1 programs, 2 short and 3 long work of LibreOffice and ffmpeg */
 typedef struct { uint64_t view, what, folder; char *rel, *place, *kind, *as, *password, *json, *copy; int change, make; } WapLooks;
 
 static void wap_wipe(char *s);
@@ -217,6 +217,7 @@ static int wap_link_does(Wap *a, const char *text, PbIn r, WJBuf *out, char *err
 
 #include "outside.c"
 #include "search.c"
+#include "use/use.c"
 
 /* ---- the threads */
 static int wap_looks_read(PbIn r, WapLooks *q) {
@@ -241,6 +242,7 @@ static void *wap_side_run(void *own) {
         s->n--; const int off = j->off; s->busy = 1; s->now = j->id; if (!s->quit) __atomic_store_n(&s->stop, 0, __ATOMIC_RELEASE); pthread_mutex_unlock(&s->mu);
         WJBuf out = {NULL, 0, 0}; char err[1200] = "stopped"; int rc = VU_E_OTHER; int64_t value = 0;
         if (off) {}
+        else if (s->link >= 6) rc = wu_run(s->c, j, &s->stop, &value, &out, err, sizeof err);
         else if (s->link == 5) rc = waps_does(s->c->a, j, &out, err, sizeof err);
         else if (s->link >= 2) rc = wapx_run(s->c, j, &s->stop, &value, &out, err, sizeof err);
         else if (s->link) rc = wap_link_does(s->c->a, j->text, pb_in(j->p, j->n), &out, err, sizeof err);
@@ -262,13 +264,13 @@ static int wap_side_saves(PbIn r) {                                   /* does th
 /* kind 33 to 35; the thread of the connection only hands them on */
 static int wap_view(WapConn *c, uint64_t id, uint32_t kind, const uint8_t *p, uint64_t n, char *err, size_t errlen) {
     if (c->l) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "only files on the computer of this service are opened this way");
-    if (kind != 33 && kind != 38 && !(kind == 35 && wapx_what(pb_in(p, n)) == WAPX_GIT) && c->a->o->users && !c->now.manage) return vu_fail(err, errlen, VU_E_PERM, "other programs run as the account of this service: only who may manage the users starts them");
+    if (kind != 33 && kind != 36 && kind != 38 && !(kind == 35 && wapx_what(pb_in(p, n)) == WAPX_GIT) && c->a->o->users && !c->now.manage) return vu_fail(err, errlen, VU_E_PERM, "other programs run as the account of this service: only who may manage the users starts them");
     if (!c->views) {
-        c->views = (WapViews *)edit_xcalloc(sizeof *c->views); pthread_mutex_init(&c->views->cmu, NULL);
+        c->views = (WapViews *)edit_xcalloc(sizeof *c->views); pthread_mutex_init(&c->views->cmu, NULL); c->views->state = wu_state_new();
         for (int k = 0; k < WAP_SIDES; k++) { WapSide *s = &c->views->side[k]; s->c = c; s->link = k; pthread_mutex_init(&s->mu, NULL); pthread_cond_init(&s->some, NULL); }
     }
-    WapSide *s = &c->views->side[kind == 38 ? 5 : kind == 35 ? wapx_side(pb_in(p, n)) : kind == 34]; const char *text = wap_text_of(c); int rc = VU_OK;
-    WapAsked *j = (WapAsked *)edit_xcalloc(sizeof *j); j->id = id; j->n = n; j->p = (uint8_t *)edit_xmalloc((size_t)n + 1); if (n) memcpy(j->p, p, (size_t)n); j->text = text ? vu_dup(text, strlen(text)) : NULL; if (c->a->o->users) { j->user = c->user; j->name = vu_dup(c->now.name, strlen(c->now.name)); } j->save = kind == 34 || (kind == 33 && wap_side_saves(pb_in(p, n)));
+    WapSide *s = &c->views->side[kind == 36 ? wu_long(pb_in(p, n)) ? 7 : 6 : kind == 38 ? 5 : kind == 35 ? wapx_side(pb_in(p, n)) : kind == 34]; const char *text = wap_text_of(c); int rc = VU_OK;
+    WapAsked *j = (WapAsked *)edit_xcalloc(sizeof *j); j->id = id; j->n = n; j->p = (uint8_t *)edit_xmalloc((size_t)n + 1); if (n) memcpy(j->p, p, (size_t)n); j->text = text ? vu_dup(text, strlen(text)) : NULL; if (c->a->o->users) { j->user = c->user; j->manage = c->now.manage; j->name = vu_dup(c->now.name, strlen(c->now.name)); } j->save = kind == 34 || (kind == 33 && wap_side_saves(pb_in(p, n)));
     pthread_mutex_lock(&s->mu);
     if (s->n >= WAP_JOBS) rc = vu_fail(err, errlen, VU_E_LIMIT, "too many questions wait already");
     else if (!s->on && pthread_create(&s->t, NULL, wap_side_run, s)) rc = vu_fail(err, errlen, VU_E_FULL, "no more threads");
@@ -287,5 +289,5 @@ static void wap_view_end(WapConn *c) {
     if (!c->views) return;
     for (int k = 0; k < WAP_SIDES; k++) { WapSide *s = &c->views->side[k]; pthread_mutex_lock(&s->mu); s->quit = 1; __atomic_store_n(&s->stop, 1, __ATOMIC_RELEASE); pthread_cond_signal(&s->some); pthread_mutex_unlock(&s->mu); }
     for (int k = 0; k < WAP_SIDES; k++) { WapSide *s = &c->views->side[k]; if (s->on) pthread_join(s->t, NULL); pthread_cond_destroy(&s->some); pthread_mutex_destroy(&s->mu); }
-    wap_copies_end(c->views); pthread_mutex_destroy(&c->views->cmu); free(c->views); c->views = NULL;
+    wap_copies_end(c->views); pthread_mutex_destroy(&c->views->cmu); wu_state_free(c->views->state); free(c->views); c->views = NULL;
 }

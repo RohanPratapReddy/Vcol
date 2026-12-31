@@ -67,6 +67,7 @@ typedef struct Wap {
     pthread_mutex_t wm; WapWork *work; uint64_t works; WapFile *left; char again[65], *door;      /* wm: the list of work; left: files whose page has gone, with mu; again: who shows this gets a new code; door: the file in which it stands, while somebody may need it */
     int host_side; char *hide; uint8_t run[16]; pthread_mutex_t em; struct WapEnd *ends; struct WapConn *conn; WapWaits *waits;      /* host.c; em: ends, conn and waits */
     pthread_mutex_t sm; struct WapServer *server; uint32_t nserver, server_next;      /* far.c: the servers of this person; sm: all of them */
+    pthread_mutex_t mm; pthread_cond_t mcond; struct WapMount *mount;      /* use/disk.c: file systems that are folders of this computer as long as this service runs */
     struct { char state[65], *code, *iss; int no; } away[WAP_CONNS];      /* by slot: what the page of a provider has brought back. no: it said no */
 } Wap;
 typedef struct WapConn { Wap *a; struct WapViews *views; VsoFd fd; uint32_t slot; const VcolDoorLine *out; int known; WJBuf o; WapFile *file[WAP_FILES]; uint32_t last;      /* out: the way to the page; o: what the thread of this connection writes into */
@@ -775,7 +776,7 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
     if (kind == 15 || kind == 16) { rc = wap_oauth(c, o, id, (int)kind, pb_in(p, n), err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }
     if (kind != 5 && kind != 9 && (rc = wap_allowed(c, kind >= 17 && kind <= 19, err, sizeof err))) return wap_fail(c, o, id, rc, err);      /* closing and stopping are always right */
     if (kind >= 17 && kind <= 19) { rc = wap_users(c, o, id, (int)kind, pb_in(p, n), err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }
-    if ((kind >= 33 && kind <= 35) || kind == 38) { rc = wap_view(c, id, kind, p, n, err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }      /* view.c */
+    if ((kind >= 33 && kind <= 36) || kind == 38) { rc = wap_view(c, id, kind, p, n, err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }      /* view.c */
     PbIn in = pb_in(p, n); uint64_t no = 0, change = 0, one = 0;
     if (!c->l) wap_far_sweep(c);
     if (c->a->o->users && !c->now.manage && wap_is_far(c, kind, in)) { char e[] = "servers are only for who may manage the users: the keys to them belong to this account"; return wap_fail(c, o, id, VU_E_PERM, e); }
@@ -973,7 +974,7 @@ int wap_serve(const WapServe *o, char *err, size_t errlen) {
     }
     if (!rc) {
         snprintf(a.origin, sizeof a.origin, "http://%s", a.host); snprintf(at, sizeof at, "%s/#%s", a.origin, a.code);
-        pthread_mutex_init(&a.mu, NULL); pthread_mutex_init(&a.wm, NULL); pthread_mutex_init(&a.em, NULL); pthread_mutex_init(&a.sm, NULL); pthread_cond_init(&a.gone, NULL);
+        pthread_mutex_init(&a.mu, NULL); pthread_mutex_init(&a.wm, NULL); pthread_mutex_init(&a.em, NULL); pthread_mutex_init(&a.sm, NULL); pthread_cond_init(&a.gone, NULL); pthread_mutex_init(&a.mm, NULL); pthread_cond_init(&a.mcond, NULL);
         const uint32_t idle = o->idle_ms ? o->idle_ms : 30000;
         a.alone = sys_mono_ms(); a.code_until = a.alone + 30000;
         uint64_t saw = a.alone;
@@ -983,8 +984,8 @@ int wap_serve(const WapServe *o, char *err, size_t errlen) {
         while (door && !__atomic_load_n(o->stop, __ATOMIC_RELAXED)) {
             for (int k = 0; k < 10 && !__atomic_load_n(o->stop, __ATOMIC_RELAXED); k++) v9_sleep_ms(100);
             if (o->users && sys_mono_ms() - saw >= WAP_SEE_MS) { saw = sys_mono_ms(); wap_left_see(&a); }
-            const int news = wap_work_any(&a);                       /* work that no page listens to, or an end that nobody has heard: that one is kept for longer */
-            pthread_mutex_lock(&a.mu); const uint64_t now = sys_mono_ms(); const int nobody = !a.pages && !a.left && now > a.alone + (uint64_t)idle * (news ? 20 : 1) && now > a.code_until;
+            const int held = wap_mounted(&a), news = wap_work_any(&a);                       /* work that no page listens to, or an end that nobody has heard: that one is kept for longer */
+            pthread_mutex_lock(&a.mu); const uint64_t now = sys_mono_ms(); const int nobody = !held && !a.pages && !a.left && now > a.alone + (uint64_t)idle * (news ? 20 : 1) && now > a.code_until;
             if (news && !a.pages && !a.door) wap_door_open(&a); else if (a.door && (!news || a.pages)) wap_door_shut(&a);
             pthread_mutex_unlock(&a.mu);
             if (nobody) break;
@@ -998,7 +999,7 @@ int wap_serve(const WapServe *o, char *err, size_t errlen) {
         wap_door_shut(&a);
         pthread_mutex_unlock(&a.mu);
         while (a.work) wap_work_drop(&a, a.work);
-        wap_servers_free(&a); wap_give_back(&a);
+        wap_mounts_end(&a); wap_servers_free(&a); wap_give_back(&a);
     } else if (nl) vso_fd_close(l[0]);
     for (uint32_t k = 0; k < a.nfolder; k++) { free(a.folder[k].root); free(a.folder[k].name); }
     free(a.folder);

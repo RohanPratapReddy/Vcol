@@ -178,3 +178,8 @@ static void vaud_from_env(void) {
     if (!vaud_own.a) { vaud_own.why = "the file of VCOL_AUDIT could not be opened"; vaud_own.told = 1; __atomic_store_n(&vlog_auditing, 2, __ATOMIC_RELEASE); }
     pthread_mutex_unlock(&vaud_own.lock);
 }
+/* the file it writes to; free(), NULL: none */
+static char *vaud_where(void) {
+    pthread_mutex_lock(&vaud_own.lock); char *p = NULL; const char *s = vaud_own.a ? vaud_own.a->path : NULL; if (s && (p = (char *)malloc(strlen(s) + 1))) strcpy(p, s);
+    pthread_mutex_unlock(&vaud_own.lock); return p;
+}

@@ -6,6 +6,7 @@
 #include "../backend/fs/mount/mount.h"
 #include "../backend/utils/autosave/autosave.h"
 #include "../backend/porting/tools/fs/fs.h"
+#include "../backend/logging/audit/audit.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -249,6 +250,18 @@ static void single(void) {
     int log = 0;
     OK(vfs_log(v, VFS_LOG_READ | VFS_LOG_MUST, ER)); OK(vfs_logged(v, &log, ER)); CHECK(log == (VFS_LOG_READ | VFS_LOG_MUST), "log %d", log);
     NO(VU_E_PERM, vfs_read(v, "/small", 0, b, 5, &got, ER)); OK(vfs_put(v, "/small", hello, 5, ER)); OK(vfs_log(v, 0, ER)); OK(vfs_read(v, "/small", 0, b, 5, &got, ER));
+    /* with a trail: what was refused stands in it, also when nobody asked for a log */
+    {
+        char trail[700]; snprintf(trail, sizeof trail, "%s.trail", path); gone(trail); const VfsPrincipal p = {.name = "carl", .kind = VFS_USER}; uint64_t carl = 0;
+        OK(vfs_principal_add(v, &p, &carl, ER)); OK(vfs_perm(v, "/small", VFS_LINUX, 0600, ER));
+        OK(vcol_audit_start(trail, NULL, NULL, "tester", ER));
+        OK(vfs_as(v, carl, ER)); NO(VU_E_PERM, vfs_read(v, "/small", 0, b, 5, &got, ER)); OK(vfs_as(v, VFS_ADMIN, ER)); OK(vfs_read(v, "/small", 0, b, 5, &got, ER));
+        OK(vcol_audit_stop(ER));
+        static char t[1 << 16]; FILE *f = fopen(trail, "rb"); const size_t n = f ? fread(t, 1, sizeof t - 1, f) : 0; if (f) fclose(f); t[n] = 0;
+        const char *at = strstr(t, "\"action\":\"fs.read\""); CHECK(at && strstr(at, "\"outcome\":\"denied\""), "a refused access is not in the trail");
+        CHECK(!at || !strstr(at + 1, "\"action\":\"fs.read\""), "one that nobody asked for is in the trail");
+        gone(trail);
+    }
     /* the task that does the work on the blobs */
     VfsCaring *c = NULL;
     const VfsCare once = {.alike = 1, .join = 1, .clean = 1, .check = 1};

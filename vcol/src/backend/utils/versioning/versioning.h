@@ -75,6 +75,8 @@ enum { VVR_FULL = 1, VVR_CHECKPOINT = 2 };
 typedef struct { const char *branch, *note, *author; int flags; } VvrCommit;
 /* 1: nothing has changed, no version. VU_E_CONFLICT: a merge waits for decisions. VU_E_PERM: the branch is protected or closed */
 int vvr_commit(Vvr *v, const VvrCommit *o, uint64_t *version, char *err, size_t errlen);
+/* the working file of the open branch, or one table of a database in it (as: beside that, under this name), becomes what it was in this version. No version goes; commit first what should not be lost */
+int vvr_back(Vvr *v, uint64_t version, const char *database, const char *table, const char *as, char *err, size_t errlen);
 int vvr_discard(Vvr *v, const char *branch, const char *database, const char *table, char *err, size_t errlen);      /* the working file (or one table in it) as the newest version */
 
 /* ================================================================ branches, labels */

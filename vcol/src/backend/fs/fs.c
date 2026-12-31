@@ -131,7 +131,7 @@ static int fsk_audit(const Vfs *v, const char *what, const char *path, uint64_t 
     kv[1].key = "path"; kv[1].type = VCOL_KV_NAME; kv[1].v.s = path ? path : "";
     kv[2].key = "entry"; kv[2].type = VCOL_KV_U64; kv[2].v.u = id;      /* 0: it was not found */
     kv[3].key = "tenant"; kv[3].type = VCOL_KV_U64; kv[3].v.u = tenant;      /* not 0: the path is one inside its folder, when somebody of it asked */
-    return vcol_audit_event(NULL, what, v->file, rc, kv, 4, e, sizeof e);    /* one that is missed is counted there */
+    return vcol_audit_event(NULL, what, v->file, rc >= 0 ? VCOL_AUDIT_OK : rc == VU_E_PERM ? VCOL_AUDIT_DENIED : VCOL_AUDIT_ERROR, kv, 4, e, sizeof e);    /* one that is missed is counted there */
 }
 static int fsk_log_new(Vfs *v, const char *what, uint64_t id) {       /* 0: this was written down less than a minute ago */
     const uint64_t now = sys_mono_ms();
@@ -1280,7 +1280,7 @@ static void fsk_todo(FsTodos *l, uint64_t id, uint64_t tenant, uint32_t form, ui
 static void fsk_todo_free(FsTodo *t) { free(t->path); fsn_free(&t->low); fsn_free(&t->high); }
 
 typedef struct {
-    FsIds id, row, blob, policy, shared; uint64_t nattrs, nversions, homes; int bytes; VfsReport *o;      /* shared: once for each name */
+    FsIds id, row, blob, policy, shared; uint64_t nattrs, nversions, homes, older; int bytes; VfsReport *o;      /* shared: once for each name */
     uint64_t *has, nhas;                                              /* bytes and entries of each tenant, in the order of people->tenant */
     int (*file)(void *who, const FsNode *x, uint64_t tenant); void *who;      /* or NULL: every file once */
 } FsAll;
@@ -1319,7 +1319,7 @@ static int fsk_check_whole(Vfs *v, FsAll *a, const FsNode *x, uint64_t tenant, c
             VfsVersion q;
             FsRow *top;
             const uint64_t file = fsx_version_get(s, k, &q);
-            a->o->versions++;
+            a->o->versions++; a->older += q.size;
             fsk_has(v, a, tenant, q.size, 0);
             if (!(rc = fsc_top(v, file, q.size, &top, err, errlen))) rc = top->tenant == tenant ? fsk_check_rows(v, a, top, err, errlen) : FST_BAD("file system: a version of %llu belongs to another tenant", VU_U(x->key));
         }
@@ -1486,6 +1486,19 @@ static int vfs_along_whole(const char *path, char *err, size_t errlen) {
         free(have.p);
     }
     free(id.p); free(file.p); rc = fsk_end(v, NULL, "fs.check", NULL, 0, rc, err, errlen); (void)vfs_close(v, e, sizeof e); return rc;
+}
+
+/* files, folders, their bytes, those of older versions, and those of blobs that nothing names any more. As the administrator */
+static int vfs_sums(Vfs *v, uint64_t out[5], char *err, size_t errlen) {
+    VfsReport r; FsAll a; FsRead t; memset(&r, 0, sizeof r); memset(&a, 0, sizeof a); a.o = &r; uint64_t left = 0;
+    int rc = fsk_admin(v, 0, err, errlen); if (!rc) rc = fsk_check_tree(v, &a, err, errlen);
+    fsk_ids_once(&a.blob);
+    if (!rc && !(rc = fst_read_begin(v, FST_BLOBS, 1u << FST_BL_ID | 1u << FST_BL_RAW, &t, err, errlen))) {
+        while (t.s && (rc = fst_read_next(&t, err, errlen)) > 0) { rc = 0; for (uint64_t i = 0; i < t.got; i++) if (!fsk_ids_has(&a.blob, fst_u(&t, FST_BL_ID, i))) left += fst_u(&t, FST_BL_RAW, i); }
+        if (!rc) fst_read_drop(&t);
+    }
+    out[0] = r.files; out[1] = r.folders ? r.folders - 1 : 0; out[2] = r.bytes; out[3] = a.older; out[4] = left; fsk_all_free(&a);
+    return fsk_end(v, NULL, "fs.check", NULL, 0, rc, err, errlen);
 }
 
 /* the tables of blobs in d that neither `alive` nor `later` names go. next: numbers from here on belong to somebody who came later */

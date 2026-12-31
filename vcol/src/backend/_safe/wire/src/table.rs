@@ -68,7 +68,7 @@ messages! {
         one(25, "servers", In(&SERVERS)), one(26, "server", In(&SERVER)),
         Field { no: 28, name: "ended", is: In(&ENDED), many: 0, net: true, one_of: true },
         one(29, "history", In(&HISTORY)), f(30, "quiet", Bool), one(31, "node", In(&NODE)), one(32, "autosave", In(&AUTOSAVE)), one(33, "view", In(&VIEW)), one(34, "link", In(&LINK)),
-        one(35, "extern", In(&EXTERN)), one(38, "search", In(&SEARCH)),
+        one(35, "extern", In(&EXTERN)), one(36, "use", In(&USE)), one(37, "term", In(&TERM)), one(38, "search", In(&SEARCH)),
     ]
     HELLO "Hello" [f(1, "code", Is::Text(1024)), f(2, "secret", Is::Text(1024))]
     LIST "List" [f(1, "folder", U32), f(2, "path", PATH), f(3, "all", Bool), f(4, "every", Bool)]
@@ -114,6 +114,8 @@ messages! {
         f(1, "program", U32), f(2, "do", U32), f(3, "folder", U32), f(4, "path", PATH), f(5, "to_folder", U32), f(6, "to_path", PATH), f(7, "json", TEXT), f(8, "copy", PATH), f(9, "at", U64),
         f(10, "most", U32),
     ]
+    USE "Use" [f(1, "of", NAME), f(2, "folder", U32), f(3, "path", PATH), f(4, "ask", TEXT), f(5, "to_folder", U32), f(6, "to_path", PATH), f(7, "data", DATA)]
+    TERM "Term" [f(1, "term", U32), f(2, "do", U32), f(3, "cols", U32), f(4, "rows", U32), f(5, "folder", U32), f(6, "path", PATH), f(7, "data", DATA), f(8, "ask", Bool)]
     HISTORY "History" [f(1, "file", U32), f(2, "do", U32), f(3, "json", TEXT)]
 
     SAY "Say" [
