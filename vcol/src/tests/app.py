@@ -2198,6 +2198,7 @@ if __name__ == "__main__":
                 for p in begun:
                     if p.poll() is None:
                         stop(p, KILL)
-    if not sys.argv[2:]:                 # servers: a file of its own
-        bad += subprocess.run([sys.executable, os.path.join(HERE, "app_net.py"), VCOL]).returncode
+    if not sys.argv[2:]:                 # servers, and what the pages of the uses ask: files of their own
+        for more in "app_net.py", "app_use.py":
+            bad += subprocess.run([sys.executable, os.path.join(HERE, more), VCOL]).returncode
     sys.exit(bad != 0)

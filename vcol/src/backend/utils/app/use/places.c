@@ -11,7 +11,7 @@ struct WhbHeld { uint64_t no; uint32_t n; int *l; char **path; };
 static void whb_known_drop(struct WhbKnown *k) { free(k->rel); free(k->json); memset(k, 0, sizeof *k); }
 static void whb_let(struct WhbHeld *h) { for (uint32_t k = 0; k < h->n; k++) { lock_drop(h->l[k]); free(h->path[k]); } free(h->l); free(h->path); memset(h, 0, sizeof *h); }
 /* what this connection holds it can still change itself: one use after the other, in the thread of the long questions. path NULL: enough */
-static void whb_lend(const WuAsk *q, const char *path) { const struct WhbHeld *h = q->state->held; lock_lend = -1; lock_lent = 0; for (uint32_t k = 0; path && h && k < h->n; k++) if (!strcmp(h->path[k], path)) lock_lend = h->l[k]; }
+static void whb_lend(const WuAsk *q, const char *path) { const struct WhbHeld *h = path ? q->state->held : NULL; lock_lend = -1; lock_lent = 0; for (uint32_t k = 0; h && k < h->n; k++) if (!strcmp(h->path[k], path)) lock_lend = h->l[k]; }
 static void whb_state_free(WuState *s) { for (uint32_t k = 0; k < s->nknown; k++) whb_known_drop(&s->known[k]); free(s->known); if (s->held) { whb_let(s->held); free(s->held); } }
 
 /* ---- the files */
@@ -50,7 +50,7 @@ static int whb_all(const WuAsk *q, WhbFiles *l) {
     return rc;
 }
 /* the question as if the page of this one file had asked it. text: room for its error, which is no error of the whole */
-static WuAsk whb_of(const WuAsk *q, const WhbFile *f, char *text, size_t room) { WuAsk w = *q; w.folder = f->folder; w.rel = f->rel; w.err = text; w.errlen = room; memset(&w.o, 0, sizeof w.o); *text = 0; return w; }
+static WuAsk whb_of(const WuAsk *q, const WhbFile *f, char *text, size_t room) { WuAsk w = wu_twin(q); w.folder = f->folder; w.rel = f->rel; w.err = text; w.errlen = room; *text = 0; return w; }
 static int whb_may(const WuAsk *w, uint32_t need) { char *p = NULL; const int rc = wu_own(w, need, WU_THERE, &p); free(p); vt_code = 0; return !rc; }
 static void whb_at(WJBuf *w, const WhbFile *f) { wu_n(w, "folder", f->folder); wu_q(w, "path", f->rel); }
 
@@ -391,7 +391,7 @@ static int whb_check(WuAsk *q, WJBuf *out) {
     WhbFiles l; int rc = whb_all(q, &l); if (rc) return rc;
     struct { uint64_t files, whole, dead, rows, values, changed; } sum[WHB_KINDS]; memset(sum, 0, sizeof sum); WJBuf bad = {NULL, 0, 0}, each = {NULL, 0, 0}; uint32_t some = 0, looked = 0; const int64_t now = vu_now_ms();
     for (uint32_t k = 0; k < l.n && !rc; k++) {
-        const WhbFile *f = &l.p[k]; char e[800]; WuAsk w = whb_of(q, f, e, sizeof e); WhbBad b; q->last = 0; wu_tell(q, k, l.n); w.last = UINT64_MAX;      /* files are counted, not what is in them */
+        const WhbFile *f = &l.p[k]; char e[800]; WuAsk w = whb_of(q, f, e, sizeof e); WhbBad b; q->last = 0; wu_tell(q, k, l.n);      /* files are counted, not what is in them */
         V9Work quiet = {q->stop, NULL, NULL}, *was = v9_work; if (!whb_may(&w, RG_SELECT)) continue;
         v9_work = &quiet; rc = whb_check_one(&w, f, &b); v9_work = was; if (rc) { rc = wu_left(q); whb_bad_end(&b); break; }
         looked++; sum[f->what].files++; sum[f->what].whole += !b.bad; sum[f->what].dead += b.dead; vu_s(&each, looked > 1 ? ",{" : "{"); wu_q(&each, "path", f->path); wu_n(&each, "size", f->size); wu_i(&each, "mtime", f->mtime); wu_b(&each, "whole", !b.bad); vu_s(&each, "}");
@@ -442,7 +442,7 @@ static int whb_checked(const WuAsk *q, WJBuf *out) {                  /* the las
 static int whb_tidy(WuAsk *q, WJBuf *out) {                           /* bytes that nothing names leave their files. One that somebody uses, or that is signed or sealed, stays as it is */
     WhbFiles l; uint64_t bytes = 0; int rc = whb_all(q, &l); if (rc) return rc;
     for (uint32_t k = 0; k < l.n && !(rc = wu_left(q)); k++) {
-        const WhbFile *f = &l.p[k]; char e[800], z[300]; WuAsk w = whb_of(q, f, e, sizeof e); V9Stat st; VslInfo i; int bad = VU_OK; q->last = 0; wu_tell(q, k, l.n); w.last = UINT64_MAX; if (f->what >= WHB_IMPORT || vdb_is(f->path) != 1 || !whb_may(&w, RG_ALL)) continue;
+        const WhbFile *f = &l.p[k]; char e[800], z[300]; WuAsk w = whb_of(q, f, e, sizeof e); V9Stat st; VslInfo i; int bad = VU_OK; q->last = 0; wu_tell(q, k, l.n); if (f->what >= WHB_IMPORT || vdb_is(f->path) != 1 || !whb_may(&w, RG_ALL)) continue;
         char *sig = vu_join(f->path, ".sig"); const int signed_ = vu_exists(sig) == 1 || vsl_info(f->path, &i, e, sizeof e) || i.sealed; free(sig); vt_code = 0; if (signed_) continue;
         if (f->what == WHB_ARCHIVE) { Vac *a = NULL; VacOpen o; memset(&o, 0, sizeof o); o.flags = VAC_WRITE; o.wait_ms = 500; if (!(bad = vac_open(f->path, &o, &a, e, sizeof e))) { VacInfo n; if (!(bad = vac_info(a, &n, e, sizeof e)) && n.dead) bad = vac_clean(a, NULL, e, sizeof e); vac_close(a, z, sizeof z); } }
         else if (f->what == WHB_FS) { Vfs *v = NULL; VfsReport r; if (!(bad = vfs_open(f->path, &(VfsOpt){.wait_ms = 500}, &v, e, sizeof e))) { bad = vfs_clean(v, &r, e, sizeof e); vfs_close(v, z, sizeof z); } }
@@ -568,7 +568,7 @@ static int whb_release(const WuAsk *q) { WuState *s = q->state; if (!s->held || 
 
 /* ---- a file to look at */
 static int whb_example(const WuAsk *q, WJBuf *out) {
-    WuAsk w = *q; w.folder = 0; w.rel = (char *)(uintptr_t)"example.vcol"; char *path = NULL, e[300]; Vdb *d = NULL; if (q->a->nfolder && !wu_own(&w, RG_SELECT, WU_THERE, &path)) { free(path); vu_s(out, "{\"folder\":0,\"path\":\"example.vcol\"}"); return VU_OK; }
+    WuAsk w = wu_twin(q); w.folder = 0; w.rel = (char *)(uintptr_t)"example.vcol"; char *path = NULL, e[300]; Vdb *d = NULL; if (q->a->nfolder && !wu_own(&w, RG_SELECT, WU_THERE, &path)) { free(path); vu_s(out, "{\"folder\":0,\"path\":\"example.vcol\"}"); return VU_OK; }
     *q->err = 0; vt_code = 0; int rc = wu_own(&w, RG_CREATE, WU_NEW, &path); if (rc) return rc;
     static const char *const shop[] = {"Rome", "Lyon", "Bern", "Oslo"}, *const item[] = {"tea", "coffee", "cocoa", "juice", "water"}; static const double price[] = {2.4, 2.9, 3.2, 2.1, 1.2}; WJBuf s = {NULL, 0, 0};
     vu_s(&s, "CREATE TABLE shops (shop INTEGER PRIMARY KEY, city TEXT, opened DATE); INSERT INTO shops VALUES "); for (int k = 0; k < 4; k++) vu_f(&s, "%s(%d, '%s', '20%02d-%02d-01')", k ? ", " : "", k + 1, shop[k], 8 + 3 * k, 2 * k + 3);

@@ -20,8 +20,10 @@ typedef int vfs_fuse_part_of_vcol_c;
 
 typedef struct {
     int fd; Vmt *m; const char *file; VmtOpt o;
-    const volatile int *stop; volatile int end; uint32_t uid, gid; int ready;
-} Vmf;
+    const volatile int *stop; int end; uint32_t uid, gid; int ready;
+} Vmf;                                                                /* end: several threads look at it */
+static void vmf_end(Vmf *f) { __atomic_store_n(&f->end, 1, __ATOMIC_RELEASE); }
+static int vmf_over(const Vmf *f) { return __atomic_load_n(&f->end, __ATOMIC_ACQUIRE); }
 
 static int vmf_errno(int rc) {
     switch (rc) {
@@ -137,7 +139,7 @@ static void vmf_init(Vmf *f, const struct fuse_in_header *h, const uint8_t *p, s
     memcpy(&in, p, n < sizeof in ? n : sizeof in);
     o.major = FUSE_KERNEL_VERSION; o.minor = 31;                      /* what this file was written for */
     if (in.major > FUSE_KERNEL_VERSION) { vmf_answer(f, h->unique, 0, &o, sizeof o); return; }      /* it asks again, as we speak */
-    if (in.major < FUSE_KERNEL_VERSION || in.minor < 28) { vmf_answer(f, h->unique, EPROTO, NULL, 0); f->end = 1; return; }      /* Linux before 4.20 */
+    if (in.major < FUSE_KERNEL_VERSION || in.minor < 28) { vmf_answer(f, h->unique, EPROTO, NULL, 0); vmf_end(f); return; }      /* Linux before 4.20 */
     if (in.minor < o.minor) o.minor = in.minor;
     o.max_readahead = in.max_readahead; o.max_write = VMF_WRITE; o.time_gran = 1; o.max_background = 16; o.congestion_threshold = 12;
     o.max_pages = (uint16_t)(VMF_WRITE / (uint32_t)sysconf(_SC_PAGESIZE));
@@ -164,7 +166,7 @@ static void vmf_do(Vmf *f, const uint8_t *b, size_t n, uint8_t *out) {
     if (!f->ready && h.opcode != FUSE_INIT) { vmf_answer(f, h.unique, EIO, NULL, 0); return; }
     switch (h.opcode) {
     case FUSE_INIT: if (len < 16) goto bad; vmf_init(f, &h, p, len); return;
-    case FUSE_DESTROY: vmt_tick(f->m, 0); vmf_answer(f, h.unique, 0, NULL, 0); f->end = 1; return;
+    case FUSE_DESTROY: vmt_tick(f->m, 0); vmf_answer(f, h.unique, 0, NULL, 0); vmf_end(f); return;
     case FUSE_FORGET: { TAKE(struct fuse_forget_in, in); vmt_forget(f->m, h.nodeid, in.nlookup); return; }      /* these three have no answer */
     case FUSE_BATCH_FORGET: {
         TAKE(struct fuse_batch_forget_in, in);
@@ -308,7 +310,7 @@ bad:
 static void *vmf_loop(void *who) {
     Vmf *f = (Vmf *)who;
     uint8_t *b = (uint8_t *)box_xmalloc(VMF_BUFFER), *out = (uint8_t *)box_xmalloc(VMF_BUFFER);
-    while (!f->end && !(f->stop && *f->stop)) {
+    while (!vmf_over(f) && !v9_told(f->stop)) {
         struct pollfd w = {f->fd, POLLIN, 0};
         const int r = poll(&w, 1, 250);
         if (r < 0 && errno != EINTR) break;
@@ -316,14 +318,14 @@ static void *vmf_loop(void *who) {
         const ssize_t n = read(f->fd, b, VMF_BUFFER);                 /* not blocking: another thread may have taken it */
         if (n > 0) { vmf_do(f, b, (size_t)n, out); continue; }
         if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == ENOENT)) continue;
-        f->end = 1;                                                   /* ENODEV: unmounted */
+        vmf_end(f);                                                   /* ENODEV: unmounted */
     }
     free(b); free(out);
     return NULL;
 }
 static void *vmf_ticks(void *who) {
     Vmf *f = (Vmf *)who;
-    for (uint32_t k = 1; !f->end; k++) { poll(NULL, 0, 250); if (k % 2 == 0) vmt_autosave(f->m); }
+    for (uint32_t k = 1; !vmf_over(f); k++) { poll(NULL, 0, 250); if (k % 2 == 0) vmt_autosave(f->m); }
     return NULL;
 }
 
@@ -486,12 +488,12 @@ int vfs_mount(const char *file, const char *folder, const VmtOpt *o, const volat
     if (ready) ready(who);
     vmf_loop(&f);                                                     /* this thread, too */
     vmt_tick(f.m, 0);
-    if (!f.end) {                                                     /* *stop: we end it. First nobody new, then the last requests of those who are in */
+    if (!vmf_over(&f)) {                                                     /* *stop: we end it. First nobody new, then the last requests of those who are in */
         char e[300];
         if (vmf_umount(at, 0, e, sizeof e)) vmf_umount(at, 1, e, sizeof e);      /* somebody is still in there: the folder is free at once, their next call gets an error */
         mounted = 0;
     }
-    f.end = 1;
+    vmf_end(&f);
 out:
     for (uint32_t k = 0; k < nt; k++) pthread_join(t[k], NULL);
     if (ticks) pthread_join(tick, NULL);

@@ -702,6 +702,92 @@ def pages_of(d):                         # a smaller file with only what some pa
     assert not left, left
 
 
+def beside(d):                           # what lies in Config.vcol, packages, and what may be done with a file
+    os.mkdir(os.path.join(d, "own"), 0o700)
+    s, p, at = begin(d, data=os.path.join(d, "own"))
+    Use(p, "places", "")("example")
+    c = Use(p, "config", "example.vcol")
+    l = c("list")
+    assert [f["name"] for f in l["files"]] == ["example.dvcol"] and at("") not in json.dumps(l), l
+    assert c("check") == {"files": [{"name": "example.dvcol", "ok": True}], "wrong": 0}
+    c("out", name="example.dvcol", to="copy.dvcol")
+    assert os.path.getsize(at("copy.dvcol")) == l["files"][0]["bytes"]
+    refused(c, "out", name="example.dvcol", to="copy.dvcol")
+    refused(c, "out", name="none.dvcol", to="copy2.dvcol")
+    was = c("aside", name="example.dvcol")["name"]
+    assert "-aside-" in was and [f["name"] for f in c("list")["files"]] == [was]
+    assert Use(p, "places", "example.vcol")("what")["pages"] == 0
+    assert c("move", name=was, of="example.vcol") == {"name": "example.dvcol"}
+    assert Use(p, "places", "example.vcol")("what")["pages"] == 1
+    for bad in {"name": "../x.dvcol"}, {"name": "example.dvcol", "of": "../b.vcol"}, {"name": "example.vcol", "of": "b.vcol"}:
+        refused(c, "move", **bad)
+    assert c("list")["beside"] == ["copy.dvcol"]
+    assert c("tidy")["after"] <= c("tidy")["before"]
+    k = Use(p, "package", "example.vcol")
+    r = k("pack", to="gift.pkg.vcol")
+    assert r["files"] >= 1 and os.path.exists(at("gift.pkg.vcol")) and at("") not in json.dumps(r), r
+    g = Use(p, "package", "gift.pkg.vcol")
+    assert "example.vcol" in [f["name"] for f in g("list")["files"]] and g("check")["wrong"] == 0
+    g("unpack", to="unpacked")
+    assert Use(p, "places", "unpacked/example.vcol")("what")["pages"] == 1
+    refused(g, "unpack", to="../out")
+    refused(k, "pack", to="gift.pkg.vcol")
+    m = Use(p, "perms", "example.vcol")
+    m("set", as_="readonly")
+    assert run_(["sql", at("example.vcol"), "INSERT INTO shops VALUES (9, 'x', NULL)"]).returncode != 0
+    assert at("") not in json.dumps(m("get"))
+    m("set", as_="all")
+    assert run_(["sql", at("example.vcol"), "INSERT INTO shops VALUES (9, 'x', NULL)"]).returncode == 0
+    s.end()
+
+
+def run_(a):
+    return subprocess.run([VCOL, *a], capture_output=True, text=True, timeout=60)
+
+
+def users(d):                            # with a file of users: nobody gets by way of these questions what the permissions keep from them
+    data, files, master, _ = with_users(d, ("boss", "all, grant, users"), ("one", 'select on "FILES/a.vcol"; all on "FILES/own/*"'), ("part", 'select on "FILES/b.vcol#main.t"'))
+    s = Service(files, more=("--master-file", master), data=data)
+    boss = Page(s)
+    login(boss, "boss")
+    os.makedirs(files + "/own")
+    for n in "a", "b":
+        assert run_(["init", "%s/%s.vcol" % (files, n)]).returncode == 0
+        assert run_(["sql", "%s/%s.vcol" % (files, n), "CREATE TABLE t (id INT PRIMARY KEY, x TEXT); INSERT INTO t VALUES (1, 'zebra'); CREATE TABLE hidden (y TEXT); INSERT INTO hidden VALUES ('zebra')"]).returncode == 0
+    shutil.copytree(files + "/own", files + "/closed")
+    put(files + "/closed/x.txt", b"zebra")
+    put(files + "/own/mine.txt", b"zebra")
+    hub = Use(boss, "places", "")
+    assert {f["path"] for f in hub("files")["files"]} == {"a.vcol", "b.vcol", "own/mine.txt", "closed/x.txt"}, hub("files")
+    hub("keep", text='{"of":"boss"}')
+    q = Page(s, secret=boss.secret)
+    login(q, "one")
+    mine = Use(q, "places", "")
+    seen = {f["path"]: f for f in mine("files")["files"]}
+    assert set(seen) == {"a.vcol", "own/mine.txt"} and seen["a.vcol"]["tables"] == 2, seen
+    assert mine("kept") is None and hub("kept") == {"of": "boss"}
+    assert {h["at"]["path"] for h in mine("find", text="zebra")["hits"]} == {"a.vcol"}
+    c = mine("check")
+    assert c["files"] == 2, c
+    assert mine("people")["files"] == []
+    a = Use(q, "places", "a.vcol")
+    assert a("about")["rights"][0]["may"] == "read"
+    for of, path, do, k in [("places", "b.vcol", "what", {}), ("places", "b.vcol", "about", {}), ("places", "", "example", {}), ("places", "", "hold", {"files": [{"folder": 0, "path": "a.vcol"}]}), ("places", "a.vcol", "fetch", {"to": "b2.vcol"}),
+                            ("file", "closed/x.txt", "read", {}), ("file", "a.vcol", "write", {"data": b"x"}), ("pages", "b.vcol", "list", {}), ("pages", "a.vcol", "save", {"revision": 0, "objects": [{"number": 0, "kind": "page", "name": "p", "text": {"rows": []}}]}),
+                            ("versions", "a.vcol", "init", {"note": "x"}), ("perms", "a.vcol", "set", {"set": "all"}), ("package", "b.vcol", "pack", {"to": "own/b.pkg.vcol"}), ("config", "b.vcol", "list", {}), ("archive", "closed/x.txt", "list", {})]:
+        refused(Use(q, of, path), do, **k)
+    assert mine("tidy") == {"bytes": 0}
+    a("fetch", to="own/copy.vcol")                                     # a file that may be read whole may be copied to where may be written
+    assert Use(q, "places", "own/copy.vcol")("what")["rows"] == 2
+    e = fails(-4, lambda: q.wait(q.send(37, (1, 1), (2, 1), (3, 80), (4, 24), (5, 0))))
+    r = Page(s, secret=boss.secret)
+    login(r, "part")
+    seen = Use(r, "places", "")("files")["files"]
+    assert [sorted(f) for f in seen] == [sorted(["folder", "path", "what", "size", "mtime", "versions", "changed"])] and seen[0]["path"] == "b.vcol", seen
+    assert Use(r, "places", "")("find", text="zebra")["hits"] == []
+    s.end()
+
+
 def places(d):                           # what the hub asks: all files together
     os.mkdir(os.path.join(d, "own"), 0o700)
     s, p, at = begin(d, data=os.path.join(d, "own"))      # what the hub keeps does not go among the settings of whoever runs this
@@ -808,7 +894,7 @@ def places(d):                           # what the hub asks: all files together
 def terminal(d):                         # vcol tui in a page
     s, p, at = begin(d)
     put(at("a.csv"), b"n,name\n1,ann\n")
-    subprocess.run([VCOL, "import", at("a.csv"), at("a.vcol")], check=True, capture_output=True)
+    subprocess.run([VCOL, "import", at("a.csv"), at("queue.vcol")], check=True, capture_output=True)
     if not (shutil.which("vcol-tui") or os.path.exists(os.path.join(os.path.dirname(VCOL), "vcol-tui"))):
         p.wait(p.send(37, (1, 1), (2, 1), (3, 100), (4, 30), (5, 0)))      # it says so, and ends
         print("  no program vcol-tui: only that it is missing was tried")
@@ -833,10 +919,10 @@ def terminal(d):                         # vcol tui in a page
             if i in p.got:
                 p.got[i].append(m[1])
     a = p.send(37, (1, 1), (2, 1), (3, 100), (4, 30), (5, 0))
-    read(a, b"a.vcol")
+    read(a, b"queue.vcol")
     p.send(37, (1, 1), (2, 3), (3, 60), (4, 20))
-    read(a, b"a.vcol")                                                  # drawn once more, narrower
-    b = p.send(37, (1, 2), (2, 1), (3, 100), (4, 30), (5, 0), (6, "a.vcol"), (8, 1))
+    read(a, b"queue.vcol")                                                  # drawn once more, narrower. Only what is another letter than before is written: hence a name unlike the other one
+    b = p.send(37, (1, 2), (2, 1), (3, 100), (4, 30), (5, 0), (6, "queue.vcol"), (8, 1))
     read(b, b"ann")
     p.send(37, (1, 1), (2, 4))
     read(a, None, ends=True)
@@ -854,7 +940,7 @@ def terminal(d):                         # vcol tui in a page
         raise AssertionError("nine")
     except Fail as e:
         assert "8 terminals" in str(e), e
-    read(many[7], b"a.vcol")
+    read(many[7], b"queue.vcol")
     p.s.close()                                                           # the page goes: so do they
     out = 1
     for _ in range(100):
@@ -870,7 +956,7 @@ def inside_of(at):
     return at("")
 
 
-TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows, doubts, pages_of, places, terminal)}
+TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows, doubts, pages_of, beside, users, places, terminal)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

@@ -90,7 +90,7 @@ static int wu_mend(WuAsk *q, const char *path, WJBuf *out) {
     if (!rc && kind == WU_ARCHIVE) { VacOpen o; memset(&o, 0, sizeof o); o.flags = VAC_WRITE; rc = vac_open(path, &o, &a, WU_ERR(q)); } else if (!rc) rc = wu_vfs(q, path, 1, &v);
     uint64_t at = (uint64_t)l + 1;
     for (uint64_t k = 0; !rc && k < q->d.node[l].n && !(rc = wu_left(q)); k++, at = wj_next(&q->d, at)) {
-        char *name = vj_dup(&q->d, (int64_t)at); WJBuf b = {NULL, 0, 0}; WuSink s = {q, &b, NULL, 0, WU_WHOLE, 0}; WuAsk in = *q; int bad; in.err = e; in.errlen = sizeof e; s.q = &in; if (!name) continue;
+        char *name = vj_dup(&q->d, (int64_t)at); WJBuf b = {NULL, 0, 0}; WuSink s = {q, &b, NULL, 0, WU_WHOLE, 0}; WuAsk in = wu_twin(q); int bad; in.err = e; in.errlen = sizeof e; s.q = &in; if (!name) continue;
         if (!(bad = wu_inner(&in, other, name, &s))) {
             if (a) {
                 VacPut p; VacEntry st; Vac *from = NULL; memset(&p, 0, sizeof p); p.path = name; p.data = b.p ? b.p : (const uint8_t *)""; p.n = b.n; p.kind = VAC_FILE;

@@ -227,7 +227,7 @@ static int wu_bring_table(const WuAsk *q, Vvr *v, const char *path, uint64_t ver
         if (back) { rc = vvr_back(v, version, db, table, NULL, WU_ERR(q)); done = then; }
         else if (beside && v->kind == VVR_DATABASE) { rc = vvr_back(v, version, db, table, to, WU_ERR(q)); done = then; }
         else if (beside) {                                            /* a file of one table: another file in the same folder */
-            const size_t l = strlen(q->rel), m = strlen(v9_base(q->rel)); WuAsk o = *q; char *at = (char *)edit_xmalloc(l + strlen(to) + 8), *full = NULL; sprintf(at, "%.*s%s.vcol", (int)(l - m), q->rel, to); o.rel = at;
+            const size_t l = strlen(q->rel), m = strlen(v9_base(q->rel)); WuAsk o = wu_twin(q); char *at = (char *)edit_xmalloc(l + strlen(to) + 8), *full = NULL; sprintf(at, "%.*s%s.vcol", (int)(l - m), q->rel, to); o.rel = at;
             if (!(rc = wu_own(&o, RG_CREATE, WU_NEW, &full))) rc = vvr_export(v, version, full, VU_CREATE, WU_ERR(q));
             done = then; free(full); free(at);
         } else if (n) {
@@ -277,12 +277,21 @@ static int wu_bring_it(void *who, const WuEntry *e) {
     if (rc) { if (v9_told(b->q->stop)) return 1; vu_s(&b->notes, b->notes.n ? ",{" : "{"); wu_q(&b->notes, "path", e->path); wu_q(&b->notes, "error", err); vu_s(&b->notes, "}"); }
     return 0;
 }
+static void wu_day(time_t t, char *out, size_t room) {
+    struct tm m;
+#ifdef _WIN32
+    const int ok = !gmtime_s(&m, &t);
+#else
+    const int ok = gmtime_r(&t, &m) != NULL;
+#endif
+    if (ok) strftime(out, room, "%Y-%m-%d", &m);
+}
 static int wu_bring_files(const WuAsk *q, Vvr *v, const char *path, uint64_t version, WJBuf *out) {
     WuBring b; WuOld old; uint64_t own, user; int both, rc; memset(&b, 0, sizeof b); memset(&old, 0, sizeof old); char *how = wu_text(q, "how"), *folder = wu_text(q, "folder"), e[300]; b.q = q; b.how = how; b.rights = wu_yes(q, "rights");
     if (wu_kind(path, NULL) != WU_FS) rc = vu_fail(WU_ERR(q), VU_E_UNSUPPORTED, "only a file system has folders to bring back: take a file");
     else if (!how || !wu_in(" stays back both ", how) || !folder || *folder != '/') rc = vu_fail(WU_ERR(q), VU_E_ARG, "which folder, and how? stays, back or both");
     else {
-        const VvlVersion *x = vvr_ver(v, version); const time_t t = x ? (time_t)(x->time / 1000) : 0; struct tm m; if (gmtime_r(&t, &m)) strftime(b.day, sizeof b.day, "%Y-%m-%d", &m);
+        const VvlVersion *x = vvr_ver(v, version); const time_t t = x ? (time_t)(x->time / 1000) : 0; wu_day(t, b.day, sizeof b.day);
         if (!(rc = wu_keep(q, v, "was")) && !(rc = wu_old(q, path, version, &old)) && !(rc = wu_vfs_who(q, path, 1, &b.v, &own, &user, &both))) rc = wu_vfs(q, old.path, 0, &b.old);
         if (!rc && (rc = wu_walk(q, b.old, folder, 0, wu_bring_it, &b)) > 0) rc = wu_left(q);
     }

@@ -115,9 +115,11 @@ static int wu_load(const WuAsk *q, const char *path, uint64_t most, WJBuf *out) 
     return rc;
 }
 
+/* the same question with something else in it: with no buffer of its own, and quiet */
+static WuAsk wu_twin(const WuAsk *q) { WuAsk w = *q; memset(&w.o, 0, sizeof w.o); w.last = UINT64_MAX; return w; }
 /* ---- how far it is */
 static void wu_tell(void *ctx, uint64_t done, uint64_t total) {
-    WuAsk *q = (WuAsk *)ctx; const uint64_t now = sys_mono_ms(); if (now - q->last < 200 || (done == q->done && total == q->total)) return;
+    WuAsk *q = (WuAsk *)ctx; const uint64_t now = sys_mono_ms(); if (q->last == UINT64_MAX || now - q->last < 200 || (done == q->done && total == q->total)) return;
     q->last = now; q->done = done; q->total = total; wap_new(&q->o, q->id); const uint64_t at = pb_open(&q->o, 20); pb_str(&q->o, 1, "work"); if (done) pb_num(&q->o, 2, done); if (total) pb_num(&q->o, 3, total); pb_shut(&q->o, at); (void)wap_out(q->c, &q->o, 0);
 }
 static int wu_go(void *who, uint64_t done, uint64_t all) { wu_tell(who, done, all); return v9_told(((WuAsk *)who)->stop); }      /* VacGo */
@@ -168,8 +170,8 @@ static int wu_config(WuAsk *q, WJBuf *out) {
         if (!rc && !(tmp = wap_aside(path, WU_ERR(q)))) rc = VU_E_IO;
         if (!rc) {
             char *t = vu_path(tmp, as); vu_s(&w, "{\"do\":\"out\""); wu_q(&w, "name", name); wu_q(&w, "to", t); vu_s(&w, "}"); rc = vcol_config(path, (const char *)w.p, w.n, &x, WU_ERR(q));
-            if (!rc) { WJBuf b = {NULL, 0, 0}; if (!(rc = wu_load(q, t, 1ull << 30, &b))) rc = wu_store(q, there, b.p, b.n); free(b.p); }      /* beside the data; it goes in with `take` */
-            w.n = x.n = 0; vu_s(&w, "{\"do\":\"take\""); wu_q(&w, "name", as); vu_s(&w, "}"); if (!rc) rc = vcol_config(path, (const char *)w.p, w.n, &x, WU_ERR(q));
+            if (!rc) { WJBuf b = {NULL, 0, 0}; if (!(rc = wu_load(q, t, 1ull << 30, &b))) rc = wu_store(q, there, b.p, b.n); free(b.p); }      /* it goes into Config.vcol by itself; where it does not it lies beside the data, and `take` brings it in */
+            w.n = x.n = 0; vu_s(&w, "{\"do\":\"take\""); wu_q(&w, "name", as); vu_s(&w, "}"); V9Stat st; if (!rc && !vfi_disk_stat(there, &st)) rc = vcol_config(path, (const char *)w.p, w.n, &x, WU_ERR(q));
             w.n = x.n = 0; vu_s(&w, "{\"do\":\"drop\""); wu_q(&w, "name", name); vu_s(&w, "}"); if (!rc) rc = vcol_config(path, (const char *)w.p, w.n, &x, WU_ERR(q));
             if (!rc) { vu_s(out, "{"); wu_q(out, "name", as); vu_s(out, "}"); }
             free(t);

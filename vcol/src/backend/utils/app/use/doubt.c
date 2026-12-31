@@ -233,7 +233,7 @@ static int wu_mend_it(const WuAsk *q, WJBuf *out) {
     if (!rc && !o.plain && way != 2 && way != 3) rc = vdb_commit(o.d, WU_ERR(q));
     char *db = o.plain || !o.d->use ? NULL : vu_dup(o.d->use, strlen(o.d->use)); wu_data_end(&o);
     if (!rc && *type) {
-        WuAsk z = *q; WJBuf w = {NULL, 0, 0}, none = {NULL, 0, 0}; vu_s(&w, "{\"do\":\"column\",\"what\":\"type\""); wu_q(&w, "table", table); wu_q(&w, "column", col); wu_q(&w, "type", type); if (db) wu_q(&w, "database", db); vu_s(&w, "}"); wj_init(&z.d); z.x = wj_parse(&z.d, w.p, w.n); char what[] = "column"; z.what = what; rc = wu_column(&z, &none); wj_free(&z.d); free(w.p); free(none.p);
+        WuAsk z = wu_twin(q); WJBuf w = {NULL, 0, 0}, none = {NULL, 0, 0}; vu_s(&w, "{\"do\":\"column\",\"what\":\"type\""); wu_q(&w, "table", table); wu_q(&w, "column", col); wu_q(&w, "type", type); if (db) wu_q(&w, "database", db); vu_s(&w, "}"); wj_init(&z.d); z.x = wj_parse(&z.d, w.p, w.n); char what[] = "column"; z.what = what; rc = wu_column(&z, &none); wj_free(&z.d); free(w.p); free(none.p);
     }
     if (!rc) { vu_s(out, "{"); wu_n(out, "rows", rows); vu_s(out, "}"); }
     free(db); free(id); free(table); return rc;

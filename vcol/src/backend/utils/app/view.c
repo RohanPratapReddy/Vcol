@@ -253,7 +253,7 @@ static void *wap_side_run(void *own) {
     }
     pthread_mutex_unlock(&s->mu);
     if (!s->link) for (int k = 0; k < WAP_VIEWS; k++) if (w->v[k].v) wap_view_shut(&w->v[k]);      /* what was not saved goes with the page */
-    free(o.p); return NULL;
+    x_done(); free(o.p); return NULL;
 }
 static int wap_side_saves(PbIn r) {                                   /* does this View write a file? */
     uint64_t what = 0; const uint8_t *p = NULL; uint64_t n = 0; int yes = 0;
