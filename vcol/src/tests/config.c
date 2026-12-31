@@ -338,11 +338,38 @@ static void inset(void) {                                             /* a table
     OK(run(d, "CREATE TABLE a AS SELECT t.id, t.total FROM (SELECT * FROM files WHERE id = 2) f, VCOL_TABLE(f.data, 'orders') t (id, total) WHERE t.id <= 7")); int64_t n = vdb_rows(d, "a", err, sizeof err); IS(n == 7, "%lld rows", (long long)n); OK(vdb_close(d, err, sizeof err));
     snprintf(q, sizeof q, "{\"do\":\"verify\",\"path\":\"%s\"}", in("i/big.vcol")); OK(nest("%s", q)); HAS("\"wrong\":[]");
 }
+#ifdef __linux__
+/* Another program saves a page just when this one has asked for the size of Config.vcol and has not read it yet, at each such place in turn, while a third one has the file open: then the list goes to the end. Nothing of what was
+ * saved may be lost. Until 2026-12-31 the state before it counted, for the next save as well */
+static int look_at, look_n, look_on;
+static int is_config(int fd) { char l[64], t[1500]; snprintf(l, sizeof l, "/proc/self/fd/%d", fd); const ssize_t n = readlink(l, t, sizeof t - 1); if (n < 12) return 0; t[n] = 0; return !strcmp(t + n - 12, "/Config.vcol"); }
+static void other_saves(void) {
+    look_on = 0; int st = 0; char a[20]; snprintf(a, sizeof a, "%d", 9000 + look_at); fflush(stdout); const pid_t p = fork(); if (!p) { execl("/proc/self/exe", "config", dir, "other", a, (char *)0); _exit(9); }
+    for (int k = 0; waitpid(p, &st, WNOHANG) != p; k++) { if (k == 60) kill(p, SIGKILL); usleep(10000); }      /* it waits for the lock where this one has it */
+    look_on = WIFEXITED(st) && !WEXITSTATUS(st) ? 2 : 3;
+}
+int fstat(int fd, struct stat *st) { const int rc = fstatat(fd, "", st, AT_EMPTY_PATH); if (look_on == 1 && !rc && is_config(fd) && ++look_n == look_at) other_saves(); return rc; }
+static void between(void) {
+    int saved = 0; look_at = 1;
+    for (; look_at <= 14; look_at++) {
+        Vdb *d = shop("w", 0); OK(vdb_close(d, err, sizeof err)); const char *f = in("w/shop.vcol"); for (int k = 1; k < 4; k++) OK(pages(NULL, f, k));
+        const int held = open(in("w/Config.vcol.readers"), O_RDWR | O_CREAT, 0600); IS(held >= 0 && !flock(held, LOCK_SH), "a reader");
+        look_n = 0; look_on = 1; const int rc = pages(NULL, in("w/shop.vcol"), 100), was = look_on; look_on = 0; close(held); if (was == 1) break;
+        saved += was == 2; IS(!rc || rc == VU_E_CONFLICT, "place %d: %d %s", look_at, rc, err); OK(pages(NULL, in("w/shop.vcol"), 200));
+        o.n = 0; OK(vcol_dataset(in("w/shop.vcol"), "{\"do\":\"list\"}", &o, err, sizeof err)); char n[40]; snprintf(n, sizeof n, "\"name\":\"i%d\"", 9000 + look_at);
+        IS(was != 2 || strstr(str(), n), "place %d: what the other program saved is lost", look_at); IS(rc || strstr(str(), "\"name\":\"i100\""), "place %d: what this one saved is lost", look_at);
+    }
+    IS(saved >= 4, "only %d places", saved); printf("  another program saves in between, at %d places\n", saved);
+}
+#else
+static void between(void) {}
+#endif
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0); const char *at = argc > 1 ? argv[1] : "."; mkdir(at, 0755); { char *full = realpath(at, NULL); if (!full) return 2; snprintf(dir, sizeof dir, "%s", full); free(full); }
     if (!getenv("VCOL_CONFIG_DIR")) { static char c[1100]; snprintf(c, sizeof c, "%s/conf", dir); mkdir(c, 0700); setenv("VCOL_CONFIG_DIR", c, 1); }
-    w5_write_defaults(&plain); const char *only = argc > 2 ? argv[2] : NULL;
+    w5_write_defaults(&plain); const char *only = argc > 2 ? argv[2] : NULL; if (argc > 3 && !strcmp(only, "other")) return pages(NULL, in("w/shop.vcol"), atoi(argv[3])) != 0;
 #define PART(n) if (!only || !strcmp(only, #n)) n()
-    PART(whole); PART(uids); PART(cuts); PART(damage); PART(many); PART(package); PART(parts); PART(logged); PART(nested); PART(edits); PART(inset);
+    PART(whole); PART(uids); PART(cuts); PART(damage); PART(many); PART(between); PART(package); PART(parts); PART(logged); PART(nested); PART(edits); PART(inset);
     free(o.p); printf("config: %d checks, %d mistakes\n", all, bad); return bad != 0;
 }

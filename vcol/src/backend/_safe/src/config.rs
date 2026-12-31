@@ -149,7 +149,7 @@ pub fn list(b: &[u8], files: u64, low: u64, end: u64, form: Form) -> Result<Vec<
     Ok(places)
 }
 /// One root. `None`: it does not count.
-fn root(r: &[u8], which: u64, id: &[u8; 32], form: Form, size: u64) -> Option<State> {
+fn root(r: &[u8], which: u64, id: &[u8; 32], form: Form) -> Option<State> {
     if sha256(slice(r, 0, 128).ok()?)[..] != *slice(r, 128, 32).ok()? || &r[..4] != if form == Form::Uid { b"VBR2" } else { b"VBR1" } || !is_zero(&r[4..8]) || !is_zero(&r[56..64]) || r[96..128] != *id {
         return None;
     }
@@ -158,7 +158,7 @@ fn root(r: &[u8], which: u64, id: &[u8; 32], form: Form, size: u64) -> Option<St
     digest.copy_from_slice(&r[64..96]);
     let s = State { generation: n(8)?, at: n(16)?, size: n(24)?, files: n(32)?, next: n(40)?, end: n(48)?, digest };
     let right = s.generation >= 1 && s.generation % 2 == which && s.files <= MAX_FILES && s.size <= s.files * (form.entry() + MAX_NAME) && s.at >= FIRST && s.at % PAGE == 0 && s.end >= FIRST;
-    (right && s.at.checked_add(s.size)? <= size).then_some(s)
+    (right && s.at.checked_add(s.size).is_some()).then_some(s)
 }
 impl Config {
     /// `size`: of the file.
@@ -181,7 +181,12 @@ impl Config {
         }
         let (mut states, mut cut) = (Vec::new(), 0);
         for which in 0..2 {
-            let Some(s) = root(slice(&first, PAGE * (1 + which), ROOT)?, which, &id, form, size) else { continue };
+            let Some(s) = root(slice(&first, PAGE * (1 + which), ROOT)?, which, &id, form) else { continue };
+            // its list was on the disk before the root was: a file that ends before it was cut off, or has grown since somebody asked for its size. The older state would be a wrong answer
+            if s.at + s.size > size {
+                cut = cut.max(s.generation);
+                continue;
+            }
             let b = read(s.at, s.size)?;
             if sha256(&b) != s.digest || Self::fits(&s, &b, form).is_err() {
                 continue;

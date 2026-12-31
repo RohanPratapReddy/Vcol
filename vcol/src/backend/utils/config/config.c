@@ -135,9 +135,9 @@ static int vcf_get(const char *cfg, VcfState **now, VcfState **old, V9Stat *st) 
     *now = NULL; if (old) *old = NULL;
     const int fd = vfi_disk_open(cfg, O_RDONLY);
     if (fd < 0) return errno == ENOENT || errno == ENOTDIR ? 0 : -1;
-    for (int t = 0; t < 6; t++) {
+    for (int t = 0, moved = 0; t < 6; t++) {
         uint8_t b[VCF_PAGE + VCF_ROOT], root[2 * VCF_ROOT], again[VCF_PAGE + VCF_ROOT];
-        VcolSafeConfig c;
+        VcolSafeConfig c; V9Stat then;
         if (v9_fstat(fd, st)) break;
         if (!V9_ISREG(st->st_mode)) { snprintf(why, sizeof why, "it is no file"); errno = EBADMSG; break; }
         const int64_t n = vgd_raw(fd, b, sizeof b, VCF_PAGE);
@@ -153,6 +153,14 @@ static int vcf_get(const char *cfg, VcfState **now, VcfState **old, V9Stat *st) 
         if (!vcol_safe_config(vcf_reader, (void *)&fd, (uint64_t)st->st_size, &c, why, sizeof why)) {
             VcfState *a = vcf_state_of(fd, &c, &c.state[0]), *z = a && c.n > 1 ? vcf_state_of(fd, &c, &c.state[1]) : NULL;
             e = errno;
+            /* A commit between the size and the roots: the newest state would seem to lie behind the end, and the one before it would count, also for whoever changes something next. So only what was still the same afterwards */
+            const int64_t m = vgd_raw(fd, again, sizeof again, VCF_PAGE);
+            if (m >= 0) memset(again + m, 0, sizeof again - (size_t)m);
+            if (m < 0 || v9_fstat(fd, &then) || then.st_size != st->st_size || memcmp(again, b, sizeof b)) {
+                vcf_let(a); vcf_let(z); errno = EBUSY;
+                if (moved++ < 2000) { t--; if (moved > 3) v9_sleep_ms(1); }
+                continue;
+            }
             if (a && (c.n < 2 || z)) {
                 pthread_mutex_lock(&vcf_mu);
                 if (!(q = vcf_seen_of(cfg))) {
