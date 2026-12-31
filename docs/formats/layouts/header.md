@@ -80,7 +80,7 @@ A file begins with a **prefix** of 256 bytes, which speaks about the file. Behin
 | 480 | 8+8 | start and size of the contents |
 | 496 | 16 | 0 |
 
-In a history 448 .. 511 are 0. For data without a uid (from before there were uids) these files have the older form, with 320 bytes (256 in a history) and the id of the database; the page of each file says which. When data get a uid, the next change writes the new form.
+In a history 448 .. 511 are 0. For data without a uid (from before there were uids) these files have the older form, with 320 bytes (256 in a history) and the id of the database; the page of each file says which. When data get a uid, the next change writes the new form; a history keeps the form it began with.
 
 *A file that grows* (bit 1 of byte 51): a table with changes behind it, a database file, a log that is being written. Bytes 88 .. 111, 144 .. 207 and 208 .. 255 are 0. A writer sets the bit, in one write of 256 bytes, and flushes, before the first append; writing the file anew clears it. A database file always has it.
 

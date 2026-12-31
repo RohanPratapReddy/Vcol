@@ -32,7 +32,7 @@ static void c_pkg_rows(COut *o, const WJDoc *j, int64_t l, const char *before) {
         char *name = c_member_text(j, (int64_t)i, "name"), *kind = c_member_text(j, (int64_t)i, "kind"); const int64_t b = c_member(j, (int64_t)i, "bytes"), in = c_member(j, (int64_t)i, "files"); WJBuf t = {0};
         c_put(&t, before); c_put(&t, name); c_out(o, CT_TEXT, (const char *)t.p, t.n); c_out(o, CT_TEXT, kind, strlen(kind)); const uint64_t v = b >= 0 ? (uint64_t)j->node[b].v.i : 0;
         if (o->form == CP_TABLE) { c_size(v, s); c_out(o, CT_TEXT, s, strlen(s)); } else c_outf(o, CT_NUMBER, "%llu", (unsigned long long)v);
-        if (in >= 0) { c_put(&t, "/"); c_pkg_rows(o, j, in, (const char *)t.p); }
+        if (in >= 0) { wjb_put(&t, "/", 2); c_pkg_rows(o, j, in, (const char *)t.p); }
         free(t.p); free(name); free(kind);
     }
 }
