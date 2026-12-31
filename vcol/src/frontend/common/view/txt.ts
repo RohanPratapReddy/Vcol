@@ -196,13 +196,23 @@ export class Txt {
       v.text.state.update((s) => (s ? { ...s, ...r } : s));
     }
   }
+  /** The whole text. Its end is the end of the last line, and how many there are is only known when all are counted. */
+  private async all(): Promise<{ readonly text: string }> {
+    const t = this.v().text;
+    let c: { readonly lines: number; readonly all: boolean };
+    do c = await t.ask<{ lines: number; all: boolean }>({ do: 'count' });
+    while (!c.all);
+    t.state.update((s) => (s ? { ...s, ...c } : s));
+    const last = await t.ask<{ rows: readonly { text: string }[] }>({ do: 'lines', line: c.lines, count: 1, wide: WHOLE });
+    return t.ask({ do: 'text', from: [1, 0], to: [c.lines, last.rows[0]?.text.length ?? 0] });
+  }
   private async fill(): Promise<void> {
     const v = this.v();
     const m = this.m();
     const s = v.text.state()!;
     m.whole.set(s.size <= WHOLE);
     if (!m.whole()) return this.window();
-    const t = await v.text.ask<{ text: string }>({ do: 'text', from: [1, 0], to: [s.lines + 1, 0] });
+    const t = await this.all();
     m.was = t.text;
     m.text.set(t.text);
     void v.text.ask<{ words: number }>({ do: 'measure' }).then((w) => m.words.set(w), () => undefined);
@@ -307,8 +317,7 @@ export class Txt {
   }
   private async again(): Promise<void> {
     if (!this.m().whole()) return this.window();
-    const s = this.v().text.state()!;
-    const t = await this.v().text.ask<{ text: string }>({ do: 'text', from: [1, 0], to: [s.lines + 1, 0] });
+    const t = await this.all();
     this.m().text.set(t.text);
     void this.search();
   }
