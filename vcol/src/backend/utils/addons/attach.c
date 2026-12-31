@@ -243,6 +243,8 @@ static int vlb_glue(int lang, const WJDoc *d, int64_t x, const char *addon, cons
     return 0;
 }
 
+#else
+void vcol_addon_attach_done(const char *stage) { (void)stage; }       /* attach refuses on Windows and makes no folder */
 #endif
 /* ---------------------------------------------------------------- the folder */
 /* lang: python, node (also javascript, typescript), java (also kotlin), ruby, c, cpp (c++), rust. from: the library, a file or a folder. words: a JSON file of the user, or NULL.
