@@ -39,6 +39,7 @@ static const char *c_alias(const char *s) { const char *m = c_mounted(s); return
 #include "../utils/cmd/addon.c"
 #include "users.c"
 #include "../utils/cmd/fs.c"
+#include "../utils/versioning/external/cli.c"
 static char c_program[4096];                                          /* where this program is */
 #include "tui.c"
 #include "app.c"
@@ -131,7 +132,9 @@ static const COpt co_paste[] = {O_TABLE, {0, "from", CO_TEXT, "FORMAT", "csv or 
         {0, "states", CO_NUM, "N", "vacuum: keep the newest N (1)"}, {0, "older", CO_NUM, "HOURS", "vacuum: only what was replaced that long ago (24)"}, {0, "dry-run", CO_FLAG, NULL, "vacuum: only say what would go"}, O_END},
     co_step[] = {O_TABLE, {'c', "columns", CO_TEXT, "COLUMN", "the column of machines, when there are several"}, {0, "row", CO_TEXT, "N", "its row (0)"}, {0, "event", CO_TEXT, "NAME", "this event came"}, {0, "value", CO_TEXT, "JSON", "this value came"}, {0, "waited", CO_TEXT, "TIME", "so long in this state: 90, 1500ms, 2h"},
         {0, "previous", CO_TEXT, "STATE", "the state before, for transitions that go back"}, {0, "to", CO_TEXT, "STATE", "the state that the event names"}, {0, "doubts", CO_FLAG, NULL, "what looks like a mistake in the machine; ends with 1 if anything does"}, O_READ, O_END},
-    co_addon[] = {O_ADDON, O_END}, co_fs[] = {O_FS, O_END}, co_mount[] = {O_MOUNT, O_END},
+    co_addon[] = {O_ADDON, O_END}, co_fs[] = {O_FS, O_END},
+    co_dev[] = {{0, "file", CO_TEXT, "PATH", "check, build, test, run: only this file"}, {0, "input", CO_TEXT, "FILE", "run: what the program reads, - is standard input"}, {0, "limit", CO_NUM, "SECONDS", "at most so long"}, {0, "force", CO_FLAG, NULL, "keep: also over a file that is there"}, {0, "strict", CO_FLAG, NULL, "trust: every changed file asks again, not only those that decide what a build does"},
+        {0, "less", CO_FLAG, NULL, "trust: also run where this system has no locks"}, {0, "user", CO_TEXT, "NAME", "as this user of the file system"}, O_END}, co_mount[] = {O_MOUNT, O_END},
     co_net[] = {{0, "key", CO_TEXT, "FILE", "your private key, NAME.key"}, {0, "server", CO_TEXT, "FILE", "whom you expect there: its NAME.pub, or its fingerprint"},
         {0, "listen", CO_TEXT, "ADDRESS", "serve: host:port; :8266 is every address of this machine (127.0.0.1:8266)"}, {0, "clients", CO_TEXT, "FILE", "serve: who is let in, and what they may do"}, {0, "users", CO_FLAG, NULL, "serve: in place of --clients the users of vcol users that have a --net-key, with their permissions"},
         {0, "users-key", CO_TEXT, "FILE", "serve --users: NAME.key opens the file of users"}, {0, "users-master-file", CO_TEXT, "FILE", "serve --users: read its password (or that of --users-key) from FILE"},
@@ -378,6 +381,16 @@ static const CCmd c_cmds[] = {
     {"tables", "Look", "FILE", "the tables of a file and how many rows they have", "A plain .vcol file can hold several tables, a database file as well. -t NAME says which one a command means.", co_tables, 1, 1, CF_FILES, c_tables_of},
     {"external", "Convert", "[list | link NAME [PATH] | unlink NAME]", "use the LibreOffice, ffmpeg or git of this computer", "vcol external                                   which ones are there, and which may be used\nvcol external link libreoffice\nvcol external link ffmpeg /opt/ffmpeg/bin/ffmpeg\nvcol external unlink ffmpeg\n\n"
         "NAME: libreoffice, ffmpeg or git (2.40 or newer; for code in a file system). Vcol does not come with them and does not fetch them: https://www.libreoffice.org, https://ffmpeg.org, https://git-scm.com. Until one is linked it is never used. Their licences, and patents on formats, are between you and them.", co_none, 0, 3, 0, c_external},
+    {"dev", "Convert", "FILE WHAT FOLDER [WORDS] | tools | on NAME [PATH] | off NAME", "check, build, test and run code in a file system, with your compilers", "Vcol comes with no compiler and no language. It uses those that you have installed and switched on:\n"
+        "  vcol dev                               which ones are there\n  vcol dev on all                        or: on rust, on gcc /opt/gcc/bin/gcc\n\n"
+        "  vcol dev my.vcol languages /code       what is in the folder, and a proposal for its code.yaml\n"
+        "  vcol dev my.vcol trust /code           building is running: look at the files first\n"
+        "  vcol dev my.vcol build /code\n  vcol dev my.vcol test /code\n  vcol dev my.vcol run /code --file hello.c -- first second\n  vcol dev my.vcol task /code NAME       a task of code.yaml\n"
+        "  vcol dev my.vcol keep /code app bin/app     from the copy into the file; nothing else comes back\n\n"
+        "code.yaml names languages, versions, libraries and tasks in one place:\n"
+        "  vcol dev my.vcol lock /code python     the versions and hashes of the libraries\n  vcol dev my.vcol plan /code            what is there and what would be fetched\n  vcol dev my.vcol install /code         shows the same, asks, and fetches it\n\n"
+        "Everything runs in a copy, without the network and without seeing your other files. Ends with 1 when the build or a test failed.\n"
+        "  vcol dev clean                         all copies and all that was installed\n  vcol dev allow USER | forbid USER | builders     who may build here over vcol app", co_dev, 0, ANY, 0, c_dev},
     {"office", "Convert", "FILE NEW", "documents, sheets and slides into other formats, with your LibreOffice", "vcol office letter.odt letter.pdf\nvcol office old.xls new.xlsx\nvcol office slides.pptx slides.pdf --force\nvcol office --kinds\nFirst: vcol external link libreoffice. Macros are switched off; files with a password cannot be read.", co_office, 0, 2, 0, c_office},
     {"ffmpeg", "Convert", "FILE [NEW]", "sound, films and pictures, with your ffmpeg", "vcol ffmpeg film.mkv                             what is in it\nvcol ffmpeg film.mkv film.webm --width 1280\nvcol ffmpeg film.mp4 part.mp4 --from 1:30 --length 20 --video copy --audio copy\nvcol ffmpeg film.mp4 picture.png --from 12.5\nvcol ffmpeg --codecs\nFirst: vcol external link ffmpeg.", co_ffmpeg, 0, 2, 0, c_ffmpeg},
     {"pack", "Convert", "NEW.vcol [NAME=]FILE...", "several files as one plain file with a table for each", "FILE: a .vcol file. It gives all its tables; a table is called like its file, or NAME.\nvcol import data.csv all.vcol -t NAME adds a table from another kind of file, vcol rm all.vcol --drop -t NAME takes one out.", co_pack, 2, ANY, CF_CHANGES, c_pack},
@@ -597,6 +610,7 @@ int main(int argc, char **argv) {
     if (argc < 2) { c_help(NULL); rc = CX_USAGE; }
     else if (!strcmp(argv[1], "__box")) return vcol_box_serve();      /* safe/box.c: nothing else is done in this process */
     else if (!strcmp(argv[1], "__addon")) return vcol_addon_launch(argc - 2, argv + 2);      /* utils/addons/launch.c: the same */
+    else if (!strcmp(argv[1], "__work")) return vcol_work_launch(argc - 2, argv + 2);      /* utils/addons/work.c: the same for compilers */
     else if (!strcmp(argv[1], "__complete")) rc = c_complete(argc - 2, argv + 2);
     else if (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) rc = c_help(NULL);
     else if (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-V")) rc = c_version(NULL);

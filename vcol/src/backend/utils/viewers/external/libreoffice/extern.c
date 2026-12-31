@@ -124,7 +124,11 @@ static void xtn_clear(const char *path, int deep) {                   /* only wh
 #endif
         (void)v9_unlink(path); return;
     }
-    char **l = NULL; const int64_t n = deep < 40 ? sys_names(path, &l) : 0;
+    char **l = NULL;
+#ifndef _WIN32
+    if ((st.st_mode & 0700) != 0700) (void)chmod(path, 0700);         /* a folder that somebody has closed */
+#endif
+    const int64_t n = deep < 400 ? sys_names(path, &l) : 0;
     for (int64_t k = 0; k < n; k++) { if (strcmp(l[k], ".") && strcmp(l[k], "..")) { char *p = vu_path(path, l[k]); xtn_clear(p, deep + 1); free(p); } free(l[k]); }
     free(l);
 #ifdef _WIN32
@@ -308,8 +312,8 @@ static int xtn_version(const XtnKind *k, const char *path, const char *ask, char
     XtnRoom r; WJBuf b = {NULL, 0, 0}; int rc = xtn_enter(&r, err, errlen); if (rc) return rc;
     const char *const v[] = {path, ask, NULL}; XtnRun w; memset(&w, 0, sizeof w); w.heard = xtn_into; w.ctx = &b; w.limit_ms = 60000; rc = xtn_run(&r, k->name, v, &w, err, errlen); xtn_leave(&r);
     if (!rc) {
-        wjb_put(&b, "", 1); char *s = (char *)b.p; s[strcspn(s, "\r\n")] = 0; snprintf(out, room, "%s", s);
-        if (!strstr(s, k->says) && !(k->also && strstr(s, k->also))) rc = vu_fail(err, errlen, VU_E_ARG, "%s: this is not %s", path, k->name);
+        size_t n = 0; while (n < b.n && n + 1 < room && b.p[n] && b.p[n] != '\r' && b.p[n] != '\n') { out[n] = (char)b.p[n]; n++; } out[n] = 0;
+        if (!strstr(out, k->says) && !(k->also && strstr(out, k->also))) rc = vu_fail(err, errlen, VU_E_ARG, "%s: this is not %s", path, k->name);
     }
     free(b.p); return rc;
 }

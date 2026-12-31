@@ -118,6 +118,7 @@ public final class SmokeJava {
             f.folder("/notes", null); f.keepVersions(5, 0); f.put("/notes/a.txt", "hello".getBytes()); f.put("/notes/a.txt", "hello again".getBytes()); f.put("/notes/none", new byte[0]); f.write("/notes/a.txt", 0, "H".getBytes());
             must(new String(f.read("/notes/a.txt")).equals("Hello again") && f.read("/notes/none").length == 0 && f.list("/notes", null).size() == 2 && !f.versions("/notes/a.txt").isEmpty(), "a file system");
             must(String.valueOf(f.git("state", null)).contains("Git"), "git");
+            must(String.valueOf(f.code("tools", null)).contains("clang++"), "code");
             try { f.git("log", Map.of("folder", "/notes")); must(false, "a history where there is none"); } catch (VcolException e) { }
         }
         Object view = ((Map<?, ?>) Workers.view("open", Map.of("path", at("disk.vcol"), "place", "notes/a.txt", "kind", "text"))).get("view");

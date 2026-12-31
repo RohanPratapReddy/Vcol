@@ -1709,6 +1709,7 @@ def nodes(d):
         except Fail:
             pass
         assert "the secret" in str(b.sql("KEY GET k"))
+    s.end()
 
 
 def permitted(d):
@@ -2082,6 +2083,114 @@ def left(d):
     s.end()
 
 
+def build(d):
+    """code in a file system, with the compilers of this computer: off until they are switched on and the folder is trusted, and with users only for those who were named on this computer"""
+    if not shutil.which("gcc"):
+        return print("  no gcc: left out")
+    EXTERN, BUILD = 35, 13
+    data, files = os.path.join(d, "data"), os.path.join(d, "files")
+    for x in (data, files):
+        os.mkdir(x)
+    env = {k: os.path.join(d, k) for k in ("VCOL_CACHE_DIR", "VCOL_STATE_DIR")}
+    full = {**os.environ, **env, "VCOL_DATA_DIR": data, "VCOL_CONFIG_DIR": data}
+
+    def run(*a, ok=0, give=None):
+        r = subprocess.run([VCOL, *a], env=full, capture_output=True, text=True, input=give)
+        assert ok is None or r.returncode == ok, (a, r)
+        return r.stdout + r.stderr
+
+    def code(p, what, folder="/code", at="c.vcol", **k):
+        m = one(p.ask(EXTERN, (2, BUILD), *([(4, at)] if at else []), (7, json.dumps({"do": what, **({"folder": folder} if folder else {}), **k})))[-1], 10, b"")
+        t = one(m, 2, b"null") or b"null"
+        assert d not in t.decode() and "/home/" not in t.decode(), t
+        return json.loads(t)
+    f, src = os.path.join(files, "c.vcol"), os.path.join(d, "a.c")
+    with open(src, "w") as o:
+        o.write('#include <stdio.h>\nint main(int c, char **v) { char b[9] = ""; if (fgets(b, 9, stdin)) {} printf("hi %s %s\\n", c > 1 ? v[1] : "-", b); return c > 2; }\n')
+    run("fs", f, "make")
+    run("fs", f, "mkdir", "/code")
+    run("fs", f, "put", src, "/code/a.c")
+
+    # the command line
+    assert "gcc" in run("dev") and "is not trusted" in run("dev", f, "run", "/code", "--file", "a.c", ok=None)
+    run("dev", f, "trust", "/code", ok=1)
+    a = run("dev", f, "languages", "/code")
+    assert "format: 1" in a and "  c: {" in a, a
+    s = Service(files, data=data, env=env)
+    p = Page(s)
+    fails(-4, lambda: code(p, "build", file="a.c"))
+    fails(-4, lambda: p.ask(EXTERN, (2, BUILD), (7, json.dumps({"do": "on", "name": "gcc", "path": "/bin/sh"}))))
+    assert [x for x in code(p, "on", folder=None, at=None, name="gcc") if x["name"] == "gcc"][0]["on"] is True
+    state = code(p, "trust")["state"]
+    for k in ({"less": True}, {"far": False}, {"user": "x"}):
+        fails(-4, lambda: code(p, "trust", state=state, **k))
+    for what in ("allow", "builders", "forbid"):
+        fails(-4, lambda: code(p, what, folder=None, at=None))
+    code(p, "trust", state=state)
+    a = code(p, "run", file="a.c", args=["you"], input="in")
+    assert a["ok"] and a["steps"][-1]["text"] == "hi you in\n" and a["locks"] == ["files", "network"], a
+    code(p, "keep", path="vcol-build/a", to="a.out")
+    for q in ('[]', '{', '{"do":"none"}', '{"do":"build"}'):
+        fails(-1, lambda: p.ask(EXTERN, (2, BUILD), (4, "c.vcol"), (7, q)))
+    s.end()
+    assert "hi all" in run("dev", f, "run", "/code", "--file", "a.c", "--", "all") and "hi - typed" in run("dev", f, "run", "/code", "--file", "a.c", "--input", "-", give="typed")
+    run("dev", f, "run", "/code", "--file", "a.c", "--", "1", "2", ok=1)
+    assert json.loads(run("dev", f, "check", "/code", "--file", "a.c", "--json", "--quiet"))["ok"] is True
+    run("dev", f, "keep", "/code", "vcol-build/a", "b.out")
+    assert "a.out" in run("fs", f, "ls", "/code") and "b.out" in run("fs", f, "ls", "/code")
+
+    # with users: ann and low were named here, ben was not, eve is not known in the file system; low may only read the file; boss has every right, and was not named either
+    def put(name, text):
+        with open(os.path.join(d, name), "w") as o:
+            o.write(text + "\n")
+        return os.path.join(d, name)
+    master, no_ = put("master", "the password of the file"), {}
+    run("users", "init", "--master-file", master)
+    for name, may in (("boss", "all, users"), ("ann", "select, insert, update, delete"), ("ben", "select, insert, update, delete"), ("eve", "select, insert, update, delete"), ("low", "select")):
+        run("users", "add", name, "--password-file", put(name, name + " password"), "--permissions", may, "--master-file", master)
+    for x in [json.loads(x) for x in run("users", "list", "--json", "--master-file", master).splitlines() if x[:1] == "{"]:
+        no_[x["name"]] = str(x.get("idx", x.get("number", x.get("id"))))
+    for name in ("ann", "ben", "low"):
+        run("fs", f, "user-add", name, "--signin", no_[name])
+        run("fs", f, "rule", "/code", name, "grant", "all")
+    run("dev", "allow", "ann", ok=1)                                   # without --yes in a script: nothing is done
+    assert "ann" not in run("dev", "builders")
+    for name in ("ann", "low", "eve"):
+        run("dev", "allow", name, "--yes")
+    s = Service(files, more=("--master-file", master), data=data, env=env)
+    first = Page(s)
+    fails(-4, lambda: code(first, "run", file="a.c"))
+    first.ask(12, (1, "ann"), (2, "ann password"))
+
+    def as_(name):
+        q = Page(s, secret=first.secret)
+        q.ask(12, (1, name), (2, name + " password"))
+        return q
+    ann, ben, eve, low, boss = first, as_("ben"), as_("eve"), as_("low"), as_("boss")
+    run("dev", f, "trust", "/code", "--yes")
+    a = code(ann, "run", file="a.c", args=["ann"])
+    assert a["ok"] and a["steps"][-1]["text"].startswith("hi ann") and a["locks"] == ["files", "network"], a
+    code(ann, "keep", path="vcol-build/a", to="by.ann")
+    assert code(low, "languages")["languages"][0]["name"] == "c"
+    for q in (ben, eve, boss, low):                                     # low: the file system would let them, the rights on the file do not
+        fails(-4, lambda: code(q, "run", file="a.c"))
+    for what in ("trust", "distrust", "lock", "clean", "install"):
+        fails(-4, lambda: code(ann, what))
+    fails(-4, lambda: ann.ask(EXTERN, (2, BUILD), (4, "c.vcol"), (7, json.dumps({"do": "run", "folder": "/code", "file": "a.c", "user": "boss"}))))
+    for q, what in ((ann, "tools"), (ann, "off"), (boss, "off"), (boss, "on")):
+        fails(-4, lambda: code(q, what, folder=None, at=None, **({} if what == "tools" else {"name": "gcc"})))
+    assert len(code(boss, "tools", folder=None, at=None)) > 7
+    run("fs", f, "put", src, "/code/Makefile")                       # what decides has changed: nobody builds until it was looked at
+    fails(-4, lambda: code(ann, "run", file="a.c"))
+    run("dev", f, "trust", "/code", "--yes")
+    assert code(ann, "run", file="a.c")["ok"]
+    run("dev", "off", "all")
+    fails(-14, lambda: code(ann, "run", file="a.c"))
+    run("dev", "forbid", "ann")
+    fails(-4, lambda: code(ann, "run", file="a.c"))
+    s.end()
+
+
 def code(d):
     """code in a file system, with the git of this computer: off until it is switched on, and with users only what each of them may"""
     if not shutil.which("git"):
@@ -2213,7 +2322,7 @@ def last(d):                             # what was open the last time: kept for
         assert os.stat(os.path.join(state, "app-last", names[0])).st_mode & 0o777 == 0o600
 
 
-TESTS = {f.__name__: f for f in (values, autosave, pages, rights, signin, code, nodes, permitted, protected, idle, oauth, broken, together, texts, ends, works, limits, types, keys, folder, pieces, stay, workers, left, history, views, search, last)}
+TESTS = {f.__name__: f for f in (values, autosave, pages, rights, signin, code, build, nodes, permitted, protected, idle, oauth, broken, together, texts, ends, works, limits, types, keys, folder, pieces, stay, workers, left, history, views, search, last)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

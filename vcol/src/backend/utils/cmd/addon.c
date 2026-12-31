@@ -36,6 +36,7 @@ static void c_addon_start(void) {
     const DWORD n = GetModuleFileNameW(NULL, w, 4096);
     char *p = n && n < 4096 ? sys_narrow(w) : NULL;
     vcol_addons_program(VCOL_ADDON_CLI, p, c_addon_ask);
+    if (p) vcol_box_program(p);                                       /* for the launcher of compilers; nothing is unpacked apart here */
     free(p);
 #else
     vcol_addons_program(VCOL_ADDON_CLI, NULL, c_addon_ask);          /* as vcol_box_program: c_self has set it */

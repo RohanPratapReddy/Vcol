@@ -55,7 +55,6 @@ void vcol_box_program(const char *path) {
     bx_prog = path && *path ? v9_strdup(path) : NULL;
     pthread_mutex_unlock(&bx_mu);
 }
-#if BX_HERE
 static char *bx_program(void) {                                       /* free(); NULL: none was named */
     pthread_mutex_lock(&bx_mu);
     const char *p = bx_prog ? bx_prog : sys_privileged() ? NULL : getenv("VCOL_BOX");
@@ -63,7 +62,6 @@ static char *bx_program(void) {                                       /* free();
     pthread_mutex_unlock(&bx_mu);
     return r;
 }
-#endif
 
 /* the names of all tables of a file; of one that is a single table: one without a name */
 typedef void (*BxName)(void *who, const char *database, const char *table, uint64_t rows, uint64_t columns);

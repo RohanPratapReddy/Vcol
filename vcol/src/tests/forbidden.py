@@ -31,6 +31,7 @@ MAY_NAME = {("box.c", "posix_spawn"), ("box.c", "PROT_EXEC"), ("browse.c", "posi
             ("tui.c", "execvp"), ("tui.c", "_wspawnvp"),                        # vcol tui (the user, 2026-12-29) becomes the program vcol-tui beside vcol or in PATH; a file names nothing of it. In the program, not in the library
             ("term.c", "posix_spawn"), ("term.c", "CreateProcessW"),        # the terminal of a page: only this program itself with "tui"
             ("extern.c", "posix_spawn"), ("extern.c", "CreateProcessW"),        # LibreOffice, ffmpeg and git of the user, only after they were switched on
+            ("work.c", "execve"), ("work.c", "fork"), ("work.c", "CreateProcessW"),      # compilers of the user (the user, 2026-12-31): only linked ones, only for a folder that the user has said yes to, locked in. In the program, not in the library
             ("linker.c", "posix_spawnp"), ("linker.c", "ShellExecuteW")}        # "open with": a program that the user picks from the list of this computer; never one that a file names, and never a file that runs itself
 MAY_ASK = {"posix_spawn", "posix_spawnp"}                                               # so the library asks the system for it; the sources above say that nobody else does
 SYMBOLS = {"system", "popen", "execl", "execlp", "execle", "execv", "execvp", "execve", "execvpe", "execveat", "fexecve", "fork", "vfork", "posix_spawn", "posix_spawnp", "mprotect", "dlmopen", "pkey_mprotect",

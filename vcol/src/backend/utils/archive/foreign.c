@@ -301,3 +301,12 @@ static int vaf_create(const char *src, const char *file, const VacPack *o, VacRe
     if (report && !rc) { vac_report_free(report); *report = own; } else vac_report_free(&own);
     return rc;
 }
+/* into a folder that is there and empty, for others in this library. most: bytes. What was left out is told in report, as above */
+static int vaf_unpack(const char *src, const char *dir, uint64_t most, VacReport *report, char *err, size_t errlen) {
+    const int is = vaf_kind(src); if (!is) return vu_fail(err, errlen, VU_E_ARG, "%s: this is no archive that is read here (.zip, .tar, .tar.gz, .tar.zst)", src);
+    Vaf v; memset(&v, 0, sizeof v); v.src = src; v.dir = vac_dup(dir); v.r = report; v.err = err; v.errlen = errlen; const uint64_t room = cln_space(dir); v.most = room == UINT64_MAX ? most : room > VAF_FREE ? room - VAF_FREE : 0; if (most < v.most) v.most = most;
+    int rc = is == VAF_ZIP ? vaf_zip(&v) : vaf_tar(&v); if (!rc) rc = vaf_finish(&v);
+    report->files = v.files; report->bytes = v.done; for (uint64_t k = 0; k < v.nlink; k++) { free(v.link[k].path); free(v.link[k].to); }
+    for (uint64_t k = 0; k < v.nd; k++) free(v.d[k].path);
+    free(v.link); free(v.d); free(v.dir); return rc;
+}

@@ -122,6 +122,11 @@ impl FileSystem {
     pub fn git(&self, command: &str) -> Result<String> {
         self.json("git", vec![("ask", command.to_string())], "")
     }
+    /// Code in a folder, with the compilers that the user has installed and switched on: `{"do":"on","name":"all"}` once, then `{"do":"trust","folder":"/code"}`, `"build"`, `"test"`, `"run"` .. See
+    /// `utils/versioning/external/code/code.h`. The program vcol sets the locks: it has to be named in `VCOL_BOX`.
+    pub fn code(&self, command: &str) -> Result<String> {
+        self.json("code", vec![("ask", command.to_string())], "")
+    }
     /// The same as dropping it, with the error.
     pub fn close(mut self) -> Result<()> {
         self.end()

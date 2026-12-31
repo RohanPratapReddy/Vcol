@@ -208,3 +208,9 @@ func (f *FileSystem) RestoreVersion(path string, no uint64) error {
 func (f *FileSystem) Git(command map[string]any) (json.RawMessage, error) {
 	return f.Ask("git", nil, map[string]any{"ask": command})
 }
+
+// Code checks, builds, tests and runs code in a folder with the compilers that the user has installed and switched on: {"do":"on","name":"all"} once, then {"do":"trust","folder":"/code"}, "build", "test",
+// "run" .. See utils/versioning/external/code/code.h. The program vcol sets the locks: it has to be named in VCOL_BOX.
+func (f *FileSystem) Code(command map[string]any) (json.RawMessage, error) {
+	return f.Ask("code", nil, map[string]any{"ask": command})
+}

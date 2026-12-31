@@ -89,6 +89,7 @@ def main():
             assert [e["name"] for e in fs.list("/notes")] == ["a.txt", "none"] and fs.stat("/notes/a.txt")["size"] == 11
             assert fs.read_version("/notes/a.txt", fs.versions("/notes/a.txt")[-1]["no"]).lower().startswith(b"hello")
             assert fs.git("state")["name"] == "Git", fs.git("state")
+            assert "rust" in [x["name"] for x in fs.code("tools")] and fs.code("languages", "/notes")["languages"] == []
             try:
                 fs.git("log", "/notes")
                 raise AssertionError("a history where there is none")

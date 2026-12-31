@@ -490,3 +490,4 @@ static int vcol_addon_launch(int argc, char **argv) {
     return code < 120 ? (int)code : 124;
 }
 #endif
+#include "work.c"                                                    /* the second set of locks, for compilers */

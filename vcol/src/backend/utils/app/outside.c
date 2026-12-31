@@ -1,8 +1,8 @@
 /* outside.c: part of view.c. Extern (35): the LibreOffice, the ffmpeg and the git of this computer, for the page, through utils/viewers/external and utils/versioning/external. See app.proto.
  *
- * Three threads of a connection: one for what is short, one for `look` and `convert`, which may take hours, one for git. The page never says where a program lies: it can switch on only one that is found in the usual places, else whoever
+ * Four threads of a connection: one for what is short, one for `look` and `convert`, which may take hours, one for git, one for compilers. The page never says where a program lies: it can switch on only one that is found in the usual places, else whoever
  * gets hold of a page could have any program started. No whole path goes to it. Copies that are made to be looked at belong to the connection and go with it. */
-enum { WAPX_STATE = 1, WAPX_ON, WAPX_OFF, WAPX_CAN, WAPX_INFO, WAPX_WAVE, WAPX_FRAME, WAPX_LOOK, WAPX_CONVERT, WAPX_READ, WAPX_CLOSE, WAPX_GIT };
+enum { WAPX_STATE = 1, WAPX_ON, WAPX_OFF, WAPX_CAN, WAPX_INFO, WAPX_WAVE, WAPX_FRAME, WAPX_LOOK, WAPX_CONVERT, WAPX_READ, WAPX_CLOSE, WAPX_GIT, WAPX_BUILD };
 enum { WAPX_LIBREOFFICE = 1, WAPX_FFMPEG, WAPX_CODE };                /* program */
 #define WAPX_MOST (1u << 20)                                          /* bytes of one read */
 typedef int (*WapxAsk)(const char *ask, uint64_t n, WJBuf *out, char *err, size_t errlen);
@@ -19,7 +19,7 @@ static int wapx_read(PbIn r, WapxLooks *q) {
 }
 static void wapx_free(WapxLooks *q) { free(q->rel); free(q->to); free(q->json); free(q->copy); }
 static uint64_t wapx_what(PbIn r) { uint64_t what = 0; while (pb_next(&r)) if (r.f == 2 && !r.w) what = r.v; return what; }
-static int wapx_side(PbIn r) { const uint64_t what = wapx_what(r); return what == WAPX_GIT ? 4 : what == WAPX_LOOK || what == WAPX_CONVERT ? 3 : 2; }
+static int wapx_side(PbIn r) { const uint64_t what = wapx_what(r); return what == WAPX_BUILD ? 8 : what == WAPX_GIT ? 4 : what == WAPX_LOOK || what == WAPX_CONVERT ? 3 : 2; }
 static void wapx_far(void *ctx, uint64_t done, uint64_t total) {      /* how far it is: at most four times a second, and only when there is something new */
     WapxFar *f = (WapxFar *)ctx; const uint64_t now = sys_mono_ms(); if (!total || done == f->done || now - f->last < 250) return;
     f->last = now; f->done = done; wap_new(&f->o, f->id); const uint64_t at = pb_open(&f->o, 20); pb_str(&f->o, 1, "convert"); pb_num(&f->o, 2, done); pb_num(&f->o, 3, total); pb_shut(&f->o, at); (void)wap_out(f->c, &f->o, 0);
@@ -123,6 +123,24 @@ static int wapx_git(Wap *a, const WapAsked *j, const WapxLooks *q, WJBuf *out, c
     free(w.p); free(s.p); free(what); free(path); free(other); return rc;
 }
 
+/* ---- code in a file system, with compilers. json is a question of utils/versioning/external/code/code.h. Who has signed in builds as that name, only when `vcol dev allow NAME` was said on this computer, only in a file which that person may also change, and never with less than all locks. Without users
+ * the page is that of who sits here, as with the terminal. Where a program lies is not said by a page, and locks are not left out by one */
+static int wapx_build(Wap *a, const WapAsked *j, const WapxLooks *q, WJBuf *out, char *err, size_t errlen) {
+    static const char *const no[] = {"far", "user", "less"}; WJBuf w = {NULL, 0, 0}; char *what = NULL, *path = NULL; Vfs *v = NULL; int rc = VU_OK; WJDoc d; wj_init(&d); const int64_t x = q->json ? wj_parse(&d, (const uint8_t *)q->json, strlen(q->json)) : -1; if (x < 0 || d.node[x].t != WJ_OBJ) { wj_free(&d); return vu_fail(err, errlen, VU_E_ARG, "json has to be an object"); }
+    what = vj_dup(&d, ov_get(&d, x, "do")); const int tools = what && (!strcmp(what, "tools") || !strcmp(what, "on") || !strcmp(what, "off")), change = what && (!strcmp(what, "keep") || !strcmp(what, "lock")), looks = what && (!strcmp(what, "languages") || !strcmp(what, "config") || !strcmp(what, "plan") || !strcmp(what, "look"));
+    if (!what) rc = vu_fail(err, errlen, VU_E_ARG, "json: do is one of the words in code.h"); else if (!strcmp(what, "builders") || !strcmp(what, "allow") || !strcmp(what, "forbid")) rc = vu_fail(err, errlen, VU_E_PERM, "who may build here is said on the computer of this service: vcol dev %s", what);
+    else if (tools && a->o->users && (!j->manage || strcmp(what, "tools"))) rc = vu_fail(err, errlen, VU_E_PERM, !j->manage ? "only who may manage the users sees the compilers of this computer" : "compilers are switched on the computer of this service: vcol dev %s NAME", what);
+    for (size_t k = 0; k < sizeof no / sizeof *no && !rc; k++) if (ov_get(&d, x, no[k]) >= 0) rc = vu_fail(err, errlen, VU_E_PERM, "'%s' does not belong into json", no[k]);
+    if (!rc && tools && ov_get(&d, x, "path") >= 0) rc = vu_fail(err, errlen, VU_E_PERM, "where a program lies is said on the computer of this service: vcol dev on NAME PATH");
+    if (!rc) { wj_dump(&d, (uint64_t)x, 0, &w); if (j->user && !tools) { w.n--; vu_s(&w, ",\"far\":true,\"user\":"); vu_q(&w, j->name); vu_s(&w, "}"); } }
+    wj_free(&d); VfsOpt o; memset(&o, 0, sizeof o); o.read_only = !change;
+    if (!rc && !tools && !(rc = wap_view_file(a, j->text, q->folder, q->rel, !looks ? RG_SELECT | RG_INSERT | RG_UPDATE | RG_DELETE : RG_SELECT, 0, &path, err, errlen)) && !(rc = vfs_open(path, &o, &v, err, errlen)) && j->user) { uint64_t id = 0; if (!(rc = wapx_who(a, j, v, q->folder, q->rel, &id, err, errlen)) && id) rc = vfs_as(v, id, err, errlen); }
+    if (!rc) rc = vcol_code(v, (const char *)w.p, w.n, out, err, errlen);
+    if (v) { char e[300]; const int r = vfs_close(v, e, sizeof e); if (r && !rc) rc = vu_fail(err, errlen, r, "%s", e); }
+    char *dir = NULL, e[200]; const char *home = getenv("HOME"); if (!rc) { wjb_put(out, "", 1); if (!vos_dir(VOS_CACHE, 0, &dir, e, sizeof e)) vso_hide((char *)out->p, dir); if (home && home[0] == '/' && home[1]) vso_hide((char *)out->p, home); out->n = strlen((const char *)out->p); }      /* what compilers say has whole paths in it */
+    free(dir); free(w.p); free(what); free(path); return rc;
+}
+
 /* ---- one question */
 static int wapx_git_self(const char *ask, uint64_t n, WJBuf *out, char *err, size_t errlen) { return vcol_git(NULL, ask, n, out, err, errlen); }      /* state, on, off */
 static int wapx_does(WapConn *c, uint64_t id, const char *text, const WapxLooks *q, int64_t *value, WJBuf *out, char *err, size_t errlen) {
@@ -166,7 +184,7 @@ static int wapx_does(WapConn *c, uint64_t id, const char *text, const WapxLooks 
 static int wapx_run(WapConn *c, const WapAsked *j, const volatile int *stop, int64_t *value, WJBuf *out, char *err, size_t errlen) {
     WapxLooks q; WapxFar f; char no[200], *d = NULL; memset(&f, 0, sizeof f); f.c = c; f.id = j->id; int rc;
     if (wapx_read(pb_in(j->p, j->n), &q)) rc = vu_fail(err, errlen, VU_E_ARG, "a broken question");
-    else { vcol_external_watch(stop, wapx_far, &f); rc = q.what == WAPX_GIT ? wapx_git(c->a, j, &q, out, err, errlen) : wapx_does(c, j->id, j->text, &q, value, out, err, errlen); vcol_external_watch(NULL, NULL, NULL); }
+    else { vcol_external_watch(stop, wapx_far, &f); rc = q.what == WAPX_GIT ? wapx_git(c->a, j, &q, out, err, errlen) : q.what == WAPX_BUILD ? wapx_build(c->a, j, &q, out, err, errlen) : wapx_does(c, j->id, j->text, &q, value, out, err, errlen); vcol_external_watch(NULL, NULL, NULL); }
     if (rc && !vos_dir(VOS_CACHE, 0, &d, no, sizeof no)) vso_hide(err, d);      /* the folders of this service go in wap_fail */
     free(d); free(f.o.p); wapx_free(&q); return rc;
 }

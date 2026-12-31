@@ -114,6 +114,14 @@ public final class FileSystem implements AutoCloseable {
         o.put("do", what);
         return ask("git", null, null, with("ask", o));
     }
+    /** Code in a folder, with the compilers that the user has installed: what "on" with the name "all" once, then "trust", "build", "test", "run" .. options: "folder" and those of
+     *  utils/versioning/external/code/code.h. The program vcol sets the locks: it has to be named in VCOL_BOX. */
+    public synchronized Object code(String what, Map<String, ?> options) {
+        Map<String, Object> o = new LinkedHashMap<>();
+        if (options != null) o.putAll(options);
+        o.put("do", what);
+        return ask("code", null, null, with("ask", o));
+    }
     public synchronized void dataFiles(long most) { ask("data_files", null, null, with("most", most)); }
     public synchronized Map<String, Object> check(boolean quick) { return map(ask("check", null, null, with("quick", quick))); }
     public synchronized Map<String, Object> clean() { return map(ask("clean", null, null, with())); }

@@ -201,6 +201,12 @@ class FileSystem:
         ask = {k.rstrip("_"): v for k, v in options.items() if v is not None}
         return self._ask("git", ask={**ask, "do": do, **({} if folder is None else {"folder": folder})})
 
+    def code(self, do, folder=None, **options):
+        """Code in a folder of this file system, with the compilers that the user has installed: fs.code("on", name="all") once, then fs.code("trust", "/code"), ("build", "/code"), ("run", "/code", args=["a"]) ..
+        Commands and answers: vcol/src/backend/utils/versioning/external/code/code.h. The program vcol sets the locks: it has to be named in VCOL_BOX."""
+        ask = {k.rstrip("_"): v for k, v in options.items() if v is not None}
+        return self._ask("code", ask={**ask, "do": do, **({} if folder is None else {"folder": folder})})
+
     def data_files(self, most):
         self._ask("data_files", most=most)
 

@@ -1596,6 +1596,7 @@ mod tests {
         assert!(f.list("/notes", r#""most":10"#).unwrap().contains(r#""name":"empty""#) && f.stat("/notes/a.txt").unwrap().contains(r#""size":11"#));
         assert!(f.versions("/notes/a.txt").unwrap().contains(r#""no":"#));
         assert!(f.git(r#"{"do":"state"}"#).unwrap().contains("Git"));
+        assert!(f.code(r#"{"do":"tools"}"#).unwrap().contains("clang++") && f.code(r#"{"do":"build","folder":"/notes"}"#).is_err());
         assert!(f.git(r#"{"do":"log","folder":"/notes"}"#).is_err());
         f.close().unwrap();
         let v = workers::view(&format!(r#"{{"do":"open","path":{name:?},"place":"notes/a.txt","kind":"text"}}"#)).unwrap();

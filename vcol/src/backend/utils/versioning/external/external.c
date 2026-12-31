@@ -17,3 +17,4 @@ static int vxt_run(const XtnRoom *r, const char *name, const char *const *argv, 
     xtn_said(r, said, sizeof said); return *said ? vu_fail(err, errlen, VU_E_DATA, "%s: %s", name, said) : vu_fail(err, errlen, VU_E_DATA, "%s ended with an error (%d)", name, c);
 }
 #include "git/git.c"
+#include "code/code.c"

@@ -18,6 +18,7 @@ const calls = {
   removeTenant: ['tenant_remove', ['id']],
   log: ['log', ['what']], dataFiles: ['data_files', ['most']], check: ['check', ['...']], clean: ['clean', []], join: ['join', []], alike: ['alike', []],
   git: ['git', ['ask']],
+  code: ['code', ['ask']],
 };
 
 module.exports = ({ native, json, options, Turns, bad, dispose, asyncDispose }) => {

@@ -427,6 +427,9 @@ func TestFileSystem(t *testing.T) {
 	} else if b, err := f.ReadVersion("/notes/a.txt", l[len(l)-1].No); err != nil || !strings.HasPrefix(strings.ToLower(string(b)), "hello") {
 		t.Fatalf("ReadVersion: %q, %v", b, err)
 	}
+	if b, err := f.Code(map[string]any{"do": "tools"}); err != nil || !strings.Contains(string(b), `"name":"clang++"`) {
+		t.Fatal(string(b), err)
+	}
 	if b, err := f.Git(map[string]any{"do": "state"}); err != nil || !strings.Contains(string(b), `"name":"Git"`) {
 		t.Fatalf("Git: %s, %v", b, err)
 	}

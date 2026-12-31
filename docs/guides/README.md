@@ -31,6 +31,7 @@ One task each, from start to end.
 | [The terminal interface](terminal-interface.md) | A full-screen interface for the terminal. _In development._ |
 | [Viewers and editors](viewers.md) | Markdown, text, hex, Word, PDF, data and media files. _In development._ |
 | [LibreOffice and ffmpeg](external-programs.md) | Use the LibreOffice and ffmpeg that you installed yourself. _In development._ |
+| [Code and compilers](code.md) | Build, test and run code in a file, with the compilers you installed yourself. _In development._ |
 | [Security in practice](security.md) | Which protection to use against what. |
 | [Backup and recovery](backup-and-recovery.md) | Copies, damaged files and crashes. |
 | [Logs, audit and measurements](monitoring.md) | See what happens, and prove it later. |

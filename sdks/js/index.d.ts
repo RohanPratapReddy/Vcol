@@ -1065,6 +1065,9 @@ export class FileSystem {
   /** Code in a folder, kept with the git that the user has installed: { do: 'on' } once, then { do: 'make', folder: '/code' }, 'save', 'log' .. See utils/versioning/external/git/git.h */
   git(ask: { do: string; folder?: string; [key: string]: unknown }): Promise<any>;
   gitSync(ask: { do: string; folder?: string; [key: string]: unknown }): any;
+  /** Code in a folder, with the compilers that the user has installed: { do: 'on', name: 'all' } once, then { do: 'trust', folder: '/code' }, 'build', 'test', 'run' .. See utils/versioning/external/code/code.h. The program vcol sets the locks: it has to be named in VCOL_BOX */
+  code(ask: { do: string; folder?: string; [key: string]: unknown }): Promise<any>;
+  codeSync(ask: { do: string; folder?: string; [key: string]: unknown }): any;
   check(options?: { quick?: boolean }): Promise<FileReport>;
   checkSync(options?: { quick?: boolean }): FileReport;
   /** Gives the room back. */

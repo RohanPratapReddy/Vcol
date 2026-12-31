@@ -1,12 +1,12 @@
 # Programs that you add yourself
 
-LibreOffice, ffmpeg and add-ons.
+LibreOffice, ffmpeg, compilers and add-ons.
 
 > **Status:** draft. This page is no legal advice.
 
 ## What Vcol does not come with
 
-LibreOffice, ffmpeg, and decoders for formats that are not free. Vcol does not contain, link, download or recommend them. Support for LibreOffice and ffmpeg is in development; support for [add-ons](../guides/add-ons.md) is there.
+LibreOffice, ffmpeg, compilers and languages, and decoders for formats that are not free. Vcol does not contain, link or recommend them. It downloads none of them either, with one exception that you write yourself: the addresses in the `code.yaml` of [your code](../guides/code.md), when you say `install`. Support for LibreOffice and ffmpeg is in development; support for [add-ons](../guides/add-ons.md) is there.
 
 Nothing is used before you have linked it yourself.
 

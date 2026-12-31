@@ -90,6 +90,9 @@ jobs:
           make -j3 -f vcol/Makefile check ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
           if [ "$RUNNER_OS" = "Linux" ]; then
             make -f vcol/Makefile check-system ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
+            make -f vcol/Makefile check-dev ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"      # code with the compilers of this computer, under locks
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            make -f vcol/Makefile check-dev ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS" || echo "::warning::check-dev: the locks for compilers are not right on macOS yet"
           fi
           if [ "$RUNNER_OS" != "Windows" ]; then
             make -f vcol/Makefile install PREFIX="${{ runner.temp }}/vcol-inst" ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"

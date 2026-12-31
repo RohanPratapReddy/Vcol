@@ -12,6 +12,7 @@ From and to other formats.
 | [`export`](#vcol-export) | .vcol -\> CSV, JSON lines, Excel, a dump, trees or graphs |
 | [`pkg`](#vcol-pkg) | data and all that belongs to them as one file, to send or keep |
 | [`external`](#vcol-external) | use the LibreOffice or ffmpeg of this computer _(in development)_ |
+| [`dev`](#vcol-dev) | check, build, test and run code in a file system, with your compilers _(in development)_ |
 | [`office`](#vcol-office) | documents, sheets and slides into other formats, with your LibreOffice _(in development)_ |
 | [`ffmpeg`](#vcol-ffmpeg) | sound, films and pictures, with your ffmpeg _(in development)_ |
 | [`pack`](#vcol-pack) | several files as one plain file with a table for each |
@@ -133,6 +134,51 @@ vcol external unlink ffmpeg
 ```
 
 NAME: libreoffice or ffmpeg. Vcol does not come with them and does not fetch them: https://www.libreoffice.org, https://ffmpeg.org. Until one is linked it is never used. Their licences, and patents on formats, are between you and them.
+
+## `vcol dev`
+
+Check, build, test and run code in a file system, with your compilers.
+
+_In development: in no release yet._
+
+```text
+vcol dev FILE WHAT FOLDER [WORDS] | tools | on NAME [PATH] | off NAME
+```
+
+```text
+Vcol comes with no compiler and no language. It uses those that you have installed and switched on:
+  vcol dev                               which ones are there
+  vcol dev on all                        or: on rust, on gcc /opt/gcc/bin/gcc
+
+  vcol dev my.vcol languages /code       what is in the folder, and a proposal for its code.yaml
+  vcol dev my.vcol trust /code           building is running: look at the files first
+  vcol dev my.vcol build /code
+  vcol dev my.vcol test /code
+  vcol dev my.vcol run /code --file hello.c -- first second
+  vcol dev my.vcol task /code NAME       a task of code.yaml
+  vcol dev my.vcol keep /code app bin/app     from the copy into the file; nothing else comes back
+
+code.yaml names languages, versions, libraries and tasks in one place:
+  vcol dev my.vcol lock /code python     the versions and hashes of the libraries
+  vcol dev my.vcol plan /code            what is there and what would be fetched
+  vcol dev my.vcol install /code         shows the same, asks, and fetches it
+
+Everything runs in a copy, without the network and without seeing your other files. Ends with 1 when the build or a test failed.
+  vcol dev clean                         all copies and all that was installed
+  vcol dev allow USER | forbid USER | builders     who may build here over vcol app
+```
+
+| Option | Meaning |
+|---|---|
+| `--file PATH` | check, build, test, run: only this file |
+| `--input FILE` | run: what the program reads, - is standard input |
+| `--limit SECONDS` | at most so long |
+| `--force` | keep: also over a file that is there |
+| `--strict` | trust: every changed file asks again, not only those that decide what a build does |
+| `--less` | trust: also run where this system has no locks |
+| `--user NAME` | as this user of the file system |
+
+How it works, `code.yaml` and the locks: [Code and compilers](../../guides/code.md).
 
 ## `vcol office`
 

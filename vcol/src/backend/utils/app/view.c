@@ -10,7 +10,7 @@
 #include "../viewers/external/external.h"
 #include "../versioning/external/external.h"
 
-#define WAP_SIDES 8
+#define WAP_SIDES 9
 #define WAP_COPIES 32                                                 /* files that LibreOffice or ffmpeg made for one page to look at */
 #define WAP_VIEWS 32                                                  /* open views of one page */
 enum { WAPV_OPEN = 1, WAPV_ASK, WAPV_CLOSE, WAPV_KIND, WAPV_PLAIN };
@@ -242,9 +242,9 @@ static void *wap_side_run(void *own) {
         s->n--; const int off = j->off; s->busy = 1; s->now = j->id; if (!s->quit) __atomic_store_n(&s->stop, 0, __ATOMIC_RELEASE); pthread_mutex_unlock(&s->mu);
         WJBuf out = {NULL, 0, 0}; char err[1200] = "stopped"; int rc = VU_E_OTHER; int64_t value = 0;
         if (off) {}
-        else if (s->link >= 6) rc = wu_run(s->c, j, &s->stop, &value, &out, err, sizeof err);
+        else if (s->link == 6 || s->link == 7) rc = wu_run(s->c, j, &s->stop, &value, &out, err, sizeof err);
         else if (s->link == 5) rc = waps_does(s->c->a, j, &out, err, sizeof err);
-        else if (s->link >= 2) rc = wapx_run(s->c, j, &s->stop, &value, &out, err, sizeof err);
+        else if (s->link >= 2)      /* 8: compilers */ rc = wapx_run(s->c, j, &s->stop, &value, &out, err, sizeof err);
         else if (s->link) rc = wap_link_does(s->c->a, j->text, pb_in(j->p, j->n), &out, err, sizeof err);
         else { WapLooks q; rc = wap_looks_read(pb_in(j->p, j->n), &q) ? vu_fail(err, sizeof err, VU_E_ARG, "a broken question") : wap_view_does(w, s->c->a, j->text, &q, &out, err, sizeof err); wap_looks_free(&q); }
         if (rc) wap_fail(s->c, &o, j->id, rc, err); else wap_done(s->c, &o, j->id, value, &out);
@@ -271,7 +271,7 @@ static void wap_views(WapConn *c) {                                   /* only th
 static int wap_view(WapConn *c, uint64_t id, uint32_t kind, const uint8_t *p, uint64_t n, char *err, size_t errlen) {
     if (c->l) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "only files on the computer of this service are opened this way");
     if (kind == 37) { if (c->a->o->users && !c->now.manage) return vu_fail(err, errlen, VU_E_PERM, "a terminal works as the account of this service: only who may manage the users opens one"); wap_views(c); return wtm_ask(c, c->views->term, id, pb_in(p, n), err, errlen); }
-    if (kind != 33 && kind != 36 && kind != 38 && !(kind == 35 && wapx_what(pb_in(p, n)) == WAPX_GIT) && c->a->o->users && !c->now.manage) return vu_fail(err, errlen, VU_E_PERM, "other programs run as the account of this service: only who may manage the users starts them");
+    if (kind != 33 && kind != 36 && kind != 38 && !(kind == 35 && wapx_what(pb_in(p, n)) >= WAPX_GIT) && c->a->o->users && !c->now.manage) return vu_fail(err, errlen, VU_E_PERM, "other programs run as the account of this service: only who may manage the users starts them");
     wap_views(c);
     WapSide *s = &c->views->side[kind == 36 ? wu_long(pb_in(p, n)) ? 7 : 6 : kind == 38 ? 5 : kind == 35 ? wapx_side(pb_in(p, n)) : kind == 34]; const char *text = wap_text_of(c); int rc = VU_OK;
     WapAsked *j = (WapAsked *)edit_xcalloc(sizeof *j); j->id = id; j->n = n; j->p = (uint8_t *)edit_xmalloc((size_t)n + 1); if (n) memcpy(j->p, p, (size_t)n); j->text = wdr_text(c, text); if (c->a->o->users) { j->user = c->user; j->manage = c->now.manage; j->name = vu_dup(c->now.name, strlen(c->now.name)); } j->save = kind == 34 || (kind == 33 && wap_side_saves(pb_in(p, n)));
