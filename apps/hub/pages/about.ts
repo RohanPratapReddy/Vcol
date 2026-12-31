@@ -4,6 +4,7 @@ import { Shell } from '../../../packages/common/frame/shell';
 import { RowOf, Rows } from '../../../packages/common/ui/parts';
 import { Place, nameOf } from '../../../packages/common/wire/link';
 import type { HomeUse } from '../home';
+import { FileLog } from './log';
 import { Known, SIGN, What, changedWords } from '../state';
 
 /** One file, and everything that has to do with it (`places about`). */
@@ -20,7 +21,7 @@ export interface About {
 
 @Component({
   selector: 'h-about',
-  imports: [Rows],
+  imports: [FileLog, Rows],
   host: { class: 'sheet', '[style.height.%]': '100' },
   template: `
     <div class="body">
@@ -41,6 +42,9 @@ export interface About {
             <button type="button" class="link" [style]="'display: block; min-height: 30px'" (click)="u().joint.intoFiles([at()])">Put into a file system, with rights ..</button>
           </section>
         </div>
+        @if (own()) {
+          <h-log [u]="u()" [at]="at()" />
+        }
       } @else {
         <div class="wait">{{ a.error() ? 'It could not be looked at.' : 'Looking ..' }}</div>
       }
