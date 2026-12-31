@@ -1,6 +1,6 @@
 /* Code in a file system with the compilers of this computer (backend/utils/versioning/external/code). What is not installed is left out, and said.
  *   dev PART DIR VCOL      c C and everything around it, f the file code.yaml, t trust, l the locks, k what goes back, i install, s for others over a server, b broken off, two at once
- *                          r Rust, g Go, p Python, n JavaScript, x damaged input, u the glue of add-ons, w the network: libraries fetched for real (only by hand)
+ *                          r Rust, g Go, p Python, n JavaScript, x damaged input, u the glue of add-ons, h what lies above the copy, w the network: libraries fetched for real (only by hand)
  * DIR is empty, VCOL the program vcol, which sets the locks. The folders for choices and copies are in DIR, so that nothing of the user is touched */
 #include "../backend/vcol.h"
 #include "../backend/utils/utils.h"
@@ -223,10 +223,21 @@ static void glued(void) {                                             /* the cal
     disk("mine/curl", "#!/bin/sh\necho curl 9.9.10 and more\n"); DO(NULL, "{\"do\":\"tools\"}"); HAS("\"name\":\"curl\",\"on\":false"); HAS("\"name\":\"xz\""); HAS("sync"); HASNT("9.9.10"); DO(NULL, "{\"do\":\"on\",\"name\":\"curl\",\"path\":\"%s\"}", p); HAS("9.9.10");
 }
 
+static void above(void) {                                             /* files of the user in the folders above the copy, as in a home: nobody may read them, and nobody may stumble over them */
+    { char p[500]; snprintf(p, sizeof p, "%s/.cargo", dir); mkdir(p, 0700); } disk(".cargo/config.toml", "[build]\nrustflags = [\"--no-such-flag\"]\n"); disk("Cargo.toml", "[workspace]\nmembers = [\"nothing\"]\n"); disk("go.work", "go 1.20\nuse ./nothing\n"); disk("go.mod", "module above\ngo 1.20\n"); disk("package.json", "{\"type\":\"module\"}\n");
+    if (have("rust") && have("gcc")) { Vfs *v = fresh(); put(v, "/code/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"); OK(vfs_folder(v, "/code/src", -1, 0, ER)); put(v, "/code/src/main.rs", "fn main() { println!(\"rust runs\"); }\n"); trust(v, ""); DO(v, "{\"do\":\"run\",\"folder\":\"/code\"}"); HAS("rust runs"); shut(v); unlink(file); }
+    if (have("go")) {
+        Vfs *v = fresh(); put(v, "/code/go.mod", "module a\ngo 1.20\n"); put(v, "/code/main.go", "package main\n\nfunc main() { println(\"go runs\") }\n"); trust(v, ""); DO(v, "{\"do\":\"run\",\"folder\":\"/code\"}"); HAS("go runs");
+        OK(vfs_folder(v, "/code/b", -1, 0, ER)); put(v, "/code/b/go.mod", "module b\ngo 1.20\n"); put(v, "/code/b/b.go", "package b\n\nfunc Say() { println(\"b says\") }\n"); put(v, "/code/go.work", "go 1.20\nuse (\n\t.\n\t./b\n)\n"); put(v, "/code/main.go", "package main\n\nimport \"b\"\n\nfunc main() { b.Say() }\n");      /* its own one counts */
+        trust(v, ""); DO(v, "{\"do\":\"run\",\"folder\":\"/code\"}"); HAS("b says"); shut(v); unlink(file);
+    }
+    if (have("node")) { Vfs *v = fresh(); put(v, "/code/a.js", "console.log(typeof require, 'node runs');\n"); trust(v, ""); DO(v, "{\"do\":\"run\",\"folder\":\"/code\",\"file\":\"a.js\"}"); HAS("function node runs"); shut(v); }
+}
+
 int main(int c, char **v) {
     if (c < 4 || *v[2] != '/' || *v[3] != '/') { fprintf(stderr, "dev PART DIR VCOL: whole paths, or the choices of the user would be used\n"); return 2; }
     char t[400]; snprintf(dir, sizeof dir, "%s", v[2]); snprintf(file, sizeof file, "%s/code.vcol", dir); static const char *const var[] = {"VCOL_CACHE_DIR", "VCOL_CONFIG_DIR", "VCOL_STATE_DIR"}; for (int k = 0; k < 3; k++) { snprintf(t, sizeof t, "%s/%s", dir, var[k]); mkdir(t, 0700); setenv(var[k], t, 1); }
     vcol_box_program(v[3]); CHECK(!ask(NULL, "{\"do\":\"tools\"}"), "%s", er); HASNT("\"on\":true");
-    switch (*v[1]) { case 'c': in_c(); break; case 'f': file_(); break; case 't': trusting(); break; case 'l': locks(); break; case 'k': keeping(); break; case 'i': install(); break; case 's': others(); break; case 'b': broken(); break; case 'r': rust(); break; case 'g': go_(); break; case 'p': python(); break; case 'n': node(); break; case 'x': damaged(); break; case 'u': glued(); break; case 'w': network(); break; default: return 2; }
+    switch (*v[1]) { case 'c': in_c(); break; case 'f': file_(); break; case 't': trusting(); break; case 'l': locks(); break; case 'k': keeping(); break; case 'i': install(); break; case 's': others(); break; case 'b': broken(); break; case 'r': rust(); break; case 'g': go_(); break; case 'p': python(); break; case 'n': node(); break; case 'x': damaged(); break; case 'u': glued(); break; case 'h': above(); break; case 'w': network(); break; default: return 2; }
     printf("dev %s: %d checks, %d wrong\n", v[1], good_, bad_); return bad_ != 0;
 }

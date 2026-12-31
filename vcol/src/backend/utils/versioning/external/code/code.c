@@ -271,7 +271,9 @@ static int lgx_open(Lgx *l) {
     l->locked = 1; if (lgx_quiet(l->work)) return vu_fail(err, errlen, VU_E_BUSY, "something that was started for %s does not end", l->folder);
     l->src = vu_path(l->work, "src"); l->libs = vu_path(l->work, "libs"); char *t = vu_path(l->work, "tmp"), *u = vu_path(l->work, "used"); xtn_clear(t, 0); free(t); int r = VU_OK;
     for (int i = 0; i < 4 && !r; i++) { char *p = vu_path(l->work, part[i]); if (sys_is_link(p)) xtn_clear(p, 0); r = lgx_dir(p, err, errlen); free(p); }
-    WJBuf b = {NULL, 0, 0}; for (uint32_t i = 0; i < l->c.nsource; i++) vu_f(&b, "%s\n", l->c.source[i].sha); if (!r) r = vu_put_file(u, b.p ? b.p : (uint8_t *)"", b.n, VU_REPLACE, 0, err, errlen); free(b.p); free(u); return r;
+    WJBuf b = {NULL, 0, 0}; for (uint32_t i = 0; i < l->c.nsource; i++) vu_f(&b, "%s\n", l->c.source[i].sha); if (!r) r = vu_put_file(u, b.p ? b.p : (uint8_t *)"", b.n, VU_REPLACE, 0, err, errlen); free(b.p); free(u);
+    if (!r) { char *p = vu_path(l->work, "package.json"); r = vu_put_file(p, (const uint8_t *)"{}\n", 3, VU_REPLACE, 0, err, errlen); free(p); }      /* lgx_env says why */
+    return r;
 }
 
 /* ================================================================ running something */
@@ -308,6 +310,10 @@ static char **lgx_env(Lgx *l, const LgxDo *d) {
     for (size_t k = 0; k < sizeof temps / sizeof *temps; k++) lgx_env_set(&e, &n, temps[k], xtn_plain(tmp));
     for (size_t k = 0; k < sizeof set / sizeof *set; k++) lgx_env_set(&e, &n, set[k][0], set[k][1]);
     lgx_env_set(&e, &n, "CARGO_HOME", cargo); lgx_env_set(&e, &n, "GOPATH", go); lgx_env_set(&e, &n, "GOMODCACHE", gomod); lgx_env_set(&e, &n, "GOCACHE", gocache); lgx_env_set(&e, &n, "npm_config_cache", npm); lgx_env_set(&e, &n, "GOFLAGS", d->fetch ? "-modcacherw" : "-modcacherw -mod=readonly"); lgx_env_set(&e, &n, "GOPROXY", d->fetch ? "https://proxy.golang.org" : "off");
+    /* Cargo, Go and Node look for settings in every folder above the code, up to that of the user. The locks let nobody read those, and then they end with an error: ~/.cargo/config.toml, ~/go.work, ~/package.json. So they stop
+     * at the work folder. The first name is an inner one of Cargo; without it there would be the error again, and nothing would be open. Node: the package.json of lgx_open */
+    lgx_env_set(&e, &n, "__CARGO_TEST_ROOT", l->work);
+    { int own = 0; for (uint32_t k = 0; k < l->now.n && !own; k++) own = !strcmp(lgx_base(l->now.p[k].path), "go.work"); if (!own) lgx_env_set(&e, &n, "GOWORK", "off"); }
     if (l->t[LT_RUST].path) lgx_env_set(&e, &n, "RUSTC", l->t[LT_RUST].path);
     const int cc = l->t[LT_GCC].path ? LT_GCC : LT_CLANG, cxx = l->t[LT_GXX].path ? LT_GXX : LT_CLANGXX; if (l->t[cc].path) lgx_env_set(&e, &n, "CC", l->t[cc].path); if (l->t[cxx].path) lgx_env_set(&e, &n, "CXX", l->t[cxx].path);
     if (d->fetch || d->net) { static const char *const via[] = {"http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"}; for (size_t k = 0; d->fetch && k < sizeof via / sizeof *via; k++) { const char *v = getenv(via[k]); if (v) lgx_env_set(&e, &n, via[k], v); } } else lgx_env_set(&e, &n, "CARGO_NET_OFFLINE", "true");
@@ -328,6 +334,7 @@ static int lgx_go(Lgx *l, const LgxDo *d, LgxDone *r) {
     if (!d->fetch) lgx_word_path(&a, "read=", l->libs);
     if (d->write) lgx_word_path(&a, "read=", l->src);
     if (d->read) lgx_word_path(&a, "read=", d->read);
+    { char *p = vu_path(l->work, "package.json"); lgx_word_path(&a, "read=", p); free(p); }
     for (int t = 0; t < LGX_TOOLS; t++) if (l->t[t].path) lgx_word_path(&a, "read=", l->t[t].root ? l->t[t].root : l->t[t].path);
     for (uint32_t k = 0; k < l->c.nsource; k++) if (l->c.source[k].lang < 0 && &l->c.source[k] == lgx_source(l, l->c.source[k].name)) { const char *at = lgx_stored(l, &l->c.source[k]); if (at) lgx_word_path(&a, "read=", at); }
     xtn_num(&a, "net=", d->net, ""); xtn_num(&a, "less=", l->less, ""); xtn_num(&a, "memory=", (int64_t)(l->c.memory ? l->c.memory : 4096), ""); xtn_num(&a, "threads=", l->c.threads ? l->c.threads : 1024, ""); xtn_num(&a, "parent=", v9_getpid(), ""); xtn_arg(&a, "--"); xtn_args(&a, d->words); free(tmp); free(home);
