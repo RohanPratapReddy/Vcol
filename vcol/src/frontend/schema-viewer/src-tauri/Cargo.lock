@@ -4389,6 +4389,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vcol-door"
+version = "0.1.0"
+dependencies = [
+ "socket2",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "vcol-safe"
 version = "0.1.0"
 dependencies = [
@@ -4411,12 +4420,18 @@ dependencies = [
  "flate2",
  "lepton_jpeg",
  "vcol-addons",
+ "vcol-door",
  "vcol-safe",
  "vcol-safe-fs",
+ "vcol-safe-wire",
 ]
 
 [[package]]
 name = "vcol-safe-fs"
+version = "0.1.0"
+
+[[package]]
+name = "vcol-safe-wire"
 version = "0.1.0"
 
 [[package]]
