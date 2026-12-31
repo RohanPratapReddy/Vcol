@@ -148,18 +148,23 @@ static int dta_open_go(VcolData *v, LpOpt *q) {
     if (v->format == DTA_CSV) { v->sep = sep ? *sep : 0; if (!sep) { conv_Map m; memset(&m, 0, sizeof m); if (map(v->source, &m, err, errlen)) return dta_e(err); v->sep = dtc_sep(m.p, m.n, v->path); conv_unmap(&m); } }
     if ((rc = dta_source(v, 1, sheet, err, errlen))) return rc;
     if (!v->ncol) return vu_fail(err, errlen, VU_E_DATA, "%s: there are no columns in it", v->path);
+    if (v->bare) return VU_OK;
     DtaForm *f = v->now = dta_form_new(v, ++v->made, v->ncol); for (uint32_t k = 0; k < v->ncol; k++) { f->c[k].name = vu_dup(v->name[k], strlen(v->name[k])); f->c[k].from = k; if (v->format == DTA_PARQUET) dtp_type(&v->pq->c[k], &f->c[k]); }
     if (v->format != DTA_PARQUET && (rc = dta_look(v, f, err, errlen))) return rc;
     if ((rc = dta_fill(v, f, err, errlen))) return rc;
     return dta_version(f, &v->kept, err, errlen);
 }
-int vcol_data_open(const char *path, int change, const char *options, uint64_t n, VcolData **out, char *err, size_t errlen) {
-    VU_ERR; if (!path || !out) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
-    *out = NULL; LpOpt q; int rc = lp_open(&q, options, n, " format separator header as sheet ", err, errlen); VcolData *v = (VcolData *)edit_xcalloc(sizeof *v); w5map_init(&v->names); v->lock = -1; v->change = change != 0; if (!change) snprintf(v->why, sizeof v->why, "it was opened only to look at it");
+/* bare: only its cells are wanted, with dta_begin, dta_next and dta_end: no table is made of it, and vcol_data is not for it */
+static int dta_open_as(const char *path, int change, int bare, const char *options, uint64_t n, VcolData **out, char *err, size_t errlen) {
+    *out = NULL; LpOpt q; int rc = lp_open(&q, options, n, " format separator header as sheet ", err, errlen); VcolData *v = (VcolData *)edit_xcalloc(sizeof *v); w5map_init(&v->names); v->lock = -1; v->bare = bare; v->change = change != 0; if (!change) snprintf(v->why, sizeof v->why, "it was opened only to look at it");
     if (!rc && !(v->path = mde_real(path))) rc = VU_SYS(path);
     if (!rc) rc = dta_open_go(v, &q);
     lp_close(&q); if (rc) { vcol_data_close(v); return rc; }
     *out = v; return VU_OK;
+}
+int vcol_data_open(const char *path, int change, const char *options, uint64_t n, VcolData **out, char *err, size_t errlen) {
+    VU_ERR; if (!path || !out) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
+    return dta_open_as(path, change, 0, options, n, out, err, errlen);
 }
 void vcol_data_close(VcolData *v) {
     if (!v) return;

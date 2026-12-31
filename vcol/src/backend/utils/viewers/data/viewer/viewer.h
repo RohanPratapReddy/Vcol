@@ -32,7 +32,7 @@ typedef struct { uint32_t *run, n, cap; int64_t style, day; int used; WJBuf name
 typedef struct DtpFile DtpFile;
 /* dir: the private folder; lock: held as long as this program has it. loose: source is the file itself. noted: the table that the note about unsaved changes names */
 struct VcolData {
-    char *path, *dir, *source, *noted; int lock, loose; int format, may, change; char why[240]; const char *as; MdeFile file; int fresh;
+    char *path, *dir, *source, *noted; int lock, loose; int format, may, change, bare; char why[240]; const char *as; MdeFile file; int fresh;
     conv_Map map; int mapped; uint64_t rows; uint32_t ncol; W5Map names; char **name;      /* of the file as it is */
     DtaForm *now; DtaStep *step; uint32_t nstep, cstep, done; int64_t saved; uint32_t made; uint64_t kept;      /* kept: the number of the last version of the table when it was saved or opened */
     char sep, eol[3]; int header; uint64_t start; DtaSpan *head, headrow, headline;      /* CSV */

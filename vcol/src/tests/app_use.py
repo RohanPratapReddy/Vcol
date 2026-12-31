@@ -346,7 +346,228 @@ def back(d):                             # something comes back from a version, 
     assert not left, left
 
 
-TESTS = {f.__name__: f for f in (files, archives, disks, versions, back)}
+def tables(d):                           # tables and pages: looking, changing rows and columns
+    s, p, at = begin(d)
+    run = lambda *a: subprocess.run([VCOL, *a], check=True, capture_output=True, text=True).stdout
+    sql = lambda q, db="main": run("sql", at("d.vcol"), "--db", db, q)
+    with open(at("s.csv"), "w") as x:
+        x.write("id,city,x,day\n1,Rome,2.5,2026-01-02\n2,Oslo,,2026-01-03\n3,Rome,4,\n")
+    run("import", at("s.csv"), at("s.vcol"))
+    # a plain file
+    q, b = Use(p, "pages", "s.vcol"), Use(p, "blocks", "s.vcol")
+    assert q("is") is True and Use(p, "pages", "s.csv")("is") is False
+    f = q("facts")
+    t = f["tables"][0]
+    assert f["database"] is False and f["programs"] == [] and t["name"] == "s" and t["key"] == [] and t["fixed"] == "" and t["rows"] == 3 and t["database"] == "", f
+    assert t["columns"] == [{"name": "id", "type": "number"}, {"name": "city", "type": "text"}, {"name": "x", "type": "number"}, {"name": "day", "type": "date"}], t
+    rows = lambda u=q, t="s", **k: u("rows", table=t, count=1000, **k)["rows"]
+    first = [[1, "Rome", 2.5, "2026-01-02"], [2, "Oslo", None, "2026-01-03"], [3, "Rome", 4, None]]
+    assert rows() == first and rows(start=2) == first[2:]
+    g = b("run", table="s", steps=[{"do": "formula", "name": "y", "formula": "=[x]*k"}], parameters={"k": 2}, total=True)
+    assert g["total"] == 3 and [r[-1] for r in g["rows"]] == [5, 0, 8], g
+    assert "ABS" in json.dumps(b("catalog")["functions"])
+    refused(b, "run", table="s", path=at("s.vcol"))
+    assert "other files" in str(refused(b, "run", table="s", tables={"other": {"path": at("s.vcol")}}, steps=[{"do": "lookup", "table": "other", "on": [["id", "id"]]}]))
+    refused(b, "excel", table="s", as_=at("x.xlsx"))
+    full = lambda r: dict(zip(("id", "city", "x", "day"), r))
+    q("change", table="s", changes=[
+        {"row": 1, "what": "changed", "old": full(first[1]), "now": {"x": 7.25, "city": None}},
+        {"row": 0, "what": "gone", "old": full(first[0])},
+        {"row": -1, "what": "new", "now": {"id": 9, "day": "2026-05-06"}}])
+    now = [[2, None, 7.25, "2026-01-03"], [3, "Rome", 4, None], [9, None, None, "2026-05-06"]]
+    assert rows() == now, rows()
+    refused(q, "change", table="s", changes=[{"row": 0, "what": "changed", "old": full(first[1]), "now": {"x": 1}}])      # somebody was faster
+    refused(q, "change", table="s", changes=[{"row": 0, "what": "changed", "old": full(now[0]), "now": {"x": "much"}}])
+    refused(q, "change", table="s", changes=[{"row": 0, "what": "changed", "old": full(now[0]), "now": {"x": 1}}, {"row": -1, "what": "new", "now": {"nothing": 1}}])
+    refused(q, "change", table="s", changes=[{"row": 7, "what": "gone", "old": full(now[0])}])
+    assert rows() == now
+    # columns of it
+    q("column", what="add", table="s", column="note", after="id", type="text")
+    assert [c["name"] for c in q("facts")["tables"][0]["columns"]] == ["id", "note", "city", "x", "day"] and rows()[0] == [2, None, None, 7.25, "2026-01-03"]
+    refused(q, "column", what="add", table="s", column="note", type="text")
+    q("column", what="type", table="s", column="id", type="text")
+    assert rows()[1] == ["3", None, "Rome", 4, None] and q("facts")["tables"][0]["columns"][0] == {"name": "id", "type": "text"}
+    refused(q, "column", what="type", table="s", column="city", type="number")
+    assert rows()[1] == ["3", None, "Rome", 4, None]
+    q("column", what="drop", table="s", column="note")
+    n = q("save", revision=0, objects=[{"number": 0, "kind": "sheet", "name": "big", "text": {"table": "s", "steps": [{"do": "sort", "by": ["-x"]}]}}])["numbers"][0]
+    q("column", what="rename", table="s", column="x", as_="worth")
+    assert [c["name"] for c in q("facts")["tables"][0]["columns"]] == ["id", "city", "worth", "day"]
+    assert q("get", number=n)["text"]["steps"][0]["by"] == ["-worth"] and q("list", check=True)["missing"] == []
+    assert q("calc", table="s", name="twice", formula="=[worth]*2", way="values", dry=True)["sql"].startswith("SELECT")
+    refused(q, "calc", table="s", name="twice", formula="=[worth]*2", way="kept")
+    refused(q, "calc", table="s", name="twice", formula="=[nothing]*2", way="values")
+    q("calc", table="s", name="twice", formula="=[worth]/SUM([worth])", way="values")
+    assert abs(sum(r[-1] for r in rows()) - 1) < 1e-9
+    left = [n for n in os.listdir(at()) if "tmp" in n or "new" in n]
+    assert not left, left
+    # it becomes a database
+    q("database")
+    assert q("facts")["database"] is True and len(rows()) == 3
+    # a database with two that have a table of the same name
+    run("init", at("d.vcol"))
+    sql("CREATE TABLE sales (id INT PRIMARY KEY, day DATE, item TEXT NOT NULL, price DECIMAL(10,2) CHECK (price >= 0), n INT DEFAULT 1)")
+    sql("INSERT INTO sales VALUES (1,'2026-01-02','tea',1.5,2),(2,'2026-01-03','cup',5,1),(3,NULL,'Tea',2.25,9)")
+    sql("CREATE TABLE loose (a INT, b TEXT)")
+    sql("INSERT INTO loose VALUES (1,'x'),(1,'x'),(2,'y')")
+    run("db", at("d.vcol"), "create", "other")
+    sql("CREATE TABLE sales (z INT)", "other")
+    sql("INSERT INTO sales VALUES (7)", "other")
+    sql("CREATE TABLE only_here (z INT)", "other")
+    q, b = Use(p, "pages", "d.vcol"), Use(p, "blocks", "d.vcol")
+    f = q("facts")
+    assert f["database"] and [(t["database"], t["name"], t["key"]) for t in f["tables"]] == [("main", "sales", ["id"]), ("main", "loose", []), ("other", "sales", []), ("other", "only_here", [])], f
+    assert len(rows(q, "sales")) == 3 and rows(q, "sales", database="other") == [[7]] and rows(q, "only_here") == [] and b("run", table="only_here")["rows"] == []
+    c = lambda t, *l: q("change", table=t, changes=list(l))
+    up = lambda k, old, now: {"row": k - 1, "what": "changed", "key": {"id": k}, "old": old, "now": now}
+    c("sales", up(1, {"price": 1.5}, {"price": 1.75, "day": None}), {"row": 1, "what": "gone", "key": {"id": 2}}, {"row": -1, "what": "new", "now": {"id": 2, "item": "pot", "price": 10}}, {"row": -2, "what": "new", "now": {"id": 5, "item": "pan"}})
+    want = [[1, None, "tea", 1.75, 2], [2, None, "pot", 10, 1], [3, None, "Tea", 2.25, 9], [5, None, "pan", None, 1]]
+    assert sorted(rows(q, "sales")) == want, rows(q, "sales")
+    for bad in ([up(1, {"price": 1.5}, {"price": 3})], [up(3, {"price": 2.25}, {"price": 3}), up(1, {"price": 1.75}, {"price": -3})], [up(1, {}, {"id": 2})], [up(8, {"price": 1}, {"price": 3})], [up(3, {"n": 9}, {"n": 8}), {"row": -1, "what": "new", "now": {"id": 77}}]):
+        refused(c, "sales", *bad)
+    assert sorted(rows(q, "sales")) == want
+    c("loose", {"row": 1, "what": "changed", "old": {"a": 1, "b": "x"}, "now": {"b": "z"}}, {"row": 2, "what": "gone", "old": {"a": 2, "b": "y"}}, {"row": -1, "what": "new", "now": {"a": 4}})
+    assert rows(q, "loose") == [[1, "x"], [1, "z"], [4, None]], rows(q, "loose")
+    r = q("calc", table="sales", name="total", formula="=[price]*[n]", way="kept")
+    assert "GENERATED" in r["sql"] and "b1." not in r["sql"], r
+    assert {x[0]: x[-1] for x in rows(q, "sales")}[3] == 20.25
+    q("calc", table="sales", name="again", formula='=IF([item]="tea",[price],0)', way="live")
+    refused(q, "calc", table="sales", name="part", formula="=[price]/SUM([price])", way="kept")
+    q("calc", table="sales", name="part", formula="=[price]/SUM([price])", way="values")
+    assert abs(sum(x[-1] or 0 for x in rows(q, "sales")) - 1) < 1e-9
+    q("column", what="add", table="sales", column="more", type="logical")
+    q("column", what="rename", table="sales", column="more", as_="even more")
+    q("column", what="type", table="sales", column="even more", type="text")
+    q("column", what="drop", table="sales", column="again")
+    assert [x["name"] for x in q("facts")["tables"][0]["columns"]] == ["id", "day", "item", "price", "n", "total", "part", "even more"]
+    # inside an archive, and as one who may only read
+    a = Use(p, "archive", "a.vcol")
+    os.mkdir(at("in"))
+    shutil.copy(at("d.vcol"), at("in", "deep.vcol"))
+    a("pack", to="in")
+    i = Use(p, "pages", "a.vcol")
+    f = i("facts", inside="deep.vcol")
+    assert len(f["tables"]) == 4 and "inside" in f["tables"][0]["fixed"], f
+    assert len(i("rows", inside="deep.vcol", table="sales", start=1, count=2)["rows"]) == 2
+    refused(i, "facts")
+    run("perms", at("d.vcol"), "--set", "readonly")
+    assert q("facts")["tables"][0]["fixed"]
+    refused(q, "change", table="loose", changes=[{"row": -1, "what": "new", "now": {"a": 5}}])
+    s.end()
+    left = [n for r, _, l in os.walk(d) for n in l if n.endswith(".wal") or "in-" in n]
+    assert not left, left
+
+
+def flows(d):                            # rows from and to other files
+    s, p, at = begin(d)
+    run = lambda *a: subprocess.run([VCOL, *a], check=True, capture_output=True, text=True).stdout
+    rows = lambda u, t, **k: u("rows", table=t, count=1000, **k)["rows"]
+    kinds = lambda u, k=0: [c["type"] for c in u("facts")["tables"][k]["columns"]]
+    put = lambda n, t: open(at(n), "w").write(t)
+    put("s.csv", "name;when;much;code;gap\nanna;03.02.2024;1.234,50;007;n/a\nben;13.02.2024 9:05;-2,25;12;\ncid;-;3;x;4\n")
+    c = Use(p, "pages", "s.csv")
+    r = c("source")
+    assert r["kind"] == "csv" and [x["type"] for x in r["sheets"][0]["columns"]] == ["text", "text", "text", "text", "text"] and r["sheets"][0]["rows"] == 3, r
+    how = dict(header=True, dates="dmy", comma=True, empty=["n/a", "-"])
+    r = c("source", **how)
+    assert [x["type"] for x in r["sheets"][0]["columns"]] == ["text", "datetime", "number", "text", "number"], r
+    want = [["anna", "2024-02-03T00:00:00", 1234.5, "007", None], ["ben", "2024-02-13T09:05:00", -2.25, "12", None], ["cid", None, 3, "x", 4]]
+    look = c("source_rows", sheet="s.csv", count=6, **how)["rows"]
+    assert [[str(v).replace(" ", "T") if k == 1 and v else v for k, v in enumerate(x)] for x in look] == want, look
+    refused(c, "source", dates="ydm")
+    n = Use(p, "pages", "new.vcol")
+    assert n("import", tables=[{"sheet": "s.csv", "name": "new"}], to="s.csv", **how) == {"rows": 3}
+    assert kinds(n) == ["text", "datetime", "number", "text", "number"] and [[str(v)[:19].replace(" ", "T") if k == 1 and v else v for k, v in enumerate(x)] for x in rows(n, "new")] == want, rows(n, "new")
+    # a second table goes into it, and the first keeps its name
+    put("t.csv", "a,b\n" + "".join("%d,w%d\n" % (k, k % 7) for k in range(150000)) + "x,\n")
+    assert n("import", tables=[{"sheet": "t.csv", "name": "second one"}], to="t.csv") == {"rows": 150001}
+    f = n("facts")
+    assert [(t["name"], t["rows"]) for t in f["tables"]] == [("new", 3), ("second one", 150001)] and kinds(n, 1) == ["text", "text"], f
+    assert n("rows", table="second one", start=149999, count=5)["rows"] == [["149999", "w%d" % (149999 % 7)], ["x", None]]
+    was = open(at("new.vcol"), "rb").read()
+    refused(n, "import", tables=[{"sheet": "t.csv", "name": "third"}, {"sheet": "t.csv", "name": "new"}], to="t.csv")
+    assert open(at("new.vcol"), "rb").read() == was
+    # typed by hand, and with no rows
+    q = Use(p, "pages", "hand.vcol")
+    cols = [{"name": "id", "type": "number"}, {"name": "on", "type": "date"}, {"name": "at", "type": "datetime"}, {"name": "ok", "type": "logical"}, {"name": "t", "type": "text"}]
+    q("table_new", table="hand", columns=cols, data=json.dumps([[1, "2026-01-02", "2026-01-02 03:04:05", True, "x"], [2.5, None, None, None, None]]).encode())
+    assert kinds(q) == [x["type"] for x in cols] and rows(q, "hand")[1] == [2.5, None, None, None, None] and rows(q, "hand")[0][:2] == [1, "2026-01-02"], rows(q, "hand")
+    q("table_new", table="none", columns=cols, data=b"[]")
+    assert [(t["name"], t["rows"]) for t in q("facts")["tables"]] == [("hand", 2), ("none", 0)]
+    refused(q, "table_new", table="none", columns=cols, data=b"[]")
+    refused(q, "table_new", table="bad", columns=cols, data=b"[[1]]")
+    # into a database, and out of one
+    run("init", at("d.vcol"))
+    db = Use(p, "pages", "d.vcol")
+    db("import", tables=[{"sheet": "hand", "name": "hand"}, {"sheet": "none", "name": "none"}], to="hand.vcol")
+    db("import", tables=[{"sheet": "t.csv", "name": "big"}], to="t.csv")
+    assert [(t["name"], t["rows"]) for t in db("facts")["tables"]] == [("hand", 2), ("none", 0), ("big", 150001)] and rows(db, "hand") == rows(q, "hand")
+    refused(db, "import", tables=[{"sheet": "s.csv", "name": "more"}, {"sheet": "s.csv", "name": "big"}], to="s.csv")
+    assert len(db("facts")["tables"]) == 3
+    assert db("copy", table="hand", database="main", columns=["t", "id"], to="part.vcol") == {"rows": 2}
+    assert rows(Use(p, "pages", "part.vcol"), "hand") == [["x", 1], [None, 2.5]], Use(p, "pages", "part.vcol")("facts")
+    assert db("copy", sql="SELECT b, COUNT(*) AS n FROM big WHERE b IS NOT NULL GROUP BY b ORDER BY b", database="main", to="answer.vcol") == {"rows": 7}
+    assert rows(Use(p, "pages", "answer.vcol"), "answer")[0][0] == "w0"
+    refused(db, "copy", sql="DROP TABLE big", database="main", to="no.vcol")
+    refused(db, "copy", sql="SELECT 1 AS x; DROP TABLE big", database="main", to="no.vcol")
+    refused(db, "copy", table="big", to="hand.vcol")
+    assert not os.path.exists(at("no.vcol")) and len(db("facts")["tables"]) == 3
+    assert db("copy", table="big", database="main", into=True, to="part.vcol") == {"rows": 150001}
+    assert [(t["name"], t["rows"]) for t in Use(p, "pages", "part.vcol")("facts")["tables"]] == [("hand", 2), ("big", 150001)]
+    assert db("copy", to="all.vcol") == {"rows": 150003} and len(Use(p, "pages", "all.vcol")("facts")["tables"]) == 3
+    assert q("copy", to="hand2.vcol") == {"rows": 2} and len(Use(p, "pages", "hand2.vcol")("facts")["tables"]) == 2
+    # a version
+    db("copy", table="hand", to="one.vcol")
+    o = Use(p, "pages", "one.vcol")
+    refused(Use(p, "versions", "one.vcol"), "init", note="first")      # its table has a name
+    o("database")
+    Use(p, "versions", "one.vcol")("init", note="first")
+    o("change", table="hand", changes=[{"row": 0, "what": "changed", "old": {"id": 1}, "now": {"id": 77}}])
+    assert [t["name"] for t in o("facts")["tables"]] == ["hand"], "its name is gone"
+    assert o("copy", table="hand", version=1, to="then.vcol") == {"rows": 2}
+    assert rows(Use(p, "pages", "then.vcol"), "hand")[0][0] == 1 and rows(o, "hand")[0][0] == 77
+    # out to other programs, and back
+    steps = [{"do": "filter", "where": {"column": "id", "is": "at_least", "value": 1}}, {"do": "formula", "name": "twice", "formula": "=[id]*k"}]
+    for kind in ("csv", "jsonl", "parquet", "xlsx"):
+        assert q("out", kind=kind, table="hand", steps=steps, parameters={"k": 2}, formats=[], to="o." + kind) == {"rows": 2}, kind
+        o = Use(p, "pages", "o." + kind)
+        r = o("source")
+        assert r["kind"] == kind and r["sheets"][0]["rows"] == 2 and [x["name"] for x in r["sheets"][0]["columns"]] == ["id", "on", "at", "ok", "t", "twice"], (kind, r)
+        if kind == "parquet":
+            assert [x["type"] for x in r["sheets"][0]["columns"]] == ["number", "date", "datetime", "logical", "text", "number"], r
+        x = Use(p, "pages", "back-%s.vcol" % kind)
+        x("import", tables=[{"sheet": r["sheets"][0]["name"], "name": "z"}], to="o." + kind)
+        g = rows(x, "z")
+        assert g[0][0] == 1 and g[0][1] == "2026-01-02" and g[0][3] in (True, "true") and g[0][5] == 2 and g[1][0] == 2.5 and g[1][5] == 5, (kind, g)
+        refused(q, "out", kind=kind, table="hand", to="o." + kind)
+        q("out", kind=kind, table="none", to="e." + kind)
+    refused(q, "out", kind="csv", table="hand", to="o.txt")
+    # what is no table
+    assert Use(p, "pages", "junk.bin")("source")["kind"] == "" if open(at("junk.bin"), "wb").write(bytes(range(256)) * 9) else True
+    # a file in a cell
+    run("sql", at("d.vcol"), "CREATE TABLE files (id INT, f BYTEA, g VCOL)")
+    run("sql", at("d.vcol"), "INSERT INTO files VALUES (1, NULL, NULL), (2, NULL, NULL)")
+    cell = dict(table="files", column="f", row=1)
+    refused(db, "cell", **cell)
+    db("cell_put", to="hand.vcol", **cell)
+    i = db("cell", **cell)
+    assert i["kind"] == "dataset" and i["level"] == 2 and [(t["name"], t["rows"]) for t in i["tables"]] == [("hand", 2), ("none", 0)] and i["bytes"] == os.path.getsize(at("hand.vcol")), i
+    assert db("cell_rows", inner="hand", start=1, count=9, **cell)["rows"] == rows(q, "hand")[1:]
+    db("cell_out", to="taken.vcol", **cell)
+    assert open(at("taken.vcol"), "rb").read() == open(at("hand.vcol"), "rb").read()
+    whole = dict(table="files", column="g", row=0)
+    db("cell_put", to="hand.vcol", **whole)
+    assert db("cell", **whole) == i
+    refused(db, "cell_put", to="s.csv", **whole)
+    refused(db, "cell_put", to="s.csv", table="files", column="id", row=0)
+    db("cell_put", to="s.csv", **cell)
+    assert db("cell", **cell)["kind"] == ""
+    s.end()
+    left = [n for r, _, l in os.walk(d) for n in l if n.endswith((".wal", ".lock")) or "tmp" in n or ".take-" in n]
+    assert not left, left
+
+
+TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

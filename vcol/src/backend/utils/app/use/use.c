@@ -6,6 +6,7 @@
  *   use.c      one question, and what all of them need         files.c    file: bytes, copies, what lies inside
  *   arc.c      archives                                        disk.c     file systems
  *   older.c    versions                                        pages.c    tables, pages and sheets of a dataset
+ *   flow.c     rows from and to other files                doubt.c    what may be wrong in a table, pages of another file
  *   places.c   what the hub knows about all files              term.c     Term (37): vcol tui in a terminal of its own */
 typedef struct {
     WapConn *c; Wap *a; uint64_t id; const char *text, *name; int64_t user; const volatile int *stop;
@@ -141,6 +142,8 @@ static int wu_split(const WuAsk *q, const char *inside, uint64_t *version, const
 #include "disk.c"
 #include "older.c"
 #include "pages.c"
+#include "flow.c"
+#include "doubt.c"
 #include "places.c"
 #include "term.c"
 

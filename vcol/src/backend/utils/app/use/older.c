@@ -108,13 +108,18 @@ static int wu_cells(const WuAsk *q, Vvr *v, const char *path, const char *db, co
     }
     vu_s(out, "}"); wu_tab_end(&x); wu_tab_end(&y); return rc;
 }
-/* the engine of the sheets over a version. steps: a list. free(j) */
+/* the engine of the sheets over a version. It looks for a table in the database in use, so that has to be the right one */
+static int wu_over(const WuAsk *q, const char *file, const char *db, const WJBuf *ask, WJBuf *r) {
+    Vdb *d = NULL; VdbOpt o; char e[300]; memset(&o, 0, sizeof o); o.read_only = 1; int rc = vdb_open(file, &o, &d, WU_ERR(q)); if (rc) return rc;
+    if (!(rc = wap_whose(q->a, d, NULL, 0, WU_ERR(q))) && !(db && *db && vdb_is(file) == 1 && (rc = vdb_use(d, db, WU_ERR(q))))) { vdb_limits(d, 0, q->stop); rc = vcol_blocks_at(d, 1, (const char *)ask->p, ask->n, r, WU_ERR(q)); }
+    vdb_close(d, e, sizeof e); return rc;
+}
+/* steps: a list. free(j) */
 static int wu_steps(const WuAsk *q, const char *file, const char *db, const char *table, const WJBuf *steps, WJDoc *d, int64_t *rows) {
-    WJBuf w = {NULL, 0, 0}, r = {NULL, 0, 0}; char *name = NULL; vu_s(&w, "{\"do\":\"run\",\"count\":100000"); wu_q(&w, "path", file);
-    if (wu_kind(file, NULL) == WU_DATABASE && table && *table) { name = (char *)edit_xmalloc(strlen(table) + (db ? strlen(db) : 0) + 2); sprintf(name, "%s%s%s", db ? db : "", db && *db ? "." : "", table); wu_q(&w, "table", name); }
-    vu_s(&w, ",\"steps\":"); wjb_put(&w, steps->p, steps->n); vu_s(&w, "}"); int rc = vcol_blocks((const char *)w.p, w.n, &r, WU_ERR(q));
+    WJBuf w = {NULL, 0, 0}, r = {NULL, 0, 0}; vu_s(&w, "{\"do\":\"run\",\"count\":100000"); if (wu_kind(file, NULL) == WU_DATABASE && table && *table) wu_q(&w, "table", table);
+    vu_s(&w, ",\"steps\":"); wjb_put(&w, steps->p, steps->n); vu_s(&w, "}"); int rc = wu_over(q, file, db, &w, &r);
     if (!rc) { const int64_t x = wj_parse(d, r.p, r.n); if (x < 0 || (*rows = ov_get(d, x, "rows")) < 0) rc = vu_fail(WU_ERR(q), VU_E_CORRUPT, "the engine said something else"); }
-    free(name); free(w.p); free(r.p); return rc;
+    free(w.p); free(r.p); return rc;
 }
 static int wu_groups(const WuAsk *q, const char *file, const char *db, const char *table, WJBuf *out) {
     char *by = wu_text(q, "by"), *sum = wu_text(q, "sum"); WJBuf s = {NULL, 0, 0}; WJDoc d; wj_init(&d); int64_t l = -1; int rc = by && sum ? VU_OK : vu_fail(WU_ERR(q), VU_E_ARG, "by which column, and the sum of which?");
@@ -124,9 +129,9 @@ static int wu_groups(const WuAsk *q, const char *file, const char *db, const cha
 }
 /* what the values of every column are: twenty columns in one question */
 static int wu_columns(const WuAsk *q, const char *file, const char *db, const char *table, uint64_t rows, WJBuf *out) {
-    WJBuf w = {NULL, 0, 0}, r = {NULL, 0, 0}; WJDoc c; wj_init(&c); int64_t l = -1; vu_s(&w, "{\"do\":\"columns\""); wu_q(&w, "path", file); int rc;
-    if (wu_kind(file, NULL) == WU_DATABASE && table && *table) { char *name = (char *)edit_xmalloc(strlen(table) + (db ? strlen(db) : 0) + 2); sprintf(name, "%s%s%s", db ? db : "", db && *db ? "." : "", table); wu_q(&w, "table", name); free(name); }
-    vu_s(&w, "}"); if (!(rc = vcol_blocks((const char *)w.p, w.n, &r, WU_ERR(q))) && ((l = wj_parse(&c, r.p, r.n)) < 0 || (l = ov_get(&c, l, "columns")) < 0)) rc = vu_fail(WU_ERR(q), VU_E_CORRUPT, "the engine said something else");
+    WJBuf w = {NULL, 0, 0}, r = {NULL, 0, 0}; WJDoc c; wj_init(&c); int64_t l = -1; vu_s(&w, "{\"do\":\"columns\""); int rc;
+    if (wu_kind(file, NULL) == WU_DATABASE && table && *table) wu_q(&w, "table", table);
+    vu_s(&w, "}"); if (!(rc = wu_over(q, file, db, &w, &r)) && ((l = wj_parse(&c, r.p, r.n)) < 0 || (l = ov_get(&c, l, "columns")) < 0)) rc = vu_fail(WU_ERR(q), VU_E_CORRUPT, "the engine said something else");
     const uint32_t n = rc ? 0 : c.node[l].n; uint64_t at = rc ? 0 : (uint64_t)l + 1; vu_s(out, "[");
     for (uint32_t from = 0; from < n && !rc; from += 20) {
         char *name[20], *type[20]; const uint32_t m = n - from < 20 ? n - from : 20; WJBuf s = {NULL, 0, 0}; WJDoc d; wj_init(&d); int64_t a = -1; int put = 0;
@@ -315,7 +320,9 @@ static int wu_older(WuAsk *q, WJBuf *out) {
     if (!read && !change && !lim && !wu_in(own, q->what)) return wu_unknown(q);
     int rc = wu_own(q, wu_is(q, "purge") ? RG_ALL : change ? WU_CHANGE : RG_SELECT, WU_THERE, &path); if (rc) return rc;
     const int now = wu_yes(q, "now"); db = wu_text(q, "database"); table = wu_text(q, "table"); uint64_t version = 0;
-    if (wu_is(q, "is")) vu_s(out, vvr_is(path) ? "true" : "false");
+    if (wu_is(q, "init") && wu_kind(path, NULL) == WU_DATASET) { W5FileTables t; memset(&t, 0, sizeof t); if (!w5file_tables(path, &t, WU_ERR(q)) && t.named) rc = vu_fail(WU_ERR(q), VU_E_UNSUPPORTED, "a plain file whose tables have names of their own cannot keep versions yet: make a database of it first"); w5file_tables_free(&t); }
+    if (rc) {}
+    else if (wu_is(q, "is")) vu_s(out, vvr_is(path) ? "true" : "false");
     else if (wu_is(q, "brief")) rc = wu_brief(q, path, out);
     else if (wu_is(q, "lost")) rc = wu_lost(path, out);
     else if (wu_is(q, "inside")) rc = wu_states(q, path, out);
