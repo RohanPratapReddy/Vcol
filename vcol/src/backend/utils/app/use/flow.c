@@ -1,9 +1,9 @@
 /* flow.c: part of use.c. Rows that come from files of other programs, or go to them, and from one file of Vcol into another. The source is read piece by piece; the target gets all of it or nothing */
 
 /* ---- where rows go: new tables in a file that is there, or in a new one. A plain file is changed as a copy, a database in one transaction */
-typedef struct { const WuAsk *q; char *path, *base, *name, *at; int db, fresh, staged, one; uint32_t made; VuStage g; char etag[80]; WuData o; uint64_t rows; } WuLand;      /* one: the only table of a new file */
-static int wu_land_open(const WuAsk *q, const char *path, uint32_t tables, WuLand *l) {
-    V9Stat st; memset(l, 0, sizeof *l); l->q = q; l->path = vu_dup(path, strlen(path)); l->fresh = v9_stat(path, &st) != 0; l->one = l->fresh && tables == 1; const char *b = v9_base(path); const size_t n = strlen(b); l->base = vu_dup(b, wap_ends(b, ".vcol") ? n - 5 : n);
+typedef struct { const WuAsk *q; char *path, *base, *name, *at; int db, fresh, over, staged, one; uint32_t made; VuStage g; char etag[80]; WuData o; uint64_t rows; } WuLand;      /* one: the only table of a new file */
+static int wu_land_open(const WuAsk *q, const char *path, uint32_t tables, int anew, WuLand *l) {      /* anew: what is there makes room */
+    V9Stat st; memset(l, 0, sizeof *l); l->q = q; l->path = vu_dup(path, strlen(path)); l->over = !v9_stat(path, &st); l->fresh = anew || !l->over; l->one = l->fresh && tables == 1; const char *b = v9_base(path); const size_t n = strlen(b); l->base = vu_dup(b, wap_ends(b, ".vcol") ? n - 5 : n);
     if (!l->fresh && vdb_is(path) == 1) { l->db = 1; int rc = wu_data_at(q, path, 1, &l->o); if (!rc) rc = wu_table_in(q, &l->o, NULL, NULL); return rc ? rc : vdb_begin(l->o.d, 1, WU_ERR(q)); }
     int closed; if (!l->fresh && wu_kind(path, &closed) != WU_DATASET) return vu_fail(WU_ERR(q), VU_E_ARG, "%s: a table has no place in this file", b);
     uint8_t sha[32]; int rc = l->fresh ? VU_OK : vu_etag(path, 0, l->etag, WU_ERR(q)); if (!rc) rc = vu_stage_open(path, &l->g, WU_ERR(q)); if (rc) return rc;
@@ -39,7 +39,7 @@ static int wu_land_put(WuLand *l, W5In *in, uint32_t n) {             /* rows of
 static int wu_land_end(WuLand *l, int rc) {
     const WuAsk *q = l->q;
     if (l->db) { if (!rc) rc = vdb_commit(l->o.d, WU_ERR(q)); wu_data_end(&l->o); }
-    else if (l->staged) { char *t = vu_dup(l->g.tmp, strlen(l->g.tmp)); if (rc) vu_stage_abort(&l->g); else rc = vu_stage_commit(&l->g, l->fresh ? VU_CREATE : VU_REPLACE, l->fresh ? NULL : l->etag, WU_ERR(q)); tmp_beside(t); free(t); }
+    else if (l->staged) { char *t = vu_dup(l->g.tmp, strlen(l->g.tmp)); if (rc) vu_stage_abort(&l->g); else rc = vu_stage_commit(&l->g, l->over ? VU_REPLACE : VU_CREATE, l->fresh ? NULL : l->etag, WU_ERR(q)); tmp_beside(t); free(t); }
     if (l->fresh) { char *lock = vu_join(l->path, ".lock"); v9_unlink(lock); free(lock); }
     free(l->path); free(l->base); free(l->name); free(l->at); memset(l, 0, sizeof *l); return rc;
 }
@@ -200,7 +200,7 @@ static void wu_list_of(const WuAsk *q, const char *key, VNames *n) { const int64
 static int wu_own_either(const WuAsk *q, char **path) { V9Stat st; int rc = wu_own(q, RG_CREATE, WU_NEW, path); if (rc != VU_E_EXISTS) return rc; *q->err = 0; if (!(rc = wu_own(q, WU_CHANGE, WU_THERE, path)) && !v9_stat(*path, &st)) rc = may_go(*path, VCOL_MAY_APPEND, WU_ERR(q)); if (rc) { free(*path); *path = NULL; } return rc; }
 
 static int wu_import_go(const WuAsk *q, const char *from, const char *to, const WuHow *h, int64_t list, WJBuf *out) {
-    WuLand l; const uint32_t n = (uint32_t)q->d.node[list].n; int closed; const int kind = wu_kind(from, &closed); int rc = wu_land_open(q, to, n, &l); WuData o; memset(&o, 0, sizeof o); if (!rc && kind) rc = wu_data_at(q, from, 0, &o);
+    WuLand l; const uint32_t n = (uint32_t)q->d.node[list].n; int closed; const int kind = wu_kind(from, &closed); int rc = wu_land_open(q, to, n, 0, &l); WuData o; memset(&o, 0, sizeof o); if (!rc && kind) rc = wu_data_at(q, from, 0, &o);
     uint64_t at = (uint64_t)list + 1; for (uint32_t k = 0; k < n && !rc; k++, at = wj_next(&q->d, at)) {
         char *sheet = vj_dup(&q->d, ov_get(&q->d, (int64_t)at, "sheet")), *name = vj_dup(&q->d, ov_get(&q->d, (int64_t)at, "name")); VcolData *v = NULL; WuLook look; memset(&look, 0, sizeof look); if (!name || !*name) rc = vu_fail(WU_ERR(q), VU_E_ARG, "which table, and what is it called here?"); else wu_land_table(&l, name);
         if (!rc && kind) { WuFrom f; VNames none; memset(&none, 0, sizeof none); if (!(rc = wu_table(q, &o, sheet ? sheet : ""))) { if (!(rc = wu_from(q, &o, sheet, &none, &f))) rc = wu_pour(q, &f, &l); wu_from_end(&f); } }
@@ -231,7 +231,7 @@ static int wu_table_new(const WuAsk *q, WJBuf *out) {                 /* the row
     for (uint32_t k = 0; k < n && !rc; k++, at = wj_next(&q->d, at)) { char *cls = vj_dup(&q->d, ov_get(&q->d, (int64_t)at, "type")); c[k].name = vj_dup(&q->d, ov_get(&q->d, (int64_t)at, "name")); if (!c[k].name || !*c[k].name || wu_field(cls, c[k].name, &s.f[k])) rc = vu_fail(WU_ERR(q), VU_E_ARG, "a column has a name and a type"); else if (vu_schema_find(&s, c[k].name, strlen(c[k].name)) >= 0) rc = vu_fail(WU_ERR(q), VU_E_ARG, "two columns are called '%s'", c[k].name); else s.n++; free(cls); }
     if (!rc && q->ndata && ((top = wj_parse(&d, q->data, q->ndata)) < 0 || d.node[top].t != WJ_ARR)) rc = vu_fail(WU_ERR(q), VU_E_ARG, "the rows cannot be read");
     uint64_t r = (uint64_t)top + 1; for (uint64_t k = 0; !rc && top >= 0 && k < d.node[top].n; k++, r = wj_next(&d, r)) { if (d.node[r].t != WJ_ARR || d.node[r].n != n) { rc = vu_fail(WU_ERR(q), VU_E_ARG, "row %llu has another number of values than the table has columns", VU_U(k + 1)); break; } uint64_t v = r + 1; for (uint32_t i = 0; i < n; i++, v = wj_next(&d, v)) wu_col_json(&c[i], &d, (int64_t)v); }
-    VuBatch b; WuLand l; if (!rc && !(rc = wu_own_either(q, &path)) && !(rc = wu_fit(q, c, n, &s, &b))) { rc = wu_land_open(q, path, 1, &l); wu_land_table(&l, table); if (!rc) rc = wu_land_put(&l, b.in, b.n); const uint64_t rows = l.rows; rc = wu_land_end(&l, rc); vu_batch_free(&b); if (!rc) { vu_s(out, "{"); wu_n(out, "rows", rows); vu_s(out, "}"); } }
+    VuBatch b; WuLand l; if (!rc && !(rc = wu_own_either(q, &path)) && !(rc = wu_fit(q, c, n, &s, &b))) { rc = wu_land_open(q, path, 1, 0, &l); wu_land_table(&l, table); if (!rc) rc = wu_land_put(&l, b.in, b.n); const uint64_t rows = l.rows; rc = wu_land_end(&l, rc); vu_batch_free(&b); if (!rc) { vu_s(out, "{"); wu_n(out, "rows", rows); vu_s(out, "}"); } }
     for (uint32_t k = 0; k < n; k++) wu_col_end(&c[k]);
     free(c); free(s.f); wj_free(&d); free(path); free(table); return rc;
 }
@@ -248,7 +248,7 @@ static int wu_copy(const WuAsk *q, WJBuf *out) {
         VuStage g; uint8_t sha[32]; if (!rc && !(rc = vu_stage_open(to, &g, WU_ERR(q)))) { (void)v9_unlink(g.tmp); rc = vdb_is(old.path) == 1 ? vdb_backup(old.path, g.tmp, WU_ERR(q)) : ns_copy_out(old.path, g.tmp, sha, WU_ERR(q)); if (rc) vu_stage_abort(&g); else rc = vu_stage_commit(&g, wu_yes(q, "replace") ? VU_REPLACE : VU_CREATE, NULL, WU_ERR(q)); char *lock = vu_join(to, ".lock"); v9_unlink(lock); free(lock); }
     } else if (!rc) {
         WuData o; WuFrom f; WuLand l; memset(&f, 0, sizeof f); const char *b = v9_base(to); const size_t n = strlen(b); into = join && table ? vu_dup(table, strlen(table)) : sql || !table ? vu_dup(b, wap_ends(b, ".vcol") ? n - 5 : n) : vu_dup(table, strlen(table));
-        if (!(rc = wu_data_at(q, old.path, 0, &o))) { if (!(rc = wu_table(q, &o, sql ? NULL : table)) && !(rc = sql ? wu_from_sql(q, &o, sql, &f) : wu_from(q, &o, table, &cols, &f))) { rc = wu_land_open(q, to, 1, &l); wu_land_table(&l, into); if (!rc) rc = wu_pour(q, &f, &l); rows = l.rows; rc = wu_land_end(&l, rc); } if (f.o) wu_from_end(&f); wu_data_end(&o); }
+        if (!(rc = wu_data_at(q, old.path, 0, &o))) { if (!(rc = wu_table(q, &o, sql ? NULL : table)) && !(rc = sql ? wu_from_sql(q, &o, sql, &f) : wu_from(q, &o, table, &cols, &f))) { rc = wu_land_open(q, to, 1, !join, &l); wu_land_table(&l, into); if (!rc) rc = wu_pour(q, &f, &l); rows = l.rows; rc = wu_land_end(&l, rc); } if (f.o) wu_from_end(&f); wu_data_end(&o); }
     }
     if (!rc) { vu_s(out, "{"); wu_n(out, "rows", rows); vu_s(out, "}"); }
     wu_old_end(&old); vnames_free(&cols); free(from); free(to); free(table); free(sql); free(into); return rc;

@@ -1,5 +1,5 @@
 """What the pages of the five uses ask (Use 36, Term 37), over the real connection. app_use.py VCOL [TEST ..]"""
-import sys
+import math, sys
 from app import *
 import app
 
@@ -567,7 +567,142 @@ def flows(d):                            # rows from and to other files
     assert not left, left
 
 
-TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows)}
+def doubts(d):                           # what may be wrong in a table, and mending it
+    s, p, at = begin(d)
+    run = lambda *a: subprocess.run([VCOL, *a], check=True, capture_output=True, text=True).stdout
+    rows = lambda u, t, **k: u("rows", table=t, count=1000, **k)["rows"]
+    city = ["Rome", "rome", "Rome", "ROME", "Lyon", "Bern"]
+    data = [[k, city[k % 6], "%d" % (k * 3), "2026-01-%02d" % (k % 28 + 1), " a  b" if k == 7 else "a b", "0%d" % k, 1e6 if k == 9 else k % 10, "1026-05-05" if k == 3 else "2026-05-05", "x" if k == 5 else "%d.5" % k, None if k % 2 else k] for k in range(60)]
+    data.append([4, "lyon", *data[4][2:]])
+    cols = [{"name": n, "type": t} for n, t in zip(["id", "city", "num", "day", "note", "code", "far", "when", "most", "half"], ["number", "text", "text", "text", "text", "text", "number", "date", "text", "number"])]
+    run("init", at("d.vcol"))
+    for name in ("one.vcol", "d.vcol"):
+        q, b = Use(p, "pages", name), Use(p, "blocks", name)
+        q("table_new", table="t one", columns=cols, data=json.dumps(data).encode())
+        r = q("check_table", table="t one")
+        f = {x["id"]: x for x in r["findings"]}
+        assert r["rows"] == 61 and r["columns"] == 10 and sorted(f) == sorted(["twice:", "case:city", "number:num", "date:day", "spaces:note", "far:far", "time:when", "notnumber:most", "empty:half"]), sorted(f)
+        assert {k: x["rows"] for k, x in f.items()} == {"twice:": 1, "case:city": 21, "number:num": 61, "date:day": 61, "spaces:note": 1, "far:far": 1, "time:when": 1, "notnumber:most": 1, "empty:half": 30}, f
+        assert r["fine"] == [], r["fine"]
+        for k, x in f.items():                       # the condition shows these rows; a copy comes with the row that it is a copy of
+            n = b("run", table="t one", steps=[{"do": "filter", "where": x["where"]}], count=0, total=True)["total"]
+            assert n == x["rows"] + (k == "twice:"), (k, n, x)
+            if "fix" in x: b("run", table="t one", steps=x["fix"]["steps"], count=1)
+        assert f["spaces:note"]["now"] == [[" a  b", "a b"]] and sorted(f["case:city"]["now"]) == [["ROME", "Rome"], ["lyon", "Lyon"], ["rome", "Rome"]] and f["notnumber:most"]["where"]["values"] == ["x"], f
+        for bad in ("empty:half", "far:far", "notnumber:most", "case:", "x", "number:most"): refused(q, "mend", table="t one", id=bad)
+        refused(q, "mend", table="t one", id="case:city", also=True)
+        assert rows(q, "t one") == data
+        want = [list(x) for x in data]
+        for x in want: x[1], x[2], x[4] = {"rome": "Rome", "ROME": "Rome", "lyon": "Lyon"}.get(x[1], x[1]), int(x[2]), "a b"
+        assert [q("mend", table="t one", id=k)["rows"] for k in ("case:city", "spaces:note", "number:num", "date:day")] == [21, 1, 61, 61]
+        assert rows(q, "t one") == want, [x for x in zip(rows(q, "t one"), want) if x[0] != x[1]][:3]
+        assert [c["type"] for c in q("facts")["tables"][0]["columns"]][2:4] == ["number", "date"]
+        assert q("mend", table="t one", id="twice:")["rows"] == 1 and rows(q, "t one") == want[:60]
+        r = q("check_table", table="t one")
+        assert [x["id"] for x in r["findings"]] == ["far:far", "time:when", "notnumber:most", "empty:half"] and "No row is there twice" in r["fine"] and "No text is written in several ways" in r["fine"], r
+        q("table_new", table="none", columns=cols, data=b"[]")
+        assert q("check_table", table="none") == {"rows": 0, "columns": 10, "findings": [], "fine": []}
+    s.end()
+
+
+def pages_of(d):                         # a smaller file with only what some pages need, and pages that were made for another file
+    s, p, at = begin(d)
+    run = lambda *a: subprocess.run([VCOL, *a], check=True, capture_output=True, text=True).stdout
+    q = Use(p, "pages", "tea.vcol")
+    run("init", at("tea.vcol"))
+    shops = [[1, "Rome", "2001-02-03", "x"], [2, "Lyon", "2005-06-07", "y"], [3, "Bern", "2010-11-12", "z"]]
+    sales = [[k, "2025-%02d-%02d" % (k % 12 + 1, k % 5 + 1), k % 3 + 1 if k % 50 else None, "tea %d" % (k % 4), 1 + k % 7 / 4, k % 9 if k % 11 else None, "secret %d" % k] for k in range(600)]
+    typed = lambda *l: [{"name": n, "type": t} for n, t in l]
+    sc, tc = typed(("shop", "number"), ("city", "text"), ("opened", "date"), ("memo", "text")), typed(("id", "number"), ("day", "date"), ("shop", "number"), ("item", "text"), ("price", "number"), ("amount", "number"), ("note", "text"))
+    q("table_new", table="shops", columns=sc, data=json.dumps(shops).encode())
+    q("table_new", table="sales", columns=tc, data=json.dumps(sales).encode())
+    q("table_new", table="staff", columns=typed(("name", "text")), data=b'[["Ann"]]')
+    lists = lambda c: [[x["name"], x["type"]] for x in c]
+    look = {"do": "lookup", "table": "shops", "on": "shop", "take": ["city"]}
+    objs = [("table", "sales", {"key": ["id"], "columns": lists(tc), "look": {"price": {"places": 2}, "note": {"unit": "x"}}}), ("table", "shops", {"key": ["shop"], "columns": lists(sc), "label": "=[city]"}),
+            ("link", "shop of the sale", {"from": ["sales", "shop"], "to": ["shops", "shop"]}),
+            ("summary", "revenue", {"title": "Revenue", "table": "sales", "formula": "=SUM([price]*[amount])"}), ("input", "raise", {"value": 0.5}),
+            ("sheet", "Best items", {"table": "sales", "steps": [{"do": "group", "by": ["item"], "values": [{"summary": 4}, {"column": "amount", "do": "average"}, {"do": "count"}]}, {"do": "sort", "by": ["-revenue"]}]}),
+            ("summary", "margin", {"table": "sales", "formula": "revenue * (1 + raise) / SUM([amount])"}), ("sheet", "All", {"table": "sales", "steps": [{"do": "hide", "columns": ["price"]}]}),
+            ("summary", "middle", {"table": "sales", "formula": "=MEDIAN([price])"}), ("summary", "many", {"table": "sales", "formula": "=AVERAGE([price]) + MAX([amount]) - MIN(price) + COUNT([amount])"}),
+            ("page", "Overview", {"choices": [{"id": 1, "kind": "list", "column": ["shops", "city"]}, {"id": 9, "kind": "period", "column": ["sales", "day"]}], "inputs": [5], "rows": [
+                [{"id": 2, "width": 4, "kind": "number", "summary": 4, "compare": "before", "line": "month", "date": "day"}, {"id": 12, "width": 4, "kind": "number", "summary": 10}, {"id": 13, "width": 4, "kind": "number", "title": "Middle", "summary": 9}],
+                [{"id": 3, "width": 8, "kind": "chart", "table": "sales", "steps": [look], "chart": {"kind": "line", "x": {"column": "day", "unit": "month"}, "series": "city", "y": {"summary": 4}}}, {"id": 4, "width": 4, "kind": "sheet", "sheet": 6, "count": 10}],
+                [{"id": 6, "width": 6, "kind": "cross", "table": "sales", "down": ["item"], "across": [{"column": "day", "unit": "quarter"}], "values": [{"summary": 7}, {"column": "amount", "do": "max"}], "totals": True}, {"id": 7, "width": 6, "kind": "calculation", "lines": [{"name": "a", "summary": 4}, {"name": "b", "formula": "a * (1 + raise)"}]}],
+                [{"id": 14, "width": 12, "kind": "sheet", "sheet": 8}], [{"id": 5, "width": 12, "kind": "text", "text": "We earned {revenue}.", "without": [1]}]]}),
+            ("dataset", "dataset", {"title": "Tea", "first": 11, "pages": [11], "colours": {"shops.city": {"Rome": 1}, "staff.name": {"Ann": 1}}})]
+    q("save", revision=0, objects=[{"number": 0, "kind": k, "name": n, "text": t} for k, n, t in objs])
+    ids = [2, 12, 3, 4, 6, 7, 5]
+    picks = [{}, {"1": ["Rome"]}, {"1": ["Lyon", None], "9": {"from": "2025-02-01", "to": "2025-04-30"}}]
+    def same(a, b):                       # numbers worked out in another order
+        if isinstance(a, float) or isinstance(b, float): return a is not None and b is not None and math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
+        if isinstance(a, list): return isinstance(b, list) and len(a) == len(b) and all(map(same, a, b))
+        if isinstance(a, dict): return isinstance(b, dict) and a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+        return a == b
+    ask = lambda u, i, c: u("run", page=11, block=i, choices=c, inputs={"raise": 0.25})["answer"]
+    for how in ("sums", "rows"):
+        dry = q("part", objects=[11], how=how, dry=True)
+        goes = {(c["table"], c["name"]): c["goes"] for c in dry["columns"]}
+        assert dry["of"] == 604 and goes["staff", "name"] == "no" and goes["shops", "city"] == goes["shops", "shop"] == "yes" and goes["shops", "memo"] == "no", dry
+        assert goes["sales", "price"] == ("sums" if how == "sums" else "yes") and goes["sales", "note"] == ("no" if how == "sums" else "yes") and all(c["why"] for c in dry["columns"]), goes
+        assert [x["block"] for x in dry["left_out"]] == (["Middle", "sheet"] if how == "sums" else []) and all(x["why"] and x["page"] == 11 for x in dry["left_out"]), dry["left_out"]
+        name = how + ".vcol"
+        refused(q, "part", objects=[11], how=how, to="tea.vcol")
+        r = q("part", objects=[11], how=how, to=name)
+        assert r == dry
+        n = Use(p, "pages", name)
+        f = {t["name"]: t for t in n("facts")["tables"]}
+        assert sorted(f) == ["sales", "shops"] and sum(t["rows"] for t in f.values()) == r["rows"] and (how == "rows") == (f["sales"]["rows"] == 600), f
+        raw = open(at(name), "rb").read()
+        assert (b"secret 5" in raw) <= (how == "rows") and [c["name"] for c in f["shops"]["columns"]] == ["shop", "city"]
+        l = n("list", check=True)
+        assert not l["missing"] and not l["problems"], l
+        for c in picks:
+            for i in ids + [13, 14][: 0 if how == "sums" else 2]: assert same(ask(q, i, c), ask(n, i, c)), (how, i, c, ask(q, i, c), ask(n, i, c))
+        if how == "sums": assert [b["id"] for x in n("get", number=11)["text"]["rows"] for b in x] == ids
+        refused(q, "part", objects=[11], how=how, to=name)
+        refused(q, "part", objects=[11], how=how, to=name, replace=True)      # a Vcol file never makes room for another
+        n = Use(p, "pages", "one " + name)
+        assert q("part", objects=[6], how=how, to="one " + name)["left_out"] == [] and [t["name"] for t in n("facts")["tables"]] == ["sales"]
+        assert same(n("run", sheet=6), {**q("run", sheet=6), "revision": n("list")["revision"]}), (n("run", sheet=6), q("run", sheet=6))
+    refused(q, "part", objects=[4], how="rows", dry=True)
+    refused(q, "part", objects=[8], how="sums", to="no.vcol")
+    assert q("part", objects=[8], how="sums", dry=True)["left_out"][0]["page"] == 8 and not os.path.exists(at("no.vcol"))
+    # the same pages beside another database: its names differ
+    o = Use(p, "pages", "other.vcol")
+    run("init", at("other.vcol"))
+    sc[1]["name"], tc[5]["name"] = "town", "pieces"
+    o("table_new", table="shops", columns=sc, data=json.dumps(shops).encode())
+    o("table_new", table="sold", columns=tc, data=json.dumps(sales).encode())
+    Use(p, "config", "tea.vcol")("out", name="tea.dvcol", to="other.dvcol")
+    assert o("list")["other_file"]
+    before = o("list")
+    r = o("foreign")
+    needs = {(x["table"], x.get("column")): (x["found"], x["how"]) for x in r["needs"]}
+    assert needs["shops", None] == ("shops", "same") and needs["shops", "city"] == ("town", "place") and needs["shops", "shop"] == ("shop", "same") and needs["sales", None] == ("", ""), needs
+    assert [(x["name"], x["fit"]) for x in r["objects"]][-1] == ("Overview", 0), r["objects"]
+    run("sql", at("other.vcol"), "ALTER TABLE sold RENAME COLUMN pieces TO amount")
+    r = o("foreign")
+    needs = {(x["table"], x.get("column")): (x["found"], x["how"]) for x in r["needs"]}
+    assert needs["sales", None] == ("sold", "place") and needs["sales", "amount"] == ("amount", "same") and [(x["name"], x["blocks"], x["fit"]) for x in r["objects"]] == [("Best items", 1, 1), ("All", 1, 1), ("Overview", 9, 9)], r
+    refused(o, "save", revision=before["revision"], objects=[])
+    answers = [{k: v for k, v in (("table", x["table"]), ("column", x.get("column")), ("to", x["found"])) if v is not None} for x in r["needs"]]
+    refused(o, "adopt", answers=[{"table": "sales", "to": "nowhere"}])
+    refused(o, "adopt", answers=[{"table": "shops", "column": "shop", "to": "town"}])
+    assert o("list") == before
+    o("adopt", answers=answers)
+    l = o("list", check=True)
+    assert not l.get("other_file") and not l["missing"] and not l["problems"], l
+    for i in ids: assert same(ask(q, i, {}), ask(o, i, {})), (i, ask(q, i, {}), ask(o, i, {}))
+    name = o("disown")["name"]
+    assert name == "other.dvcol.old" and os.path.getsize(at(name)) > 1000 and o("list")["objects"] == []
+    refused(o, "disown")
+    s.end()
+    left = [n for r, _, l in os.walk(d) for n in l if n.endswith((".wal", ".lock")) or "tmp" in n]
+    assert not left, left
+
+
+TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows, doubts, pages_of)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

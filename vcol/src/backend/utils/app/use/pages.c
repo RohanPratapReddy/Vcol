@@ -468,7 +468,7 @@ static int wu_pages(WuAsk *q, WJBuf *out) {
     if (wu_is(q, "column")) return wu_column(q, out);
     if (wu_is(q, "calc")) return wu_calc(q, out);
     if (wu_is(q, "database")) { char *path = NULL; if (!(rc = wu_own(q, RG_ALL, WU_THERE, &path)) && !(rc = vdb_is(path) == 1 ? VU_OK : vdb_init(path, NULL, WU_ERR(q)))) vu_s(out, "{\"done\":1}"); free(path); return rc; }
-    if (wu_in(" check_table mend foreign adopt disown ", q->what)) return wu_doubts(q, out);
+    if (wu_in(" check_table mend foreign adopt disown part ", q->what)) return wu_doubts(q, out);
     return wu_flows(q, out);
 }
 static int wu_blocks(WuAsk *q, WJBuf *out) {

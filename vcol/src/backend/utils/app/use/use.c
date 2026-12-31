@@ -6,7 +6,8 @@
  *   use.c      one question, and what all of them need         files.c    file: bytes, copies, what lies inside
  *   arc.c      archives                                        disk.c     file systems
  *   older.c    versions                                        pages.c    tables, pages and sheets of a dataset
- *   flow.c     rows from and to other files                doubt.c    what may be wrong in a table, pages of another file
+ *   flow.c     rows from and to other files                doubt.c    what may be wrong in a table
+ *   part.c     a smaller file with some pages, pages of another file
  *   places.c   what the hub knows about all files              term.c     Term (37): vcol tui in a terminal of its own */
 typedef struct {
     WapConn *c; Wap *a; uint64_t id; const char *text, *name; int64_t user; const volatile int *stop;
@@ -144,6 +145,7 @@ static int wu_split(const WuAsk *q, const char *inside, uint64_t *version, const
 #include "pages.c"
 #include "flow.c"
 #include "doubt.c"
+#include "part.c"
 #include "places.c"
 #include "term.c"
 
@@ -213,7 +215,7 @@ static int wu_read(PbIn r, WuAsk *q) {
 }
 /* which questions take long: they have a thread of their own, so that nobody who only looks waits for them */
 static int wu_long(PbIn r) {
-    static const char *const many = " check tidy test clean repack pack unpack join alike verify rebuild purge squash complete export import copy part out mend merge revert finish bring bring_table bring_files count proof take cell_out cell_put database commit init below find ";
+    static const char *const many = " check tidy test clean repack pack unpack join alike verify rebuild purge squash complete export import copy part out mend merge revert finish bring bring_table bring_files count proof take check_table cell_out cell_put database commit init below find ";
     int yes = 0; while (pb_next(&r)) if (r.f == 4 && r.w == 2) { WJDoc d; wj_init(&d); const int64_t x = wj_parse(&d, r.s, r.v); char *w = x >= 0 && d.node[x].t == WJ_OBJ ? vj_dup(&d, ov_get(&d, x, "do")) : NULL; yes = w && wu_in(many, w); free(w); wj_free(&d); }
     return yes;
 }
