@@ -490,7 +490,7 @@ static int line_lock(int fd, uint64_t at, uint64_t n, int how) {     /* 1: alone
     OVERLAPPED o = {0}; o.Offset = (DWORD)at; o.OffsetHigh = (DWORD)(at >> 32);
     HANDLE h = (HANDLE)_get_osfhandle(fd);
     const BOOL ok = how < 0 ? UnlockFileEx(h, 0, (DWORD)n, (DWORD)(n >> 32), &o) : LockFileEx(h, LOCKFILE_FAIL_IMMEDIATELY | (how ? LOCKFILE_EXCLUSIVE_LOCK : 0), 0, (DWORD)n, (DWORD)(n >> 32), &o);
-    if (!ok) errno = GetLastError() == ERROR_LOCK_VIOLATION ? EWOULDBLOCK : EIO;
+    if (!ok) errno = v9_no_lock();
     return ok ? 0 : -1;
 }
 static int line_free(int fd, uint64_t at, uint64_t n) { if (!n) return 1; if (line_lock(fd, at, n, 0)) return 0; line_lock(fd, at, n, -1); return 1; }

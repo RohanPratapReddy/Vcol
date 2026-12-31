@@ -3481,7 +3481,7 @@ out:
 typedef struct VAhead { EncMade *made; W5Op *op; uint32_t n; int adds; uint64_t gen; W5Keep keep; WJBuf head; } VAhead;      /* db/ahead.c. op: the operations as they were encoded, NULL: as they are given */
 /* a waiting change: deep copies. gone: its values lie in files, those of a (new rows, as they will stand in the database) or of val (one plain table for every operation with values); then top has the
  * largest number of every column of whole numbers */
-typedef struct { char *db, *table; W5Op *op; uint32_t n; int adds; W5Keep keep; int kept; char *label, *scope; int gone; VAhead *a; Files val; int64_t *top; } VChg;
+typedef struct { char *db, *table; W5Op *op; uint32_t n; int adds; W5Keep keep; int kept; char *label, *scope; uint32_t days; uint64_t *made; int gone; VAhead *a; Files val; int64_t *top; } VChg;
 typedef struct { char file[33], db[33], tab[33], *dn, *table, *json; uint64_t v; } VNoted;      /* what a transaction that changes tables wants the companion file to say. table NULL: about the database */
 typedef struct { char *name; uint32_t n, notes, late; uint64_t end; } VSave;      /* end: of the state of a transaction that changes tables, 0: it did not yet */
 typedef struct { char *db, *table, *tmp; uint32_t at; int there; } VMine;      /* a table with the changes [0, at) of this transaction as a file of its own; there: it has rows, so the file exists */
@@ -3501,7 +3501,7 @@ struct Vdb {
     uint64_t weight, weight_next; uint32_t floor;                    /* db/ahead.c. weight: bytes of the waiting changes in memory; floor: a running command counts from this change on */
     struct { char *name, *path, *tmp; Vdb *d; } *link; uint32_t nlink;      /* vdb_link; tmp: goes with it. A name that begins with a sign below ' ' is one that only a FROM named (code/files.c) */
     void *arc; char *arcf;                                           /* the archive that archive_read has open during a command, and its path */
-    int keep, broken, no_files, page, still, plain; const char *label, *scope;           /* keep: the next change keeps a version. broken: a command of this transaction failed. page: with no_files, but what lies in the .qvcol may be changed (the page of the person who works here). no_files: commands may not name files */
+    int keep, broken, no_files, page, still, plain; const char *label, *scope; uint32_t days; uint64_t *made;           /* keep: the next change keeps a version. broken: a command of this transaction failed. page: with no_files, but what lies in the .qvcol may be changed (the page of the person who works here). no_files: commands may not name files */
     int (*reach)(void *ctx, const char *path, char *err, size_t errlen); void *reach_ctx;      /* with page: the files that a cluster of files may have here (0: this one). NULL: none */
     void *lookers;                                                   /* the run (code/step.c) that looks at a text while it is carried out */
     uint64_t mem_max; const volatile int *stop;                      /* for commands: memory for one (0: 256 MiB), and a flag that ends it */
@@ -3599,6 +3599,9 @@ static int vr_rebuild(VReg *r, VrDb *only, int fd, uint64_t *pos, uint8_t types[
     r->npg = (r->ndb + VR_PAGE - 1) / VR_PAGE;
     r->pg = (VrPage *)conv_xrealloc(r->pg, ((size_t)r->npg + 1) * sizeof *r->pg);
     for (uint32_t k = 0; k < r->npg; k++) r->pg[k] = (VrPage){.dirty = 1};
+    uint64_t all = 0; V9Part tell;
+    for (uint32_t k = 0; k < r->ndb; k++) for (uint32_t q = 0; q < r->db[k].nt; q++) for (uint32_t z = 0; z < r->db[k].t[q].nseg; z++) all += r->db[k].t[q].seg[z].len;
+    v9_part_begin(&tell, "copying", all);
     for (uint32_t k = 0; k < r->ndb; k++) {
         VrDb *d = &r->db[k];
         d->page = k / VR_PAGE; d->dirty = d->head_new = 1; d->npg = (d->nt + VR_PAGE - 1) / VR_PAGE;
@@ -3607,10 +3610,10 @@ static int vr_rebuild(VReg *r, VrDb *only, int fd, uint64_t *pos, uint8_t types[
         for (uint32_t q = 0; q < d->nt; q++) {
             VrTab *t = &d->t[q];
             t->page = q / VR_PAGE; t->dirty = t->head_new = 1; t->nlist = 0;
-            for (uint32_t z = 0; z < t->nseg; z++) { const int from = t->seg[z].reserved ? r->walfd : r->fd; if (vd_types(from, t->seg[z].off, types) || vt_copy(from, t->seg[z].off, t->seg[z].len, fd, pos, &t->seg[z].off)) return VU_SYS("copy"); t->seg[z].reserved = 0; memset(&t->seg[z].page, 0, sizeof t->seg[z].page); }
+            for (uint32_t z = 0; z < t->nseg; z++) { const int from = t->seg[z].reserved ? r->walfd : r->fd; if (vd_types(from, t->seg[z].off, types) || vt_copy(from, t->seg[z].off, t->seg[z].len, fd, pos, &t->seg[z].off)) { rc = VU_SYS("copy"); v9_part_end(&tell); return rc; } t->seg[z].reserved = 0; v9_part_add(&tell, t->seg[z].len); memset(&t->seg[z].page, 0, sizeof t->seg[z].page); }
         }
     }
-    r->ngone = 0; r->salt = 0;
+    v9_part_end(&tell); r->ngone = 0; r->salt = 0;
     return VU_OK;
 }
 /* r as a file of its own at the name of the stage. It keeps what its file is and what may be done with it (partition file, version, permissions), unless r->other says it is another database:
@@ -4339,7 +4342,7 @@ static int vd_foreign_ok(VTx *x, VrDb *b, VrTab *t, const VRules *r, const VuSch
     }
     return rc;
 }
-typedef struct { int keep; const char *label, *scope; int calc, ghost; } VKeep;       /* keep: the old values stay as a version. calc: computed columns are filled already. ghost: see vd_run */
+typedef struct { int keep; const char *label, *scope; int calc, ghost; uint32_t days; uint64_t *made; } VKeep;       /* keep: the old values stay as a version. calc: computed columns are filled already. ghost: see vd_run */
 static int vd_run(VTx *x, const char *db, const char *table, const W5Op *ops, uint32_t n, VKeep v, VAhead *h, char *err, size_t errlen);
 
 static int vdb_create_go(Vdb *d, const VdbTable *t, char *err, size_t errlen) {
@@ -4379,7 +4382,7 @@ static int vdb_create_go(Vdb *d, const VdbTable *t, char *err, size_t errlen) {
         if (!rc) rc = vp_of(n, &p, err, errlen);
         if (!rc) rc = vp_key_ok(r, &p, err, errlen);
         for (uint32_t k = 0; k < p.by.n && !rc; k++) { int64_t at = vu_schema_find(&c, p.by.c[k], strlen(p.by.c[k])); if (at < 0 || !vt_structured(c.f[at].type)) rc = vu_fail(err, errlen, VU_E_SCHEMA, "storage: '%s' is no column that can divide the rows", p.by.c[k]); }
-        if (!rc && t->ncols && t->cols[0].rows) { W5Op op = {.op = W5OP_APPEND, .in = t->cols, .ncols = t->ncols}; char *dn = v9_strdup(b->name); rc = vd_run(x, dn, t->name, &op, 1, (VKeep){0, NULL, NULL, 0}, NULL, err, errlen); free(dn); }
+        if (!rc && t->ncols && t->cols[0].rows) { W5Op op = {.op = W5OP_APPEND, .in = t->cols, .ncols = t->ncols}; char *dn = v9_strdup(b->name); rc = vd_run(x, dn, t->name, &op, 1, (VKeep){0}, NULL, err, errlen); free(dn); }
         vnames_free(&p.by); vu_schema_free(&c); free(j.p); free(blk.p); free(s.p);
     }
     return vd_leave(d, &l, rc, err, errlen);
@@ -5099,7 +5102,7 @@ static int vd_run(VTx *x, const char *db, const char *table, const W5Op *ops, ui
     if (!rc && p.parted && r->flow) rc = VT_NO(VU_E_UNSUPPORTED, "table '%s' is partitioned: its changes cannot be kept", table);
     if (!rc && p.parted && v.keep) rc = VT_NO(VU_E_UNSUPPORTED, "table '%s' is partitioned: versions belong to its partitions", table);
     if (!rc && !p.parted) rc = fl_look(&log, x, b, t, r, own, n, err, errlen);
-    if (!rc && !p.parted) { W5Write w; w5_write_defaults(&w); w.versioned = v.keep; w.version_label = v.label; w.scope_name = v.scope; w.purge = x->purge; if (now) { w5set_close(now); now = NULL; } rc = w5_apply(a, own, n, &w, err, errlen); }
+    if (!rc && !p.parted) { W5Write w; w5_write_defaults(&w); w.versioned = v.keep; w.version_label = v.label; w.scope_name = v.scope; if (v.keep) { w.keep_days = v.days; w.version_made = v.made; } w.purge = x->purge; if (now) { w5set_close(now); now = NULL; } rc = w5_apply(a, own, n, &w, err, errlen); }
     if (rc && v.ghost && enc_ghost == 2) { rc = VD_LOAD; if (err && errlen) err[0] = 0; vt_code = 0; }      /* other columns than those of the table */
     if (use) { h->made = enc_made; enc_made = NULL; }
     enc_ghost = enc_checked = 0;
@@ -5139,14 +5142,14 @@ static int vdb_change_go(Vdb *d, const char *table, const W5Op *ops, uint32_t n,
     if (!n) return VU_OK;
     if (!d->in || d->live) {
         W5Lock l; const double until = rl_until(d); VAhead h;
-        vd_ahead_now(d, table, ops, n, (VKeep){d->keep, NULL, NULL, 0, 0}, &h);
+        vd_ahead_now(d, table, ops, n, (VKeep){.keep = d->keep}, &h);
         for (;;) {
             uint64_t many = 0; for (uint32_t k = 0; k < n; k++) many += ops[k].in && ops[k].ncols ? ops[k].in[0].rows : ops[k].nrows;
             vt_team = !d->in && !d->live && many <= TEAM_ROWS;
             int rc = vd_enter(d, 0, &l, err, errlen);
             vt_team = 0;
             if (rc) { va_free(&h); return rc; }
-            if (!(rc = rl_check(d, vt_tx, d->use, table, ops, n, err, errlen))) rc = vd_run(vt_tx, d->use, table, ops, n, (VKeep){d->keep, d->label, d->scope, 0, 0}, &h, err, errlen);
+            if (!(rc = rl_check(d, vt_tx, d->use, table, ops, n, err, errlen))) rc = vd_run(vt_tx, d->use, table, ops, n, (VKeep){d->keep, d->label, d->scope, 0, 0, d->days, d->made}, &h, err, errlen);
             rc = vd_leave(d, &l, rc, err, errlen);
             if (rc != VU_E_BUSY || !rl_hit || d->in || rl_wait(d, until)) { va_free(&h); return rc; }      /* another transaction holds one of these rows: when it is through */
         }
@@ -5158,7 +5161,7 @@ static int vdb_change_go(Vdb *d, const char *table, const W5Op *ops, uint32_t n,
     VChg *g = &d->chg[d->nchg];
     memset(g, 0, sizeof *g);
     g->db = v9_strdup(d->use); g->table = v9_strdup(table);
-    g->kept = d->keep; g->label = d->label ? v9_strdup(d->label) : NULL; g->scope = d->scope ? v9_strdup(d->scope) : NULL;
+    g->kept = d->keep; g->label = d->label ? v9_strdup(d->label) : NULL; g->scope = d->scope ? v9_strdup(d->scope) : NULL; g->days = d->days; g->made = d->made;
     if (!(rc = vd_deep(ops, n, g, err, errlen)) && !(rc = vt_rules(d->was, t, &r, err, errlen))) {
         const VSnap *was = vt_snap;
         vt_snap = &d->snap;
@@ -5195,6 +5198,10 @@ int vdb_change(Vdb *d, const char *table, const W5Op *ops, uint32_t n, char *err
     VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
     VLOG_LEAVE(d);
     return rc_;
+}
+void vdb_keep(Vdb *d, const W5Write *w) {
+    if (!d) return;
+    d->keep = w && (w->versioned || w->keep_days); d->label = w ? w->version_label : NULL; d->scope = w ? w->scope_name : NULL; d->days = w ? w->keep_days : 0; d->made = w ? w->version_made : NULL;
 }
 static void fl_unlink(Vdb *d, uint32_t k);                            /* code/files.c */
 int vdb_begin(Vdb *d, int immediate, char *err, size_t errlen) {
@@ -5466,7 +5473,7 @@ static void vd_prepare(Vdb *d, const VReg *r, const VSnap *s, W5Op *const *now, 
         if (!c->adds) while (q < k && !vg_same_table(&d->chg[q], c->db, c->table)) q++;
         if (c->kept || c->a || (c->adds ? h[k].made != NULL : q < k)) { free(all); continue; }      /* the row numbers of a second change are those after the first one */
         va_free(&h[k]);
-        if (!c->gone || !vo_load(c, all, &ld, e, sizeof e)) vd_ahead(d, r, s, c->db, c->table, c->gone ? ld.op : all, n, (VKeep){0, NULL, NULL, 1, 0}, &h[k]);
+        if (!c->gone || !vo_load(c, all, &ld, e, sizeof e)) vd_ahead(d, r, s, c->db, c->table, c->gone ? ld.op : all, n, (VKeep){.calc = 1}, &h[k]);
         if (c->gone) { free(h[k].op); h[k].op = NULL; w5b_keep_free(&h[k].keep); memset(&h[k].keep, 0, sizeof h[k].keep); vo_done(&ld); }      /* they are read again when it is their turn */
         free(all);
     }
@@ -5571,7 +5578,7 @@ again:
     for (uint32_t k = 0, to; k < d->nchg && !rc; k = to) {
         const VChg *c = &d->chg[k]; W5Op *all; uint32_t n; VLoad ld = {0};
         to = vd_group(d, k, now, &all, &n);
-        VKeep v = {c->kept, c->label, c->scope, 1, c->gone && c->a};
+        VKeep v = {c->kept, c->label, c->scope, 1, c->gone && c->a, c->days, c->made};
         if (c->gone && !c->a) rc = vo_load(c, all, &ld, err, errlen);
         if (!rc) rc = vd_run(x, c->db, c->table, c->gone && !c->a ? ld.op : all, n, v, c->a ? c->a : &h[k], err, errlen);
         if (rc == VD_LOAD && !(rc = vo_load(c, all, &ld, err, errlen))) { v.ghost = 0; rc = vd_run(x, c->db, c->table, ld.op, n, v, NULL, err, errlen); }

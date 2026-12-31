@@ -68,7 +68,7 @@ messages! {
         one(25, "servers", In(&SERVERS)), one(26, "server", In(&SERVER)),
         Field { no: 28, name: "ended", is: In(&ENDED), many: 0, net: true, one_of: true },
         one(29, "history", In(&HISTORY)), f(30, "quiet", Bool), one(31, "node", In(&NODE)), one(32, "autosave", In(&AUTOSAVE)), one(33, "view", In(&VIEW)), one(34, "link", In(&LINK)),
-        one(35, "extern", In(&EXTERN)), one(36, "use", In(&USE)), one(37, "term", In(&TERM)), one(38, "search", In(&SEARCH)),
+        one(35, "extern", In(&EXTERN)), one(36, "use", In(&USE)), one(37, "term", In(&TERM)), one(38, "search", In(&SEARCH)), one(39, "last", In(&LAST)),
     ]
     HELLO "Hello" [f(1, "code", Is::Text(1024)), f(2, "secret", Is::Text(1024))]
     LIST "List" [f(1, "folder", U32), f(2, "path", PATH), f(3, "all", Bool), f(4, "every", Bool)]
@@ -101,6 +101,7 @@ messages! {
     ENDED "Ended" [f(1, "token", Exact(16)), f(2, "id", U64), f(3, "run", Exact(16)), f(4, "boot", U64)]
     FOLLOW "Follow" [f(1, "job", U64)]
     NODE "Node" [f(1, "file", U32), f(2, "do", U32), f(3, "folder", U32), f(4, "path", PATH), f(5, "node", NAME), f(6, "name", NAME)]
+    LAST "Last" [f(1, "json", TEXT)]
     AUTOSAVE "Autosave" [f(1, "file", U32), f(2, "json", TEXT)]
     VIEW "View" [
         f(1, "view", U32), f(2, "do", U32), f(3, "folder", U32), f(4, "path", PATH), f(5, "place", PATH), f(6, "kind", NAME), f(7, "change", Bool), f(8, "make", Bool), f(9, "as", NAME),

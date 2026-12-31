@@ -49,6 +49,16 @@ static int c_restore(CArgs *a) {
     if (rc) return rc;
     W5Write w = c_write(a, &made);
     if (!c_keeps(a) && !c_sure("%s: the table becomes what it was before change %llu; what it is now is lost (--keep keeps it)", a->pos[0], (unsigned long long)v)) rc = CX_USAGE;
+    else if (vdb_is(c_path(a->pos[0])) == 1) {                         /* also tables with triggers: none of them runs */
+        char *use, *name = c_table_of(a->pos[0], at, &use);
+        int r;
+        Vdb *d = c_db(a->pos[0], 0, &rc);
+        if (d) {
+            if ((r = vdb_use(d, use, err, sizeof err)) || (r = vdb_restore(d, name, v, c_opt(a, "scope"), &w, err, sizeof err))) rc = c_say(r, "%s", err); else c_made(made);
+            rc = c_db_close(d, rc);
+        }
+        free(use); free(name);
+    }
     else if (w5_restore(at, v, c_opt(a, "scope"), &w, err, sizeof err)) rc = c_w5(err);
     else c_made(made);
     free(at);

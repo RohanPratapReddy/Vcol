@@ -1,5 +1,5 @@
 /* app.h: the local service of the database app (`vcol app`). Internal, not installed. Pages in a browser on this computer talk to it over a WebSocket with the messages of app.proto. The port and the WebSocket are in Rust (door.h), and so is the first look at every message (wire.h).
- * It has no logic of its own: questions go to vdb_exec and vdb_do, and nothing is stored.
+ * It has no logic of its own: questions go to vdb_exec and vdb_do, and nothing is stored but the names of what was open the last time (last.c).
  *
  * WHO MAY. Only 127.0.0.1. Host and Origin have to be exactly this service, so no other website reaches it, also not by tricks with names. The first page needs the code from the address, which counts once
  * and for 30 seconds; it then gets a secret for this run. vcol app started again gets a new code from a service that still has work, with a word from a file that only this account can read. Files: only .vcol and .vcolx below the folders that were named at the start, without links and hidden names; commands cannot name files. Exports (work.c) make only

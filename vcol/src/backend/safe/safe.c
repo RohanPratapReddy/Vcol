@@ -62,7 +62,9 @@ out:
 static inline int sign_hash(const uint8_t *p, uint64_t n, uint8_t d[32]) {
     EVP_MD_CTX *c = EVP_MD_CTX_new();
     int ok = c && EVP_DigestInit_ex(c, EVP_sha256(), NULL) == 1;
-    while (ok && n) { size_t k = n > (1u << 24) ? 1u << 24 : n; ok = EVP_DigestUpdate(c, p, k) == 1; p += k; n -= k; }
+    V9Part tell; v9_part_begin(&tell, "checking", n);
+    while (ok && n) { size_t k = n > (1u << 24) ? 1u << 24 : n; ok = EVP_DigestUpdate(c, p, k) == 1; p += k; n -= k; v9_part_add(&tell, k); }
+    v9_part_end(&tell);
     unsigned dl;
     ok = ok && EVP_DigestFinal_ex(c, d, &dl) == 1;
     EVP_MD_CTX_free(c);

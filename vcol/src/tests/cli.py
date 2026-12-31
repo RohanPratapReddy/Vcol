@@ -75,6 +75,19 @@ def usage(v):
             v("icon", "off", env=e)
         assert v("icon", env=e) == "off\n" and not os.path.exists(kind) and not os.path.exists(logo)
         v("icon", "on", env={"XDG_DATA_HOME": "", "HOME": ""}, code=NOTFOUND)
+        menu, prog = v.path("share/applications/vcol.desktop"), v.path("share/mime/packages/vcol-app.xml")
+        v("icon", "app", env=e)
+        assert "update-desktop-database" in v.err and v("icon", "state", env=e) == "app\n" and "*.qvcol" in open(prog).read()
+        text = open(menu).read()
+        assert 'Exec="%s" app --browser %%F\n' % os.path.realpath(VCOL) in text and "MimeType=application/x-vcol;application/x-vcol-programs;\n" in text
+        if shutil.which("desktop-file-validate"):
+            subprocess.run(["desktop-file-validate", menu], check=True)
+        os.remove(menu)
+        assert v("icon", env=e) == "on\n"
+        v("icon", "app", env=e)
+        for _ in range(2):
+            v("icon", "off", env=e)
+        assert v("icon", env=e) == "off\n" and not any(map(os.path.exists, (menu, prog, kind, logo)))
 
 
 def look(v):
@@ -2001,12 +2014,139 @@ def network_users(v):
         p.wait(30)
 
 
+def kept_triggers(v):
+    """--keep and restore for a table with triggers and a computed column"""
+    v("init", "s.vcol")
+    v("sql", "s.vcol", "CREATE TABLE t (id INT, v INT, twice INT GENERATED ALWAYS AS (v * 2)); CREATE TABLE seen (n INT); CREATE TRIGGER x AFTER INSERT OR UPDATE OR DELETE ON t BEGIN INSERT INTO seen VALUES (1); END; INSERT INTO t (id, v) VALUES (1, 10), (2, 20), (3, 30);")
+    v("programs", "s.vcol", "--approve", "--yes")
+    table = lambda: [(r["id"], r["v"], r["twice"]) for r in v.rows("cat", "s.vcol", "-t", "t")]
+    seen = lambda: v.rows("wc", "s.vcol", "-t", "seen")[0]["rows"]
+    was = seen()
+    v("set", "s.vcol", "-t", "t", "v=99", "-w", "id = 2", "--keep-days", "30", "--yes")
+    assert "version 1" in v.err and table() == [(1, 10, 20), (2, 99, 198), (3, 30, 60)]
+    v("rm", "s.vcol", "-t", "t", "-w", "id = 3", "--keep-days", "30", "--label", "gone")
+    v.write("more.csv", "id,v\n4,40\n")
+    v("append", "s.vcol", "more.csv", "-t", "t", "--keep")
+    log = v.rows("log", "s.vcol", "-t", "t")
+    assert [(r["version"], r["label"], r["until"] is not None) for r in log] == [(3, None, False), (2, "gone", True), (1, None, True)], log
+    assert seen() == was + 3                                          # every trigger ran, once
+    v("restore", "s.vcol", "2", "-t", "t", "--keep")
+    assert "version 4" in v.err and table() == [(1, 10, 20), (2, 99, 198), (3, 30, 60)] and seen() == was + 3
+    v("restore", "s.vcol", "1", "-t", "t", "--yes")
+    assert table() == [(1, 10, 20), (2, 20, 40), (3, 30, 60)]
+    v("set", "s.vcol", "-t", "t", "v=1", "-w", "id = 1", "--yes")      # and without --keep nothing is kept
+    assert "version" not in v.err
+    v("rm", "s.vcol", "-t", "t", "--all", "--keep", "--yes", code=FAIL)
+    assert "loses all its rows" in v.err and len(table()) == 3
+
+
+def many_files(v):
+    """conditions and order over all files of a dataset, and of a set of partitions: the same as when it is done here"""
+    import random
+    rnd = random.Random(7)
+    every = []
+    names = ["", "a", "B", "b", "\u00e4", "zz", "a,b"]
+    os.mkdir(v.path("d"))
+    for f in range(4):
+        rows = [{"id": 1000 * f + k, "name": rnd.choice(names), "price": None if rnd.random() < 0.1 else rnd.randrange(400) / 4, "day": "2026-%02d-%02d" % (rnd.randrange(1, 13), rnd.randrange(1, 29))} for k in range(rnd.randrange(50, 400))]
+        every += rows
+        v.write("in.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
+        v("import", "in.jsonl", "d/f%d.vcol" % f)
+    v("dataset", "d", "add", *["f%d.vcol" % f for f in range(4)])
+    v.write("in.jsonl", "".join(json.dumps(r) + "\n" for r in every))
+    v("import", "in.jsonl", "all.vcol")
+    v("partitions", "add", "s.ptn.lku", "one", "all.vcol", "--rows", "300")
+    v("partitions", "add", "s.ptn.lku", "cut", "all.vcol", "--rows", "170", "--column-sets", "id,name;price")
+    v("partitions", "add", "s.ptn.lku", "mixed", "all.vcol", "--by", "shuffle", "--files", "5", "--seed", "3")
+    v("partitions", "delete", "s.ptn.lku", "cut", "--ids", "5,6,7,400", "--yes")
+    for r, i in zip(every, range(len(every))):
+        r["no"] = i
+
+    def order(rows, keys):                                            # the last key first: sorting keeps what is equal in its order
+        for name, down in reversed(keys):
+            rows = sorted(rows, key=lambda r: (r[name] is None, r[name].encode() if isinstance(r[name], str) else r[name] or 0), reverse=down) if not down else \
+                [r for r in rows if r[name] is None] + sorted([r for r in rows if r[name] is not None], key=lambda r: (lambda x: x.encode() if isinstance(x, str) else x)(r[name]), reverse=True)
+        return rows
+
+    tests = [(None, lambda r: True), ("price >= 50", lambda r: r["price"] is not None and r["price"] >= 50), ("price < 10 or name = b", lambda r: r["price"] is not None and r["price"] < 10 or r["name"] == "b"),
+             ("price is null", lambda r: r["price"] is None), ("price > 20 and name ^= a and day < 2026-06-01", lambda r: r["price"] is not None and r["price"] > 20 and r["name"].startswith("a") and r["day"] < "2026-06-01"),
+             ("name = nobody", lambda r: False)]
+    sorts = [(None, []), ("price", [("price", 0)]), ("name desc, price", [("name", 1), ("price", 0)]), ("day, id desc", [("day", 0), ("id", 1)]), ("price desc, name", [("price", 1), ("name", 0)])]
+    for w, fits in tests:
+        for s, keys in sorts:
+            for skip, most in ((0, 1000), (3, 20), (90, 7), (5000, 5)):
+                more = (["-w", w] if w else []) + (["--sort", s] if s else [])
+                want = order([r for r in every if fits(r)], keys)
+                got = v.rows("dataset", "d", "read", *more, "--skip", str(skip), "--rows", str(most))
+                assert [r["row"] for r in got] == [r["no"] for r in want[skip:skip + most]], (w, s, skip, most)
+                assert all((r["id"], r["price"]) == (every[r["row"]]["id"], every[r["row"]]["price"]) for r in got) and "of %d rows" % len(want) in v.err
+                if not w and not s or most == 7:
+                    continue
+                for t in ("one", "cut", "mixed"):
+                    have = [r for r in want if t != "cut" or r["no"] not in (5, 6, 7, 400)]
+                    got = v.rows("partitions", "read", "s.ptn.lku", t, *more, "--start", str(skip), "--count", str(most))
+                    assert [r["row_id"] for r in got] == [r["no"] for r in have[skip:skip + most]], (t, w, s, skip, most)
+                    assert all((r["id"], r["price"]) == (every[r["row_id"]]["id"], every[r["row_id"]]["price"]) for r in got) and "of %d rows" % len(have) in v.err
+    assert list(v.rows("dataset", "d", "read", "-c", "price,id", "--rows", "1")[0]) == ["row", "price", "id"]
+    v("dataset", "d", "read", "--sort", "nothing", code=DATA)
+    v("dataset", "d", "read", "--sort", "price,,id", code=USAGE)
+    v("partitions", "read", "s.ptn.lku", "one", "-w", "nothing = 1", code=NOTFOUND)
+    v("partitions", "read", "s.ptn.lku", "one", "-w", "id = 1", "--ids", "3", code=USAGE)
+
+
+def how_far(v):
+    """--progress and VCOL_PROGRESS: JSON lines that only grow, up to 100 percent. Not asked for: nothing"""
+    v.write("big.csv", "id,name,note\n" + "".join("%d,n%d,some text %d\n" % (k, k % 97, k * 7919 % 1000003) for k in range(600000)))
+
+    def steps(*args, env=None):
+        v(*args, env=env)
+        said = [json.loads(x) for x in v.err.splitlines() if x.startswith('{"progress"')]
+        last = {}
+        for x in said:
+            assert 0 <= x["done"] <= x["total"], x
+            if x["done"]:
+                assert x["done"] >= last.get(x["progress"], 0) or x["progress"] == "packing", said
+            last[x["progress"]] = x["done"]
+        return set(last)
+
+    assert "reading" in steps("import", "big.csv", "big.vcol", "--progress") and "packing" in steps("import", "big.csv", "b2.vcol", env={"VCOL_PROGRESS": "json"})
+    assert not steps("import", "big.csv", "b3.vcol")
+    assert "checking" in steps("verify", "big.vcol", "--progress") and "copying" in steps("cp", "big.vcol", "b4.vcol", "--progress")
+    assert "packing" in steps("partitions", "add", "s.ptn.lku", "t", "big.vcol", "--rows", "200000", "--progress")
+    assert "searching" in steps("partitions", "read", "s.ptn.lku", "t", "--sort", "note", "--count", "3", "--progress")
+    v("fs", "f.vcol", "make")
+    assert steps("fs", "f.vcol", "put", "big.csv", "/a.csv", "--progress") == {"copying"} and steps("fs", "f.vcol", "get", "/a.csv", "a.csv", "--progress") == {"copying"}
+    assert open(v.path("a.csv")).read() == open(v.path("big.csv")).read()
+    os.mkdir(v.path("docs"))
+    v.write("docs/a.csv", open(v.path("big.csv")).read()[:3000000])
+    assert "packing" in steps("archive", "ar.vcol", "pack", "docs", "--progress")
+
+
+def tui_starts(v):
+    """vcol tui starts the program beside it with the name of this one, and gives its end back"""
+    if WINDOWS:
+        return
+    here = v.path("bin")
+    os.mkdir(here)
+    shutil.copy(VCOL, os.path.join(here, "vcol"))
+    run = lambda *a, path="": subprocess.run([os.path.join(here, "vcol"), "tui", *a], cwd=v.dir, env=dict(os.environ, PATH=path), capture_output=True, text=True)
+    r = run("--ask", ".")
+    assert r.returncode == NOTFOUND and "vcol-tui is not there" in r.stderr, r
+    v.write("bin/vcol-tui", '#!/bin/sh\necho "$VCOL" "$@"\nexit 7\n')
+    os.chmod(v.path("bin/vcol-tui"), 0o755)
+    r = run("--ask", "a b.vcol")
+    assert (r.returncode, r.stdout) == (7, "%s --ask -- a b.vcol\n" % os.path.realpath(os.path.join(here, "vcol"))), r
+    os.mkdir(v.path("else"))
+    os.rename(v.path("bin/vcol-tui"), v.path("else/vcol-tui"))
+    assert run(path=v.path("else")).returncode == 7
+
+
 def main():
     base = tempfile.mkdtemp(prefix="vcol_cli_")
     os.environ["VCOL_CONFIG_DIR"] = os.path.join(base, "conf")  # what is approved here is no business of this account
     os.mkdir(os.environ["VCOL_CONFIG_DIR"], 0o700)
     only = os.environ.get("ONLY", "").split()
-    tests = [t for t in (usage, look, change, database, queries, autosave, unfinished, history, pages, config, packages, nested, texts, alone, convert, spreadsheet, looks, packed, several, options, documents, machines, replicas, trees_graphs, safety, rescue, together, work, archive, branches, viewers, version_bytes, search, app_of, parted_versions, data_files, permissions, network, network_users, sealed, users, terminal) if not only or t.__name__ in only]
+    tests = [t for t in (usage, look, change, database, queries, autosave, unfinished, history, pages, config, packages, nested, texts, alone, convert, spreadsheet, looks, packed, several, options, documents, machines, replicas, trees_graphs, safety, rescue, together, work, archive, branches, viewers, version_bytes, search, app_of, parted_versions, data_files, permissions, network, network_users, sealed, users, terminal, kept_triggers, many_files, how_far, tui_starts) if not only or t.__name__ in only]
     assert not set(only) - {t.__name__ for t in tests}, "there is no test %s" % (set(only) - {t.__name__ for t in tests})
     bad = 0
 

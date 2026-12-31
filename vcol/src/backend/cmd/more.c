@@ -195,6 +195,17 @@ static int c_dataset(CArgs *a) {
         }
         c_out_close(&o);
         vu_ds_close(&d);
+    } else if (!strcmp(what, "read") && a->n == 2) {
+        CWhere w;
+        WJBuf b = {NULL, 0, 0};
+        VuFind f;
+        memset(&f, 0, sizeof f);
+        if ((rc = c_where(a, &w))) return rc;
+        CNames c = c_split(c_opt(a, "columns"));
+        f.cols = (const char *const *)c.p; f.ncols = c.n; f.tests = w.t; f.ntests = w.n; f.any = w.any; f.sort = c_opt(a, "sort"); f.skip = c_num(a, "skip", 0); f.most = c_num(a, "rows", 1000);
+        r = vu_ds_rows(dir, c_num(a, "at", 0), &f, &b, err, sizeof err);
+        if (!r) { c_set_rows(a, &b, "data", "numbers", "row"); c_set_found(&b, "numbers"); }
+        free(b.p); c_names_free(&c); c_where_free(&w);
     } else if (!strcmp(what, "add") || !strcmp(what, "remove")) {
         VuCommit c;
         uint64_t state = 0;
@@ -216,7 +227,7 @@ static int c_dataset(CArgs *a) {
         r = vu_ds_vacuum(dir, (uint32_t)c_num(a, "states", 1), (int64_t)c_num(a, "older", 24) * 3600000, apply, &b, err, sizeof err);
         if (r >= 0) { c_json_line(&b); if (!apply) c_note("nothing was removed: --yes does it"); }
         free(b.p);
-    } else return c_usage("list, add FILE..., remove FILE..., compact or vacuum");
+    } else return c_usage("list, read, add FILE..., remove FILE..., compact or vacuum");
     if (r < 0) rc = c_say(r, "%s", err);
     return rc;
 }

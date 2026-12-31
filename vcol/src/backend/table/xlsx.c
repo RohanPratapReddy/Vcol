@@ -335,12 +335,14 @@ static void xl_column(uint64_t i, void *arg) {                        /* the cel
 }
 static void xl_letters(uint32_t c, char o[8]) { char t[8]; int n = 0; c++; while (c) { t[n++] = (char)('A' + (c - 1) % 26); c = (c - 1) / 26; } for (int k = 0; k < n; k++) o[k] = t[n - 1 - k]; o[n] = 0; }
 static int xl_cells(XlIn *x, XlGrid *g) {
+    const uint64_t all = x->src.n; uint64_t told = 0; V9Part tell; v9_part_begin(&tell, "reading", x->src.packed ? all : 0);
     const XlBook *b = g->b; XlTok t; conv_Buf w = {0}; uint64_t row = 0, col = 0; int rc, in = 0, words = 0, sound = 0, type = 'n', inside = 0; uint32_t style = 0;
     while (!(rc = xl_next(x, &t)) && t.kind != XT_END) {
         if (t.kind == XT_TEXT || t.kind == XT_RAW) { if (words && !sound) { if (type == 'n' && t.kind == XT_TEXT) conv_put(&w, t.a, t.na); else xl_words(&w, &t, type != 'n'); } continue; }
         const int go = t.kind == XT_OPEN; uint64_t n; const uint8_t *v; int64_t to;
         if (xl_is(&t, "row")) {
             if (!go) continue;
+            if (x->s.total_in - told >= 65536) { v9_part_add(&tell, x->s.total_in - told); told = x->s.total_in; }
             if ((v = xl_attr(&t, "r", &n)) != NULL) { if (!as_int(v, n, &to) || to <= (int64_t)row || to > XL_ROWS) { rc = xl_no(&b->z, "it is damaged: the rows of the sheet are not in order"); break; } row = (uint64_t)to; }
             else if (++row > XL_ROWS) { rc = xl_no(&b->z, "it is damaged: a sheet has at most 1048576 rows"); break; }
             col = 0; inside = !t.self;
@@ -376,7 +378,7 @@ static int xl_cells(XlIn *x, XlGrid *g) {
         } else if (xl_is(&t, "v") || xl_is(&t, "t")) words = go && !t.self && in && (*t.name == 't' || type != 'i'); else if (xl_is(&t, "rPh")) sound = go && !t.self;
         else if (xl_is(&t, "sheetData") && (!go || t.self)) break;
     }
-    free(w.p); return rc;
+    v9_part_end(&tell); free(w.p); return rc;
 }
 static int xl_sheet_no(const XlBook *b, const char *want) {           /* its name, or its number from 1; NULL: the first one that can be seen */
     if (want && *want) {

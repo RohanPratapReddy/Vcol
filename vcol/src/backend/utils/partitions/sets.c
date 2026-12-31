@@ -3,7 +3,7 @@
 
 #include "sets.h"
 
-#define VPQ_NAMES " do path table from from_table from_database sheet rows columns column_sets split start count ids to level limit_rows limit_bytes ecc file depth folders database safe replace files "
+#define VPQ_NAMES " do path table from from_table from_database sheet rows columns column_sets split start count ids to level limit_rows limit_bytes ecc file depth folders database safe replace files where match sort "
 #define VPQ_SPLIT " by rows sizes files seed column unit most "
 enum { VPQ_WINDOW = 1 << 18 };                                       /* rows that are in memory at once when a table is written to a file */
 
@@ -251,18 +251,123 @@ static int vpq_ids(Vpq *p, const PlkTable *t, int need, uint64_t **out, uint64_t
     *out = id; *n = m;
     return VU_OK;
 }
+/* ---- the rows that fit, in an order: only their keys are read, and only from the files that have those columns */
+typedef struct VpqBits { struct VpqBits *next; uint32_t db, table, test; uint64_t rows; uint8_t *bit; } VpqBits;      /* which rows of one file pass one test */
+typedef struct { VuTest *test; uint64_t *col; uint32_t n; int any; VpqBits **file; uint64_t nfile; char **own; uint32_t nown; } VpqTests;      /* col: rows of 'columns' of the lookup file */
+static void vpq_tests_free(VpqTests *q) {
+    for (uint64_t k = 0; k < q->nfile; k++) for (VpqBits *b = q->file[k], *z; b; b = z) { z = b->next; free(b->bit); free(b); }
+    for (uint32_t k = 0; k < q->nown; k++) free(q->own[k]);
+    free(q->own); free(q->file); free(q->test); free(q->col); memset(q, 0, sizeof *q);
+}
+static const char *vpq_value(Vpq *p, VpqTests *q, int64_t x, const char *key) {      /* a text as it is, a number as it is written */
+    const int64_t v = ov_get(&p->o->d, x, key); WJBuf b = {0};
+    if (v < 0 || p->o->d.node[v].t == WJ_NULL) return NULL;
+    const WJNode *n = &p->o->d.node[v];
+    if (n->t == WJ_STR) return lp_node_text(p->o, n, key);
+    if (n->t == WJ_ARR || n->t == WJ_OBJ) { lp_bad(p->o, key, "a text or a number"); return NULL; }
+    wj_dump(&p->o->d, (uint64_t)v, 0, &b); wjb_put(&b, "", 1);
+    q->own = (char **)conv_xrealloc(q->own, (q->nown + 1ull) * sizeof *q->own); q->own[q->nown++] = (char *)b.p;
+    return (const char *)b.p;
+}
+static int vpq_tests(Vpq *p, const PlkTable *t, VpqTests *q) {
+    static const char *const ops[] = {"=", "!=", "<", "<=", ">", ">=", "between", "null", "not-null", "^="};      /* W5_OP_ */
+    LpOpt *o = p->o; const int64_t x = ov_get(&o->d, o->x, "where"); const char *match = lp_text(o, "match");
+    memset(q, 0, sizeof *q);
+    if (match && strcmp(match, "all") && strcmp(match, "any")) return lp_bad(o, "match", "all or any");
+    q->any = match && *match == 'a' && match[1] == 'n';
+    if (o->rc || x < 0 || o->d.node[x].t == WJ_NULL) return o->rc;
+    if (o->d.node[x].t != WJ_ARR) return lp_bad(o, "where", "a list of conditions");
+    const uint32_t n = o->d.node[x].n; uint64_t at = (uint64_t)x + 1; int rc = VU_OK;
+    q->test = (VuTest *)edit_xcalloc((n + 1ull) * sizeof *q->test); q->col = (uint64_t *)edit_xcalloc((n + 1ull) * 8);
+    q->nfile = p->s->nf; q->file = (VpqBits **)edit_xcalloc((size_t)(q->nfile + 1) * sizeof *q->file);
+    for (uint32_t k = 0; k < n && !rc; k++, at = wj_next(&o->d, at)) {
+        if (o->d.node[at].t != WJ_OBJ) { rc = lp_bad(o, "where", "a list of objects"); break; }
+        if ((rc = lp_known(o, (int64_t)at, " column op value to "))) break;
+        const char *col = vpq_value(p, q, (int64_t)at, "column"), *op = vpq_value(p, q, (int64_t)at, "op"); VuTest *u = &q->test[k];
+        u->col = col; u->op = -1; u->val = vpq_value(p, q, (int64_t)at, "value"); u->val2 = vpq_value(p, q, (int64_t)at, "to");
+        for (int z = 0; z < 10 && op; z++) if (!strcmp(op, ops[z])) u->op = z;
+        if ((rc = o->rc)) break;
+        if (!col || u->op < 0) { rc = lp_bad(o, "where", "a list of {\"column\", \"op\", \"value\"} with an op of = != < <= > >= ^= between null not-null"); break; }
+        if (u->op != W5_OP_IS_NULL && u->op != W5_OP_IS_NOT_NULL && (!u->val || (u->op == W5_OP_BETWEEN && !u->val2))) { rc = lp_bad(o, "value", "given (between: value and to)"); break; }
+        const int64_t c = vpt_col_row(p->s, t, (const uint8_t *)col, (uint32_t)strlen(col));
+        if (c < 0) rc = vu_fail(p->err, p->errlen, VU_E_NOTFOUND, "the table has no column '%.200s'", col); else q->col[k] = (uint64_t)c;
+        q->n++;
+    }
+    return rc;
+}
+static int vpq_bits(Vpq *p, VpqTests *q, uint32_t test, const PlkAt *a, VpqBits **out) {
+    if (a->file >= q->nfile) return vu_fail(p->err, p->errlen, VU_E_CORRUPT, "the set names a file that it does not have");
+    for (VpqBits *b = q->file[a->file]; b; b = b->next) if (b->test == test && b->db == a->db && b->table == a->table) { *out = b; return VU_OK; }
+    W5Many *f = NULL; uint64_t nr, *hit = NULL, n = 0; const PlkColumn *c = (const PlkColumn *)plk_rows(p->s->p, PLK_SEC_COLUMNS, &nr) + q->col[test]; const uint8_t *nm = NULL; const VuTest *t = &q->test[test];
+    int rc = vpt_file_open(p->s, a->file, a->db, a->table, &f, p->err, p->errlen);
+    if (rc) return rc;
+    const int64_t at = plk_text(p->s->p, c->name_off, c->name_len, &nm) ? -1 : w5set_find_name(f, nm, c->name_len);
+    if (at < 0) return vu_fail(p->err, p->errlen, VU_E_CORRUPT, "a file of the set does not have the columns of the table");
+    const W5Pred w = {(uint32_t)at, (uint8_t)t->op, (const uint8_t *)t->val, t->val ? strlen(t->val) : 0, (const uint8_t *)t->val2, t->val2 ? strlen(t->val2) : 0};
+    if (w5set_filter(f, &w, 1, 1, &hit, &n, p->err, p->errlen)) return vu_classify(0, p->err);
+    VpqBits *b = (VpqBits *)edit_xcalloc(sizeof *b);
+    *b = (VpqBits){q->file[a->file], a->db, a->table, test, w5set_rows(f), NULL};
+    b->bit = (uint8_t *)edit_xcalloc((size_t)(b->rows / 8) + 1);
+    for (uint64_t k = 0; k < n; k++) b->bit[hit[k] / 8] |= (uint8_t)(1u << hit[k] % 8);
+    free(hit); q->file[a->file] = b; *out = b;
+    return VU_OK;
+}
+static int vpq_find(Vpq *p, const PlkTable *t, uint64_t **out, uint64_t *n, uint64_t *found) {
+    const char *sort = lp_text(p->o, "sort"); const uint64_t skip = vpq_num(p, "start", 0), most = vpq_num(p, "count", 1000), end = most > UINT64_MAX - skip ? UINT64_MAX : skip + most;
+    if (lp_get(p->o, p->o->x, "ids")) return lp_bad(p->o, "ids", "possible together with where or sort");
+    FndKeys keys = {0}; FndSort so; VpqTests q; uint64_t nr, cap = 0; const PlkColumn *c = (const PlkColumn *)plk_rows(p->s->p, PLK_SEC_COLUMNS, &nr);
+    memset(&so, 0, sizeof so); *out = NULL; *n = *found = 0;
+    int rc = vpq_tests(p, t, &q);
+    if (!rc && sort && *sort) rc = fnd_keys(sort, &keys, p->err, p->errlen);
+    if (!rc) rc = p->o->rc;
+    uint64_t *kc = (uint64_t *)edit_xmalloc((keys.n + 1ull) * 8);
+    for (uint32_t k = 0; k < keys.n && !rc; k++) { const int64_t x = vpt_col_row(p->s, t, (const uint8_t *)keys.name[k], (uint32_t)strlen(keys.name[k])); if (x < 0) rc = vu_fail(p->err, p->errlen, VU_E_NOTFOUND, "the table has no column '%.200s'", keys.name[k]); kc[k] = (uint64_t)x; }
+    so.nk = keys.n; so.down = keys.down; so.most = most ? end : 0;
+    uint64_t *id = (uint64_t *)edit_xmalloc((size_t)FND_WINDOW * 8), *pos = (uint64_t *)edit_xmalloc((size_t)FND_WINDOW * 8); PlkAt *w = (PlkAt *)edit_xmalloc((size_t)FND_WINDOW * sizeof *w); uint8_t *yes = (uint8_t *)edit_xmalloc(FND_WINDOW);
+    V9Part tell; v9_part_begin(&tell, "searching", rc ? 0 : t->next_row);
+    for (uint64_t at = 0; at < t->next_row && !rc; at += FND_WINDOW) {
+        const uint64_t m = t->next_row - at < FND_WINDOW ? t->next_row - at : FND_WINDOW; uint64_t live = 0;
+        for (uint64_t k = 0; k < m; k++) id[k] = at + k;
+        memset(yes, q.n && q.any ? 0 : 1, (size_t)m);
+        for (uint32_t z = 0; z < (q.n ? q.n : 1) && !rc; z++) {
+            VpqBits *b = NULL; const PlkAt *was = NULL;
+            if ((rc = vpt_locate(p->s, t->id, c[q.n ? q.col[z] : t->first_column].id, id, m, w, pos, p->err, p->errlen))) break;
+            for (uint64_t k = 0; k < m && !rc; k++) {
+                if (pos[k] == PLK_NONE64) { yes[k] = 2; continue; }      /* deleted */
+                if (!q.n) continue;
+                if (!was || was->file != w[k].file || was->db != w[k].db || was->table != w[k].table) { if ((rc = vpq_bits(p, &q, z, &w[k], &b))) break; was = &w[k]; }
+                const int fits = pos[k] < b->rows && (b->bit[pos[k] / 8] >> pos[k] % 8 & 1);
+                if (q.any) yes[k] |= (uint8_t)fits; else yes[k] &= (uint8_t)fits;
+            }
+        }
+        for (uint64_t k = 0; k < m && !rc; k++) if (yes[k] == 1) id[live++] = at + k;
+        if (!rc && keys.n && live && most) {
+            VuBatch b; uint64_t have = live;
+            if (!(rc = vpq_take(p, t, kc, keys.n, id, &have, &b))) { for (uint64_t k = 0; k < have && !rc; k++) rc = fnd_push(&so, b.in, k, id[k], p->err, p->errlen); vu_batch_free(&b); }
+        } else for (uint64_t k = 0; k < live && !rc; k++) {
+            if (*found + k < skip || *found + k >= end) continue;
+            if (*n == cap) *out = (uint64_t *)conv_xrealloc(*out, (size_t)(cap = cap ? 2 * cap : 1024) * 8);
+            (*out)[(*n)++] = id[k];
+        }
+        *found += live; v9_part_add(&tell, m);
+        if (!rc && wk_stopped()) rc = vu_fail(p->err, p->errlen, WK_GONE, "cancelled");
+    }
+    v9_part_end(&tell);
+    if (!rc && keys.n) { fnd_order(&so); *out = (uint64_t *)edit_xmalloc((size_t)so.n * 8 + 8); for (uint64_t k = skip; k < so.n; k++) (*out)[(*n)++] = so.no[k]; }
+    if (!rc && !*out) *out = (uint64_t *)edit_xmalloc(8);
+    free(id); free(pos); free(w); free(yes); free(kc); fnd_free(&so); fnd_keys_free(&keys); vpq_tests_free(&q);
+    if (rc) { free(*out); *out = NULL; *n = 0; }
+    return rc;
+}
 static int vpq_read(Vpq *p, const PlkTable *t) {
     uint64_t *col = NULL, *id = NULL, n = 0; uint32_t nc = 0; VuBatch b; memset(&b, 0, sizeof b);
     int rc = vpq_columns(p, t, &col, &nc);
-    if (!rc) rc = vpq_ids(p, t, 0, &id, &n);
+    uint64_t found = 0; const int find = lp_get(p->o, p->o->x, "where") || lp_get(p->o, p->o->x, "sort");
+    if (!rc) rc = find ? vpq_find(p, t, &id, &n, &found) : vpq_ids(p, t, 0, &id, &n);
     if (!rc) rc = vpq_take(p, t, col, nc, id, &n, &b);
     if (!rc) {
-        WJBuf *o = p->out; vu_s(o, "{\"rows\":"); wj_uint(t->rows, o); vu_s(o, ",\"ids\":["); for (uint64_t k = 0; k < n; k++) { if (k) vu_s(o, ","); wj_uint(id[k], o); } vu_s(o, "],\"data\":[");
-        for (uint64_t r = 0; r < n && !rc; r++) {
-            vu_s(o, r ? ",{" : "{");
-            for (uint32_t c = 0; c < nc && !rc; c++) { if (c) vu_s(o, ","); wj_quote(b.in[c].name, b.in[c].name_len, 0, o); vu_s(o, ":"); if (vu_null(&b.in[c], r)) vu_s(o, "null"); else if (vu_cell_json(&b.in[c], r, o)) rc = vu_fail(p->err, p->errlen, VU_E_UNSUPPORTED, "column '%.*s': JSON cannot hold its values", (int)b.in[c].name_len, (const char *)b.in[c].name); }
-            vu_s(o, "}");
-        }
+        WJBuf *o = p->out; vu_s(o, "{\"rows\":"); wj_uint(t->rows, o); if (find) vpq_n(o, "found", found); vu_s(o, ",\"ids\":["); for (uint64_t k = 0; k < n; k++) { if (k) vu_s(o, ","); wj_uint(id[k], o); } vu_s(o, "],\"data\":[");
+        for (uint64_t r = 0; r < n && !rc; r++) { if (r) vu_s(o, ","); rc = fnd_row(b.in, nc, r, o, p->err, p->errlen); }
         vu_s(o, "]}");
     }
     vu_batch_free(&b); free(col); free(id);
@@ -277,14 +382,15 @@ static int vpq_export(Vpq *p, const PlkTable *t) {                   /* a plain 
     int rc = vpq_columns(p, t, &col, &nc);
     if (!rc) rc = vu_writer_open(to, &wo, &w, p->err, p->errlen);
     uint64_t *id = (uint64_t *)edit_xmalloc((size_t)VPQ_WINDOW * 8);
+    V9Part tell; v9_part_begin(&tell, "reading", end);
     for (uint64_t at = 0; at < end && !rc; at += VPQ_WINDOW) {
         uint64_t n = end - at < VPQ_WINDOW ? end - at : VPQ_WINDOW; VuBatch b; memset(&b, 0, sizeof b);
         for (uint64_t k = 0; k < n; k++) id[k] = at + k;
         if (!(rc = vpq_take(p, t, col, nc, id, &n, &b)) && n) { rc = vu_writer_push(w, &b, p->err, p->errlen); done += n; }
-        vu_batch_free(&b);
+        vu_batch_free(&b); v9_part_add(&tell, end - at < VPQ_WINDOW ? end - at : VPQ_WINDOW);
         if (!rc && wk_stopped()) rc = vu_fail(p->err, p->errlen, WK_GONE, "cancelled");
     }
-    free(id); free(col);
+    v9_part_end(&tell); free(id); free(col);
     if (w) { if (rc) vu_writer_abort(w); else rc = vu_writer_finish(w, NULL, p->err, p->errlen); }
     if (!rc) { vu_s(p->out, "{\"rows\":"); wj_uint(done, p->out); vu_s(p->out, "}"); }
     return rc;

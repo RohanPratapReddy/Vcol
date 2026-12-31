@@ -448,13 +448,15 @@ static inline int v9_rename_replace(const char *from, const char *to) {
     errno = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? ENOENT : e == ERROR_NOT_SAME_DEVICE ? EXDEV : EACCES;
     return -1;
 }
+/* why there was no lock. Some drives have none, such as \\wsl.localhost: that is not somebody else's, and waiting would never end */
+static inline int v9_no_lock(void) { const DWORD e = GetLastError(); return e == ERROR_LOCK_VIOLATION || e == ERROR_IO_PENDING ? EWOULDBLOCK : e == ERROR_INVALID_FUNCTION || e == ERROR_NOT_SUPPORTED ? ENOLCK : EIO; }
 static inline int v9_flock_ex(int fd, int nonblock) {
     HANDLE h = (HANDLE)_get_osfhandle(fd);
     if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
     OVERLAPPED ov;
     memset(&ov, 0, sizeof ov);
     DWORD flags = LOCKFILE_EXCLUSIVE_LOCK | (nonblock ? LOCKFILE_FAIL_IMMEDIATELY : 0);
-    if (!LockFileEx(h, flags, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov)) { errno = EWOULDBLOCK; return -1; }
+    if (!LockFileEx(h, flags, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov)) { errno = v9_no_lock(); return -1; }
     return 0;
 }
 static inline int v9_flock_sh_nb(int fd) {                           /* does not wait: EWOULDBLOCK */
@@ -462,7 +464,7 @@ static inline int v9_flock_sh_nb(int fd) {                           /* does not
     if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
     OVERLAPPED ov;
     memset(&ov, 0, sizeof ov);
-    if (!LockFileEx(h, LOCKFILE_FAIL_IMMEDIATELY, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov)) { errno = EWOULDBLOCK; return -1; }
+    if (!LockFileEx(h, LOCKFILE_FAIL_IMMEDIATELY, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov)) { errno = v9_no_lock(); return -1; }
     return 0;
 }
 static inline int v9_flock_sh(int fd) {
@@ -470,7 +472,7 @@ static inline int v9_flock_sh(int fd) {
     if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
     OVERLAPPED ov;
     memset(&ov, 0, sizeof ov);
-    if (!LockFileEx(h, 0, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov)) { errno = EACCES; return -1; }
+    if (!LockFileEx(h, 0, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov)) { errno = v9_no_lock(); return -1; }
     return 0;
 }
 static inline int v9_funlock(int fd) {
@@ -2413,6 +2415,9 @@ int w5tt_reverse(const W5TimeTree *t, uint32_t leaf_id, W5DateTime *out);
 #define W5_CAP_JPEG        (1ull << 12)                               /* JPEG files can be packed as Lepton files (W5Write.lepton) */
 
 const char *w5_version(void);
+/* how far the long work of this thread is: what it reads, packs, copies, checks. see is called by this thread only, often (keep it short); step NULL: that step has ended.
+ * Each step counts from 0 to its own total. see NULL: no more. Work that is not known beforehand tells nothing */
+void vcol_progress(void (*see)(void *ctx, const char *step, uint64_t done, uint64_t total), void *ctx);
 uint64_t w5_capabilities(void);
 
 typedef struct {

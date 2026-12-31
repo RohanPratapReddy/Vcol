@@ -3780,10 +3780,11 @@ static int qw_in(QRun *r, const QTab *t, uint32_t at, const XVal *v, uint64_t st
 static int qw_send(QRun *r, const QCmd *q, const char *db, const char *table, const W5Op *ops, uint32_t n) {
     Vdb *d = qd_of(r, db); char *use = d->use;
     if (!n) return VU_OK;
+    const W5Write was = {.versioned = d->keep, .version_label = d->label, .scope_name = d->scope, .keep_days = d->days, .version_made = d->made};      /* a trigger may write in the middle of a change that is kept */
     if (r->d->ro) return QR_NO(VU_E_PERM, "a function only reads");
-    d->use = (char *)(uintptr_t)db; d->keep = q->keep; d->label = q->label; d->scope = q->scope;
+    d->use = (char *)(uintptr_t)db; d->keep = q->keep; d->label = q->label; d->scope = q->scope; d->days = 0; d->made = NULL;
     int rc = vdb_change(d, table, ops, n, r->err, r->errlen);
-    d->use = use; d->keep = 0; d->label = d->scope = NULL;
+    d->use = use; vdb_keep(d, &was);
     return rc;
 }
 /* one row for RETURNING: the row of the table is in row already */
@@ -4668,6 +4669,19 @@ static int vt_restore(Vdb *d, const char *at, uint64_t version, const char *scop
     const int bad = w5_restore(at, version, scope, w, err, errlen);
     vt_back = 0;
     return bad;
+}
+int vdb_restore(Vdb *d, const char *table, uint64_t version, const char *scope, const W5Write *w, char *err, size_t errlen) {
+    VU_ERR;
+    if (!d || !table || !d->use) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
+    if (d->in) return vu_fail(err, errlen, VU_E_ARG, "this cannot be done inside a transaction");
+    int rc = rg_need(d, d->use, table, RG_SELECT | RG_ALTER, err, errlen);
+    if (rc) return rc;
+    char *at = vdb_address(d->file, d->use, table);
+    vt_leased = d->leased;
+    const int bad = vt_restore(d, at, version, scope, w, err, errlen);
+    vt_leased = 0;
+    free(at);
+    return bad ? vt_code ? vt_code : vu_classify(0, err) : VU_OK;
 }
 static int qd_versions(QRun *r, Qp *p, int what, VdbResult *s) {      /* 1 SHOW VERSIONS FROM, 2 DIFF TABLE, 3 RESTORE TABLE, 4 DROP VERSIONS OF, 5 CREATE SCOPE, 6 DROP SCOPE, 7 SHOW SCOPES FROM */
     const char *scope = NULL, *tab; int64_t a = 0, b = 0; int rc = VU_OK; Vdb *d = r->d;

@@ -4,6 +4,7 @@
 #define O_READ {0, "at", CO_NUM, "VERSION", "the table as it was before this change"}, {0, "untrusted", CO_FLAG, NULL, "a file from somebody else: every byte is checked first, by the reader in Rust"}, \
     {0, "key", CO_TEXT, "FILE", "a public key: the file must be signed with it (with --untrusted)"}, {0, "secret-file", CO_TEXT, "FILE", "the file is encrypted with the secret in FILE"}
 #define O_WHERE {'w', "where", CO_TEXT, "CONDITION", "only these rows: \"price >= 10 and state = 'new'\""}
+#define O_SORT {0, "sort", CO_TEXT, "A,B", "in the order of these columns: \"name, price desc\""}
 #define O_COLS {'c', "columns", CO_TEXT, "A,B", "only these columns"}
 #define O_PASSWORD {0, "password", CO_FLAG, NULL, "ask for the password of the key"}, {0, "password-file", CO_TEXT, "FILE", "read the password from FILE, - is standard input"}
 

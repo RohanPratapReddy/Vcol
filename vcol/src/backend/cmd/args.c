@@ -21,6 +21,7 @@ static const COpt c_common[] = {
     {'o', "output", CO_TEXT, "FILE", "write there, not to the terminal"},
     {'q', "quiet", CO_FLAG, NULL, "only errors and results"},
     {'y', "yes", CO_FLAG, NULL, "do not ask"},
+    {0, "progress", CO_FLAG, NULL, "how far it is, for programs: JSON lines on standard error (a person sees percent on a terminal)"},
     {0, "json", CO_FLAG, NULL, "one JSON object in a line for every row"},
     {0, "csv", CO_FLAG, NULL, "CSV"},
     {0, "tsv", CO_FLAG, NULL, "tab-separated text (as it is in a pipe)"},

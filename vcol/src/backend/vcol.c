@@ -165,6 +165,7 @@ static int nested_right(const uint8_t *p, uint64_t n, char *err, size_t errlen);
 #include "porting/tools/archive/archive.c"       /* folders as archives, for the same */
 #include "porting/tools/version/version.c"       /* versions, branches and permissions, for the same */
 #include "utils/blocks/blocks.c"                  /* formulas, filters, lookups and charts for a frontend like a spreadsheet */
+#include "utils/find.c"                          /* pages of tables in many files: conditions and order */
 #include "utils/dataset/dataset.c"                /* descriptions, summaries, inputs, sheets and pages of a file */
 #include "utils/partitions/sets.c"               /* tables cut into many files, as commands */
 #include "utils/history/history.c"                    /* what was done to a file, beside it */

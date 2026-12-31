@@ -2,6 +2,8 @@
  *
  *   Windows        the registry below HKEY_CURRENT_USER\\Software\\Classes; the icon is the one inside vcol.exe (cmd.ico, cmd.rc)
  *   Linux, BSD     a type of files and its picture below $XDG_DATA_HOME or ~/.local/share (shared-mime-info, hicolor). Vcol starts no other program, so it only says how the desktop reads them again
+ *                  app: also what opens them, below Software\\Classes, and a link in the start menu
+ *                  app on Linux: also applications/vcol.desktop, which the start menu and the file manager read
  *   macOS          only an app can bring a type of files with an icon: refused
  *
  * Nothing happens by itself: only this command writes, and "off" takes away only what it wrote. The terms of the logo: packaging/logo/LICENSE */
@@ -24,6 +26,70 @@ static int c_icon_path(wchar_t *out, size_t chars) {                            
     if (!n || n >= 4096 || n + 8 > chars) return c_say(VU_E_OTHER, "the path of this program is not known, or it is too long");
     swprintf(out, chars, L"\"%ls\",0", p);
     return CX_OK;
+}
+/* ---- app: what opens the files, and the link in the start menu */
+static const wchar_t c_ik_open[] = L"Software\\Classes\\Vcol.File\\shell\\open\\command", c_ik_qext[] = L"Software\\Classes\\.qvcol", c_ik_qtype[] = L"Software\\Classes\\Vcol.Programs",
+    c_ik_qicon[] = L"Software\\Classes\\Vcol.Programs\\DefaultIcon", c_ik_qopen[] = L"Software\\Classes\\Vcol.Programs\\shell\\open\\command", c_ik_qname[] = L"Vcol.Programs";
+static int c_icon_command(wchar_t *out, size_t chars) {               /* "C:\\..\\vcol.exe" app --browser "%1" */
+    wchar_t p[4096];
+    if (!c_desk_path(p, 4096) && wcslen(p) + 30 < chars) { swprintf(out, chars, L"\"%ls\" \"%%1\"", p); return CX_OK; }      /* the desktop program */
+    const DWORD n = GetModuleFileNameW(NULL, p, 4096);
+    if (!n || n >= 4096 || n + 30 > chars) return c_say(VU_E_OTHER, "the path of this program is not known, or it is too long");
+    swprintf(out, chars, L"\"%ls\" app --browser \"%%1\"", p);
+    return CX_OK;
+}
+static int c_icon_link(int on) {                                       /* Vcol.lnk in the start menu of this user. ole32 is loaded only here */
+    typedef HRESULT (WINAPI *Init)(void *, DWORD); typedef void (WINAPI *Uninit)(void); typedef HRESULT (WINAPI *Make)(REFCLSID, IUnknown *, DWORD, REFIID, void **);
+    static const GUID link = {0x00021401, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}}, face = {0x000214F9, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}}, file = {0x0000010B, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
+    wchar_t at[MAX_PATH + 20], me[4096], home[MAX_PATH];
+    if (SHGetFolderPathW(NULL, CSIDL_PROGRAMS, NULL, 0, at)) return c_say(VU_E_NOTFOUND, "the start menu of this user was not found");
+    wcscat(at, L"\\Vcol.lnk");
+    if (!on) return DeleteFileW(at) || GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND ? CX_OK : c_say(VU_E_IO, "the link in the start menu could not be taken away");
+    const int desk = !c_desk_path(me, 4096); const DWORD n = desk ? 1 : GetModuleFileNameW(NULL, me, 4096); HMODULE m = LoadLibraryExW(L"ole32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32); int ok = 0;
+    if (n && n < 4096 && m) {
+        Init init = (Init)(void *)GetProcAddress(m, "CoInitializeEx"); Uninit uninit = (Uninit)(void *)GetProcAddress(m, "CoUninitialize"); Make make = (Make)(void *)GetProcAddress(m, "CoCreateInstance");
+        IShellLinkW *l = NULL; IPersistFile *f = NULL;
+        if (init && uninit && make && init(NULL, COINIT_APARTMENTTHREADED) >= 0) {
+            if (make(&link, NULL, CLSCTX_INPROC_SERVER, &face, (void **)&l) >= 0) {
+                ok = l->lpVtbl->SetPath(l, me) >= 0 && l->lpVtbl->SetArguments(l, desk ? L"" : L"app --browser") >= 0 && l->lpVtbl->SetIconLocation(l, me, 0) >= 0 && l->lpVtbl->SetShowCmd(l, desk ? SW_SHOWNORMAL : SW_SHOWMINNOACTIVE) >= 0;
+                if (ok && !SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 0, home)) (void)l->lpVtbl->SetWorkingDirectory(l, home);
+                if (ok && (ok = l->lpVtbl->QueryInterface(l, &file, (void **)&f) >= 0)) { ok = f->lpVtbl->Save(f, at, TRUE) >= 0; f->lpVtbl->Release(f); }
+                l->lpVtbl->Release(l);
+            }
+            uninit();
+        }
+    }
+    if (m) FreeLibrary(m);
+    return ok ? CX_OK : c_say(VU_E_IO, "the link in the start menu could not be made");
+}
+static int c_icon_app_is(int *on) {
+    wchar_t want[4200], has[4200]; int rc = c_icon_command(want, 4200); LSTATUS r = ERROR_SUCCESS;
+    if (!rc) r = c_iread(c_ik_open, has, 4200);
+    if (!rc && !(rc = c_ireg(r))) *on = !_wcsicmp(has, want);
+    return rc;
+}
+static int c_icon_on(void);
+static int c_icon_app(void) {
+    wchar_t open[4200], icon[4200], type[300]; int rc = c_icon_command(open, 4200); if (!rc) rc = c_icon_path(icon, 4200);
+    if (rc || (rc = c_ireg(c_iread(c_ik_qext, type, 300)))) return rc;
+    if (type[0] && _wcsicmp(type, c_ik_qname)) return c_say(VU_E_EXISTS, "another program has files that end with .qvcol (%ls): nothing was changed", type);
+    if ((rc = c_icon_on())) return rc;
+    LSTATUS r = c_iwrite(c_ik_open, open);
+    if (r == ERROR_SUCCESS) r = c_iwrite(c_ik_qtype, L"Programs of a Vcol file");
+    if (r == ERROR_SUCCESS) r = c_iwrite(c_ik_qicon, icon);
+    if (r == ERROR_SUCCESS) r = c_iwrite(c_ik_qopen, open);
+    if (r == ERROR_SUCCESS) r = c_iwrite(c_ik_qext, c_ik_qname);
+    if ((rc = c_ireg(r)) || (rc = c_icon_link(1))) return rc;
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+    c_note(".vcol and .qvcol files open with Vcol now, and Vcol stands in the start menu");
+    return CX_OK;
+}
+static int c_icon_app_off(void) {
+    wchar_t type[300]; int rc = c_ireg(c_iread(c_ik_qext, type, 300)); LSTATUS r = ERROR_SUCCESS; if (rc) return rc;
+    if (!_wcsicmp(type, c_ik_qname)) r = RegDeleteKeyValueW(HKEY_CURRENT_USER, c_ik_qext, NULL);
+    if (r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND) r = RegDeleteTreeW(HKEY_CURRENT_USER, c_ik_qtype);
+    if (r == ERROR_FILE_NOT_FOUND) r = ERROR_SUCCESS;
+    return (rc = c_ireg(r)) ? rc : c_icon_link(0);
 }
 static int c_icon_state(int *on) {
     wchar_t want[4200], has[4200], type[300];
@@ -63,6 +129,9 @@ static int c_icon_no(void) { return c_say(VU_E_UNSUPPORTED, "on macOS only an ap
 static int c_icon_state(int *on) { *on = 0; return CX_OK; }
 static int c_icon_on(void) { return c_icon_no(); }
 static int c_icon_off(void) { return c_icon_no(); }
+static int c_icon_app_is(int *on) { *on = 0; return CX_OK; }
+static int c_icon_app(void) { return c_icon_no(); }
+static int c_icon_app_off(void) { return CX_OK; }
 #else
 /* packaging/logo/vcol.svg, byte for byte (tests/cli.py compares them) */
 static const char c_logo[] =
@@ -202,6 +271,64 @@ static int c_icon_on(void) {
     if (!rc) c_icon_again();
     return rc;
 }
+/* ---- app: the .qvcol files, and what opens both */
+static const char c_iprog[] = "<?xml version='1.0' encoding='UTF-8'?>\n<mime-info xmlns='http://www.freedesktop.org/standards/shared-mime-info'>\n  <mime-type type='application/x-vcol-programs'>\n"
+    "    <comment>Programs of a Vcol file</comment>\n    <icon name='application-x-vcol'/>\n    <glob pattern='*.qvcol'/>\n  </mime-type>\n</mime-info>\n";
+static const char *const c_iapp[2][2] = {{"mime/packages", "vcol-app.xml"}, {"applications", "vcol.desktop"}};
+static int c_icon_text(int k, char **out) {                           /* what stands in this one. *out: NULL when the path of this program cannot stand there */
+    char me[4096] = ""; *out = NULL;
+    if (!k) { *out = c_dup(c_iprog, sizeof c_iprog - 1); return CX_OK; }
+#if defined(__linux__)
+    const ssize_t n = readlink("/proc/self/exe", me, sizeof me - 1); me[n > 0 ? n : 0] = 0;
+#elif defined(__FreeBSD__)
+    const int what[] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1}; size_t n = sizeof me; if (sysctl(what, 4, me, &n, NULL, 0)) me[0] = 0;
+#endif
+    int desk = 0;
+#if defined(__linux__)
+    char own[4096]; if (me[0] == '/' && !c_desk_path(own, sizeof own)) { strcpy(me, own); desk = 1; }
+#endif
+    if (me[0] != '/') return c_say(VU_E_UNSUPPORTED, "where this program is, is not known here");
+    for (const char *p = me; *p; p++) if ((uint8_t)*p < ' ' || strchr("\"`$\\%", *p)) return c_say(VU_E_UNSUPPORTED, "%s: a path with such a sign cannot stand in the start menu", me);
+    WJBuf b = {NULL, 0, 0};
+    c_putf(&b, "[Desktop Entry]\nType=Application\nName=Vcol\nComment=Tables and programs in .vcol files\nExec=\"%s\"%s %%F\nTryExec=%s\nIcon=application-x-vcol\nTerminal=false\nCategories=Office;Database;\n"
+        "MimeType=application/x-vcol;application/x-vcol-programs;\n", me, desk ? "" : " app --browser", me);
+    *out = c_dup((const char *)b.p, b.n); free(b.p); return CX_OK;
+}
+static int c_icon_app_is(int *on) {
+    *on = 1;
+    for (int k = 0; k < 2; k++) {
+        char *p = c_icon_dir(c_iapp[k][0], c_iapp[k][1]), *want, have[9000];
+        if (!p) return c_icon_home();
+        const int rc = c_icon_text(k, &want); if (rc) { free(p); return rc; }
+        FILE *f = fopen(p, "rb"); const size_t n = f ? fread(have, 1, sizeof have, f) : 0; if (f) fclose(f);
+        if (n != strlen(want) || memcmp(have, want, n)) *on = 0;
+        free(p); free(want);
+    }
+    return CX_OK;
+}
+static int c_icon_app(void) {
+    char *text[2] = {NULL, NULL}; int rc = c_icon_text(0, &text[0]); if (!rc) rc = c_icon_text(1, &text[1]);      /* before anything is written */
+    if (!rc) rc = c_icon_on();
+    for (int k = 0; !rc && k < 2; k++) {
+        char *d = c_icon_dir(c_iapp[k][0], NULL), *p = c_icon_dir(c_iapp[k][0], c_iapp[k][1]), err[600]; int r;
+        if (!d || !p) rc = c_icon_home();
+        else if ((r = vu_mkdirs(d, err, sizeof err))) rc = c_say(r, "%s", err);
+        else { FILE *f = fopen(p, "wb"); int bad = !f || fwrite(text[k], 1, strlen(text[k]), f) != strlen(text[k]); if (f && fclose(f)) bad = 1; if (bad) rc = c_say(errno == EACCES || errno == EPERM ? VU_E_PERM : VU_E_IO, "%s: %s", p, strerror(errno)); }
+        free(d); free(p);
+    }
+    free(text[0]); free(text[1]);
+    char *d = rc ? NULL : c_icon_dir(NULL, NULL);
+    if (d) c_note("and for opening them:\n  update-desktop-database '%s/applications'", d);
+    free(d); return rc;
+}
+static int c_icon_app_off(void) {
+    for (int k = 0; k < 2; k++) {
+        char *p = c_icon_dir(c_iapp[k][0], c_iapp[k][1]); if (!p) return c_icon_home();
+        const int bad = remove(p) && errno != ENOENT; if (bad) { const int rc = c_say(errno == EACCES || errno == EPERM ? VU_E_PERM : VU_E_IO, "%s: %s", p, strerror(errno)); free(p); return rc; }
+        free(p);
+    }
+    return CX_OK;
+}
 static int c_icon_off(void) {
     int rc = CX_OK;
     for (size_t k = 0; k < C_IFILES; k++) {
@@ -217,9 +344,11 @@ static int c_icon_off(void) {
 static int c_icon(CArgs *a) {
     const char *w = a->n ? a->pos[0] : "state";
     if (!strcmp(w, "on")) return c_icon_on();
-    if (!strcmp(w, "off")) return c_icon_off();
-    if (strcmp(w, "state")) return c_usage("on, off or state");
-    int on = 0, rc = c_icon_state(&on);
-    if (!rc) fprintf(c_file ? c_file : stdout, "%s\n", on ? "on" : "off");
+    if (!strcmp(w, "app")) return c_icon_app();
+    if (!strcmp(w, "off")) { const int r = c_icon_app_off(); return r ? r : c_icon_off(); }
+    if (strcmp(w, "state")) return c_usage("on, app, off or state");
+    int on = 0, app = 0, rc = c_icon_state(&on);
+    if (!rc && on) rc = c_icon_app_is(&app);
+    if (!rc) fprintf(c_file ? c_file : stdout, "%s\n", app ? "app" : on ? "on" : "off");
     return rc;
 }

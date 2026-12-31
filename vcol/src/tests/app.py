@@ -2180,7 +2180,40 @@ def code(d):
     s.end()
 
 
-TESTS = {f.__name__: f for f in (values, autosave, pages, rights, signin, code, nodes, permitted, protected, idle, oauth, broken, together, texts, ends, works, limits, types, keys, folder, pieces, stay, workers, left, history, views, search)}
+def last(d):                             # what was open the last time: kept for the same folders, closed to others, never too much and never broken text
+    files, other, state = os.path.join(d, "files"), os.path.join(d, "other"), os.path.join(d, "state")
+    for x in files, other, state:
+        os.mkdir(x)
+    env = {"VCOL_STATE_DIR": state}
+
+    kept = '{"files":[{"folder":0,"path":"\u00fc.vcol","tabs":[]}]}'
+    s = Service(files, env=env)
+    p = Page(s)
+    first = p.ask(39)
+    p.ask(39, (1, kept))
+    second = p.ask(39)
+    assert kept.encode() not in b"".join(first) and kept.encode() in b"".join(second), (first, second)
+    for bad in b"\xff\xfe", "x" * 40000:
+        try:
+            p.ask(39, (1, bad))
+            raise AssertionError("taken: %r" % bad[:10])
+        except Fail:
+            pass
+    assert kept.encode() in b"".join(p.ask(39))
+    s.end()
+    s = Service(other, env=env)
+    assert kept.encode() not in b"".join(Page(s).ask(39))
+    s.end()
+    s = Service(files, env=env)
+    assert kept.encode() in b"".join(Page(s).ask(39))
+    s.end()
+    names = os.listdir(os.path.join(state, "app-last"))
+    assert len(names) == 1 and names[0].endswith(".json"), names
+    if not WIN:
+        assert os.stat(os.path.join(state, "app-last", names[0])).st_mode & 0o777 == 0o600
+
+
+TESTS = {f.__name__: f for f in (values, autosave, pages, rights, signin, code, nodes, permitted, protected, idle, oauth, broken, together, texts, ends, works, limits, types, keys, folder, pieces, stay, workers, left, history, views, search, last)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

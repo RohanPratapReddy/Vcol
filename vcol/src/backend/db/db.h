@@ -92,6 +92,11 @@ int64_t vdb_verify(Vdb *d, const char *table, WJBuf *report, char *err, size_t e
 
 /* ops as for w5_apply. A column that an append or upsert leaves out gets its default, or null. Outside a transaction: one of its own */
 int vdb_change(Vdb *d, const char *table, const W5Op *ops, uint32_t n, char *err, size_t errlen);
+/* from here on every vdb_change keeps what it replaces and deletes as a version: versioned, keep_days (0: for good), version_label, scope_name and version_made of w, which stays the caller's and
+ * has to last until the change is committed. NULL: nothing is kept. Triggers and computed columns work as ever; what a trigger changes in other tables is not kept */
+void vdb_keep(Vdb *d, const W5Write *w);
+/* the table becomes what it was before the change `version` (w5_versions lists them), or only the scope of it. No trigger runs: computed columns have to agree. Outside of a transaction */
+int vdb_restore(Vdb *d, const char *table, uint64_t version, const char *scope, const W5Write *w, char *err, size_t errlen);
 int vdb_begin(Vdb *d, int immediate, char *err, size_t errlen);       /* immediate: takes the writers' lock now, so the commit cannot conflict */
 int vdb_savepoint(Vdb *d, const char *name, char *err, size_t errlen);
 int vdb_release(Vdb *d, const char *name, char *err, size_t errlen);

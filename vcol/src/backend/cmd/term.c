@@ -145,6 +145,34 @@ static uint32_t c_clean(const uint8_t *s, uint64_t n, uint32_t most, WJBuf *out)
     return w;
 }
 
+/* ================================================================ how far it is */
+
+static int c_see_how;                                                 /* 0: nobody looks, 1: percent on a terminal, 2: JSON lines for a program */
+static struct { const char *step; double begun, last; uint64_t done; int shown; } c_at;
+static int c_see_own;                                                 /* 1: the command tells how far it is by itself, not what the library does for it (utils/cmd/fs.c) */
+static int c_seen(void) { return c_see_how; }
+static void c_see_off(void) { if (c_at.shown) { fputs("\r                                                  \r", stderr); fflush(stderr); c_at.shown = 0; } }      /* that line goes */
+/* who NULL: the command itself. step NULL: it has ended. At most four times a second; on a terminal only from half a second on, so short work shows nothing */
+static void c_see(void *who, const char *step, uint64_t done, uint64_t total) {
+    if (!c_see_how || (who && c_see_own)) return;
+    if (!step || !total) { c_see_off(); c_at.step = NULL; return; }
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    const double now = (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+    if (c_at.step != step || !done) { c_see_off(); c_at.step = step; c_at.begun = now; c_at.last = c_see_how == 2 ? 0 : now + 0.25; c_at.done = 0; }
+    if (done > total) done = total;
+    if (!done || done < c_at.done || now - c_at.last < 0.25) return;             /* never back */
+    c_at.done = done; c_at.last = now;
+    if (c_see_how == 2) fprintf(stderr, "{\"progress\":\"%s\",\"done\":%llu,\"total\":%llu}\n", step, (unsigned long long)done, (unsigned long long)total);
+    else { fprintf(stderr, "\r%s: %u %%   ", step, (unsigned)((double)done / (double)total * 100)); c_at.shown = 1; }
+    fflush(stderr);
+}
+static void c_see_start(int lines) {
+    const char *v = getenv("VCOL_PROGRESS");
+    c_see_how = lines || (v && !strcmp(v, "json")) ? 2 : !c_quiet && c_tty(stderr) ? 1 : 0;
+    if (c_see_how) vcol_progress(c_see, &c_at);
+}
+
 /* ================================================================ messages */
 
 static void c_tell(const char *before, const char *format, va_list ap) {
@@ -153,7 +181,7 @@ static void c_tell(const char *before, const char *format, va_list ap) {
     vsnprintf(t, sizeof t, format, ap);
     vfi_clean(t);
     for (char *p = t; *p; p++) if (*p == '\x1f') *p = ':'; else if (*p == '\x1d') *p = '@';               /* the address of a table: shop.vcol:main:orders */
-    c_put(&raw, t);
+    c_put(&raw, t); c_see_off();
     for (uint64_t k = 0, from = 0; k <= raw.n; k++) if (k == raw.n || raw.p[k] == '\n') { if (from) c_put(&b, "\n"); c_clean(raw.p + from, k - from, 0, &b); from = k + 1; }      /* line ends of our own stay */
     fflush(stdout);
     fprintf(stderr, "%s%.*s\n", before, (int)b.n, b.n ? (const char *)b.p : "");

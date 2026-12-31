@@ -16,13 +16,20 @@ static int c_set_numbers(WJBuf *b, const char *key, const char *list) {
     return ok ? CX_OK : c_usage("--%s: numbers with commas between them", key);
 }
 /* rows of an answer: {"data":[{..}], "ids":[..]} as a table with the ids in front */
-static void c_set_rows(const CArgs *a, const WJBuf *b, const char *list, const char *ids) {
-    WJDoc d; COut o; wj_init(&d);
+static int64_t c_set_said(const WJDoc *d, int64_t top, const char *key) { const int64_t x = top < 0 ? -1 : c_member(d, top, key); return x < 0 || d->node[x].t != WJ_INT ? -1 : d->node[x].v.i; }
+static void c_set_found(const WJBuf *b, const char *ids) {           /* "20 of 5000 rows", when it was a search or a page */
+    WJDoc d; wj_init(&d);
+    const int64_t top = wj_parse(&d, b->p, b->n), l = top < 0 ? -1 : c_member(&d, top, ids), n = c_set_said(&d, top, "found");
+    if (l >= 0 && n >= 0) c_note("%u of %llu rows", d.node[l].n, (unsigned long long)n);
+    wj_free(&d);
+}
+static void c_set_rows(const CArgs *a, const WJBuf *b, const char *list, const char *ids, const char *id_name) {
+    WJDoc d; COut o; wj_init(&d); (void)c_form(a);                      /* asked for, also when no row comes */
     const int64_t top = wj_parse(&d, b->p, b->n), l = top < 0 ? -1 : c_member(&d, top, list), i = ids && top >= 0 ? c_member(&d, top, ids) : -1;
     if (l >= 0 && d.node[l].n) {
         const char **name = NULL; char **own = NULL; uint32_t nc = 0; const int64_t r0 = l + 1; const uint32_t m = d.node[r0].n + 1;
         name = (const char **)c_get(m * sizeof *name); own = (char **)c_get(m * sizeof *own);
-        if (i >= 0) name[nc++] = own[0] = c_dup("row_id", 6);
+        if (i >= 0) name[nc++] = own[0] = c_dup(id_name, strlen(id_name));
         for (uint64_t k = (uint64_t)r0 + 1; k < d.node[r0].end; k = wj_next(&d, k + 1)) { name[nc] = own[nc] = c_dup((const char *)d.text + d.node[k].v.s.a, (size_t)d.node[k].v.s.b); nc++; }
         c_out_open(&o, c_form(a), nc, name);
         uint64_t at = (uint64_t)r0, id = i >= 0 ? (uint64_t)i + 1 : 0; WJBuf t = {NULL, 0, 0};
@@ -67,6 +74,16 @@ static int c_partitions(CArgs *a) {
     if (c_has(a, "safe")) c_put(&q, ",\"safe\":true");
     if (c_has(a, "force")) c_put(&q, ",\"replace\":true");
     if ((s = c_opt(a, "columns"))) { c_put(&q, ",\"columns\":"); c_set_names(&q, s); }
+    if (!strcmp(w[k].what, "read") && (c_has(a, "where") || c_has(a, "sort"))) {
+        static const char *const ops[] = {"=", "!=", "<", "<=", ">", ">=", "between", "null", "not-null", "^="};      /* W5_OP_ */
+        CWhere t;
+        if ((rc = c_where(a, &t))) { free(q.p); return rc; }
+        if (t.n) c_put(&q, ",\"where\":[");
+        for (uint32_t i = 0; i < t.n; i++) { c_put(&q, i ? ",{\"op\":" : "{\"op\":"); wj_quote((const uint8_t *)ops[t.t[i].op], strlen(ops[t.t[i].op]), 0, &q); c_set_text(&q, "column", t.t[i].col); c_set_text(&q, "value", t.t[i].val); c_set_text(&q, "to", t.t[i].val2); c_put(&q, "}"); }
+        if (t.n) c_putf(&q, "],\"match\":\"%s\"", t.any ? "any" : "all");
+        c_set_text(&q, "sort", c_opt(a, "sort"));
+        c_where_free(&t);
+    }
     if ((s = c_opt(a, "ids"))) rc = c_set_numbers(&q, "ids", s);
     if (!rc && w[k].table && w[k].file == 1 && !strcmp(w[k].what, "write")) {
         if ((s = c_opt(a, "column-sets"))) {                           /* id,name;photo */
@@ -86,8 +103,8 @@ static int c_partitions(CArgs *a) {
     c_put(&q, "}");
     if (!rc && !strcmp(w[k].what, "delete") && !c_sure("delete rows of '%s' in %s?", a->pos[2], a->pos[1])) rc = CX_FAIL;
     if (!rc) { const int r = vcol_partitions((const char *)q.p, q.n, &out, err, sizeof err); if (r) rc = c_say(r, "%s", err); }
-    if (!rc && !strcmp(w[k].what, "read")) c_set_rows(a, &out, "data", "ids");
-    else if (!rc && !strcmp(w[k].what, "where")) c_set_rows(a, &out, "cells", NULL);
+    if (!rc && !strcmp(w[k].what, "read")) { c_set_rows(a, &out, "data", "ids", "row_id"); c_set_found(&out, "ids"); }
+    else if (!rc && !strcmp(w[k].what, "where")) c_set_rows(a, &out, "cells", NULL, NULL);
     else if (!rc && (!c_quiet || !strcmp(w[k].what, "list")) && strcmp((const char *)(wjb_put(&out, "", 1), out.p), "{}")) { out.n--; c_json_line(&out); }
     free(q.p); free(out.p);
     return rc;

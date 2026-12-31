@@ -2036,7 +2036,10 @@ static int vpt_write_file(const VptSet *s, const char *path, const char *dbn, co
         st.part = y->part; st.part_len = y->part_len;
         W5Ext *own;
         const W5Write ww = vpt_w_say(w, y, 0, &own);
+        V9Share share = {v9_part_here(), rows * PART_TELL, 0};
+        if (share.p) v9_share = &share;
         rc = w5_write_stamped(path, in, n, &ww, &st, err, errlen) ? vpt_w5(err, VU_E_IO) : VU_OK;
+        if (share.p) { v9_share = NULL; v9_share_end(&share); }
         free(own);
         return rc;
     }
@@ -2326,6 +2329,7 @@ int vpt_write_table(VptSet *s, const char *name, const W5In *in, uint32_t n, con
     const uint64_t name_off = vpt_add_text(s, &a, name, name_len);
     if (rule_len) vpt_add_text(s, &a, c->rule, rule_len);
     uint64_t tile_at = ntile, nums = 0;
+    V9Part tell; v9_part_begin(&tell, "packing", c->db ? 0 : R * ns * PART_TELL);
     PlkGroup *gs = (PlkGroup *)box_xcalloc(((size_t)ns + 1) * sizeof *gs);
     for (uint32_t ss = 0; ss < ns && !rc; ss++) {
         uint32_t ncs = 0;
@@ -2393,6 +2397,7 @@ int vpt_write_table(VptSet *s, const char *name, const W5In *in, uint32_t n, con
         for (uint32_t j = 0; j < ncs; j++) { const int64_t x = w5set_find_name(m, in[cidx[j]].name, in[cidx[j]].name_len); dt[cidx[j]] = x < 0 ? 0 : w5set_dtype(m, (uint32_t)x); }
         w5set_close(m);
     }
+    v9_part_end(&tell);
     /* the map file of a map group (one for all column sets, their rows are cut the same way), then the groups, which name its table 'owner' */
     uint32_t map_table = PLK_NONE32;
     if (!rc && pl.group == PLK_GROUP_MAP) {

@@ -31,7 +31,7 @@ static const char c_fs_help[] =
     "chmod takes the letters of Linux (640), or three masks of 8 or 16 bits: 8:3F3131, 16:FFFF11311131.\n"
     "Rights: read write append delete execute export write-acl audit read-meta write-meta lock rename discover delegate read-acl own all.";
 
-typedef struct { const CArgs *a; Vfs *v; char err[512]; uint64_t files, bytes; int rc; VfsItem *item; uint32_t nitem; uint64_t waits; uint8_t *buf; } CFs;      /* item: what c_fs_put has read and not stored yet */
+typedef struct { const CArgs *a; Vfs *v; char err[512]; uint64_t files, bytes, all; int rc; VfsItem *item; uint32_t nitem; uint64_t waits; uint8_t *buf; } CFs;      /* all: bytes that there are to do. item: what c_fs_put has read and not stored yet */
 static int c_fs_bad(CFs *f, int r) { return r ? c_say(r, "%s", *f->err ? f->err : "it failed") : CX_OK; }
 #define FS_CALL(call) c_fs_bad(f, (call))
 #define FS_ERR f->err, sizeof f->err
@@ -143,6 +143,7 @@ static int c_fs_store(CFs *f) {
     if (!f->nitem) return CX_OK;
     const int rc = FS_CALL(vfs_many(f->v, f->item, f->nitem, &done, FS_ERR));
     for (uint32_t k = 0; k < done; k++) if (f->item[k].kind == VFS_FILE) { f->files++; f->bytes += f->item[k].n; }
+    c_see(NULL, "copying", f->bytes, f->all);
     c_fs_drop(f);
     return rc;
 }
@@ -181,6 +182,7 @@ static int c_fs_put_file(CFs *f, const char *from, const char *path, int letters
     for (at = n; !rc && n == C_FS_PIECE; at += n) {
         n = fread(b, 1, C_FS_PIECE, in);
         if (c_stop) rc = c_say(VU_E_OTHER, "%s", "stopped"); else if (n) rc = FS_CALL(vfs_write(f->v, to, at, b, n, FS_ERR));
+        c_see(NULL, "copying", f->bytes + at + n, f->all);
     }
     if (!rc && ferror(in)) rc = c_say(VU_E_IO, "%s: it could not be read to its end", from);
     if (!rc && keep) rc = FS_CALL(vfs_cut(f->v, to, at, FS_ERR));
@@ -188,10 +190,19 @@ static int c_fs_put_file(CFs *f, const char *from, const char *path, int letters
     if (rc && tmp && begun) { char e2[8]; vfs_remove(f->v, tmp, e2, sizeof e2); }
     if (in != stdin) fclose(in);
     free(tmp);
-    if (!rc) { f->files++; f->bytes += at; if (isnew && letters >= 0) rc = c_fs_item(f, 0, path, NULL, 0, letters); }
+    if (!rc) { f->files++; f->bytes += at; c_see(NULL, "copying", f->bytes, f->all); if (isnew && letters >= 0) rc = c_fs_item(f, 0, path, NULL, 0, letters); }
     return rc;
 }
 /* a new entry gets the nine letters rwx of what it came from; one that was there keeps its own, and masks stay what they are */
+static uint64_t c_fs_sum(const char *from, int deep) {               /* the bytes below it, for how far it is */
+    V9Stat st; char **name = NULL; uint64_t all = 0;
+    if (c_stop || deep > (int)VFS_DEEP_MOST || (deep && sys_is_link(from) == 1) || v9_stat(from, &st)) return 0;
+    if (V9_ISREG(st.st_mode)) return (uint64_t)st.st_size;
+    const int64_t n = V9_ISDIR(st.st_mode) ? sys_names(from, &name) : 0;
+    for (int64_t k = 0; k < n; k++) { char *x = c_fs_join(from, name[k]); all += c_fs_sum(x, deep + 1); free(x); free(name[k]); }
+    free(name);
+    return all;
+}
 static int c_fs_put(CFs *f, const char *from, const char *path, int deep) {
     char **name = NULL;
     int rc = CX_OK, letters = -1, isnew = 0;
@@ -237,7 +248,7 @@ static int c_fs_bytes(CFs *f, const char *path, uint64_t no, FILE *out) {
         rc = c_stop ? c_say(VU_E_OTHER, "%s", "stopped") : FS_CALL(no ? vfs_version_read(f->v, path, no, at, b, 4u << 20, &got, FS_ERR) : vfs_read(f->v, path, at, b, 4u << 20, &got, FS_ERR));
         if (rc || !got) break;
         if (fwrite(b, 1, (size_t)got, out) != got) rc = c_say(VU_E_IO, "%s: %s", path, strerror(errno));
-        f->bytes += got;
+        f->bytes += got; c_see(NULL, "copying", f->bytes, f->all);
         if (got < 4u << 20) break;                                    /* its end */
     }
     free(b);
@@ -252,6 +263,21 @@ static int c_fs_name_here(const char *s) {                            /* a name 
     for (int k = 0; k < 6; k++) if (!_strnicmp(s, no[k], 3) && (k < 4 ? stem == 3 : stem >= 4)) return 0;
 #endif
     return *s && !strchr(s, '/') && strcmp(s, ".") && strcmp(s, "..");
+}
+static uint64_t c_fs_sum_in(CFs *f, const char *path, int deep) {
+    VfsEntry e; char err[256], *after = NULL; uint64_t all = 0;
+    if (c_stop || deep > (int)VFS_DEEP_MOST || vfs_stat(f->v, path, &e, err, sizeof err) || e.kind == VFS_LINK) return 0;
+    if (e.kind == VFS_FILE) return e.size;
+    for (int more = 1; more && !c_stop;) {
+        CFsNames *l = (CFsNames *)c_get(sizeof *l);
+        l->n = 0;
+        more = !vfs_list(f->v, path, after, c_fs_take, l, err, sizeof err) && l->n == 256;
+        free(after); after = l->n ? c_dup(l->name[l->n - 1], strlen(l->name[l->n - 1])) : NULL;
+        for (uint32_t k = 0; k < l->n; k++) { char *x = c_fs_join(path, l->name[k]); all += c_fs_sum_in(f, x, deep + 1); free(x); }
+        c_fs_names_free(l); free(l);
+    }
+    free(after);
+    return all;
 }
 static int c_fs_get(CFs *f, const char *path, const char *to, int deep) {
     VfsEntry e;
@@ -421,7 +447,10 @@ static int c_fs_do(CFs *f, int what, const char *const *p, uint32_t n) {
             if (what == FS_PUT) { own = c_fs_join("/", s); free(s); } else own = s;
             to = own;
         }
+        c_see_own = 1;
+        if (c_seen()) f->all = what == FS_GET ? c_fs_sum_in(f, p[0], 0) : strcmp(p[0], "-") ? c_fs_sum(p[0], 0) : 0;
         rc = what == FS_PUT ? c_fs_put(f, p[0], to, 0) : c_fs_get(f, p[0], to, 0);
+        c_see(NULL, NULL, 0, 0);
         if (what == FS_PUT && !rc) rc = c_fs_store(f);
         c_fs_drop(f); free(f->item); f->item = NULL; free(f->buf); f->buf = NULL;      /* after an error: what was not stored yet */
         free(own);

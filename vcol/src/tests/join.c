@@ -265,8 +265,9 @@ static void small_rows(const char *p) {
             close(pp[0]);
             for (int at = 0;;) { Vdb *h = small_open(p, 0); if (!h) _exit(1); for (int k = 0; k < 20; k++, at++) { if (said_no(h, "INSERT INTO a VALUES (1000000, 'killed')") || write(pp[1], "x", 1) != 1) _exit(1); } vdb_close(h, er, sizeof er); }
         }
-        close(pp[1]); usleep(60000 + (useconds_t)(rng() % 200000)); kill(c, SIGKILL); waitpid(c, NULL, 0);
-        int64_t told = 0; char b[4096]; ssize_t g; while ((g = read(pp[0], b, sizeof b)) > 0) told += g; close(pp[0]);
+        close(pp[1]); int64_t told = 0; char b[4096]; ssize_t g = read(pp[0], b, 1); told += g > 0;      /* a slow computer: from its first row on */
+        usleep(20000 + (useconds_t)(rng() % 200000)); kill(c, SIGKILL); waitpid(c, NULL, 0);
+        while ((g = read(pp[0], b, sizeof b)) > 0) told += g; close(pp[0]);
         if (!(d = small_open(p, 0))) { CHECK(0, "open after a kill"); return; }
         const int64_t now = ask(d, "SELECT COUNT(*) FROM a");
         CHECK(now == rows[0] + told || now == rows[0] + told + 1, "killed: %lld rows, promised %lld", (long long)now, (long long)(rows[0] + told));

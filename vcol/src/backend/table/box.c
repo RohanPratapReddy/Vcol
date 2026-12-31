@@ -639,7 +639,7 @@ static int seg_true(W5R *r, const W5Seg *s, int bytes, char *err, size_t errlen)
     }
     return 0;
 }
-typedef struct { const char *path; const W5Seg *s; uint32_t bad; char why[300]; pthread_mutex_t mu; } RangesJob;
+typedef struct { const char *path; const W5Seg *s; uint32_t bad; char why[300]; pthread_mutex_t mu; V9Part tell; } RangesJob;
 static void verify_range(uint64_t k, void *p) {
     RangesJob *j = (RangesJob *)p;
     const W5Seg *s = j->s + k;
@@ -650,7 +650,7 @@ static void verify_range(uint64_t k, void *p) {
     if (over) return;
     W5R *r = w5r_open_seg(j->path, s->off, s->len, s->table, 2, e, sizeof e);
     const int rc = !r || seg_true(r, s, !k || s->off != s[-1].off, e, sizeof e);
-    w5r_close(r);
+    w5r_close(r); v9_part_add(&j->tell, s->len);
     if (!rc) return;
     pthread_mutex_lock(&j->mu);
     if (k < j->bad) { j->bad = (uint32_t)k; memcpy(j->why, e, sizeof e); }
@@ -661,7 +661,10 @@ static inline int verify_ranges(const char *path, const W5Seg *s, uint32_t n, ch
     RangesJob j = {.path = path, .s = s, .bad = UINT32_MAX};
     const int threads = threads_for(0);
     pthread_mutex_init(&j.mu, NULL);
+    uint64_t all = 0; for (uint32_t k = 0; k < n; k++) all += s[k].len;
+    v9_part_begin(&j.tell, "checking", all);
     w5_map_room(threads < VERIFY_SIDE ? threads : VERIFY_SIDE, threads, n, verify_range, &j);
+    v9_part_end(&j.tell);
     pthread_mutex_destroy(&j.mu);
     return j.bad == UINT32_MAX ? 0 : box_fail(err, errlen, "%s", j.why);
 }

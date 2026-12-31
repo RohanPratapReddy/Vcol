@@ -796,7 +796,9 @@ typedef struct {
     uint64_t packed;
     int64_t room;                                                     /* ps for one core that the groups of this batch may take to unpack */
     uint64_t longest;                                                 /* and one of them */
+    V9Part tell;                                                      /* how far it is: every byte counts 8 times */
 } VapJob;
+enum { VAP_T_LOAD = 1, VAP_T_OPEN = 3, VAP_T_PACK = 4 };
 
 static void vap_begin(VapJob *j, const VacPack *o, Vac *old, uint64_t total, VacReport *report) {
     static const VacPack none = {0};
@@ -904,9 +906,9 @@ static void vap_try_open(uint64_t k, void *ctx) {
     if (vaz_open(x->p, x->n, grow < VAC_OPENED ? grow : VAC_OPENED, VAX_P_CHOICES, &x->st, &x->nst, e, sizeof e)) { x->st = NULL; x->nst = 0; }
 }
 /* what opening saves, by packing both. Small files of the same kind are tried together: alone they would seem to gain less than they do side by side */
-typedef struct { VapNode **x; uint64_t n; uint64_t before, after, raw, recipes, packed; } VapTrial;
+typedef struct { VapNode **x; uint64_t n; uint64_t before, after, raw, recipes, packed;  V9Share *tell; } VapTrial;
 static void vap_trial(uint64_t k, void *ctx) {
-    VapTrial *t = &((VapTrial *)ctx)[k];
+    VapTrial *t = &((VapTrial *)ctx)[k]; V9Share *const own = v9_inner; v9_inner = t->tell;
     WJBuf as = {0}, raw = {0}, how = {0}, rest = {0};
     for (uint64_t q = 0; q < t->n; q++) {
         const VapNode *x = t->x[q];
@@ -923,7 +925,7 @@ static void vap_trial(uint64_t k, void *ctx) {
     t->raw = raw.n; t->recipes = how.n;
     t->before = vap_lzma((const uint8_t *)as.p, as.n, 32, 8);
     t->after = vap_lzma((const uint8_t *)raw.p, raw.n, 64, 16) + vap_lzma((const uint8_t *)how.p, how.n, 64, 16) + vap_lzma((const uint8_t *)rest.p, rest.n, 64, 16);
-    free(as.p); free(raw.p); free(how.p); free(rest.p);
+    free(as.p); free(raw.p); free(how.p); free(rest.p); v9_inner = own;
 }
 static int vap_cmp_kind(const void *a, const void *b) {
     const VapNode *x = *(VapNode *const *)a, *y = *(VapNode *const *)b;
@@ -976,7 +978,7 @@ static void vap_open(VapJob *j, VapNode **x, uint64_t n, int64_t *left) {
         for (uint64_t k = 0; k < ns; ) {
             uint64_t m = k + 1, sum = s[k]->n;
             if (s[k]->n < 262144) while (m < ns && s[m]->n < 262144 && !memcmp(s[m]->p, s[k]->p, 4) && sum + s[m]->n < (4u << 20)) sum += s[m++]->n;
-            t[nt] = (VapTrial){.x = s + k, .n = m - k};
+            t[nt] = (VapTrial){.x = s + k, .n = m - k, .tell = v9_inner};
             for (; k < m; k++) of[k] = nt;
             nt++;
         }
@@ -1066,12 +1068,13 @@ static int vap_cmp_item(const void *a, const void *b) {
 static void vap_loc(VapItem *i, VapLoc x) { VAC_PUSH(i->loc, i->nloc, i->caploc, x); }
 
 /* lines with patterns: worth it when the columns pack smaller than the text */
-typedef struct { VapNode **x; } VapLinesCtx;
+typedef struct { VapNode **x;  V9Share *tell; } VapLinesCtx;
 static void vap_try_lines(uint64_t k, void *ctx) {
     VapNode *x = ((const VapLinesCtx *)ctx)->x[k];
+    V9Share *const own = v9_inner; v9_inner = ((const VapLinesCtx *)ctx)->tell;
     ValSplit s = {0};
     char e[200];
-    if (val_split(x->p, x->n, &s, e, sizeof e)) { val_free(&s); return; }
+    if (val_split(x->p, x->n, &s, e, sizeof e)) { val_free(&s); v9_inner = own; return; }
     uint64_t sum = s.nrecipe;
     for (uint32_t q = 0; q < s.n; q++) sum += vap_lzma(s.s[q].p, s.s[q].n, 64, 16) + 24;
     if (s.n && sum + sum / 20 < vap_lzma(x->p, x->n, 64, 16)) {
@@ -1085,6 +1088,7 @@ static void vap_try_lines(uint64_t k, void *ctx) {
         vax_p32(x->recipe, s.n); memcpy(x->recipe + 4, s.recipe, (size_t)s.nrecipe);
     }
     val_free(&s);
+    v9_inner = own;
 }
 static void vap_lines(VapJob *j, VapNode **x, uint64_t n, VapItems *l) {
     VapNode **s = NULL, **st = NULL;
@@ -1095,7 +1099,7 @@ static void vap_lines(VapJob *j, VapNode **x, uint64_t n, VapItems *l) {
         for (uint32_t k = 0; k < y->nkid; k++) VAC_PUSH(st, m, cap, y->kid[k]);
         if (y->way == VAP_PLAIN && y->item && y->shape == VAX_S_TEXT && y->n >= 65536 && y->n <= VAC_PIECE && !y->item->used && !(y->in && y->in->rc)) VAC_PUSH(s, ns, cs, y);
     }
-    VapLinesCtx c = {s};
+    VapLinesCtx c = {s, v9_inner};
     w5_map(j->threads, ns, vap_try_lines, &c);
     for (uint64_t k = 0; k < ns; k++) if (s[k]->way == VAP_LINES) {
         s[k]->item->n = 0; s[k]->item->nloc = 0; s[k]->item = NULL;
@@ -1106,9 +1110,9 @@ static void vap_lines(VapJob *j, VapNode **x, uint64_t n, VapItems *l) {
 
 /* ---- groups */
 typedef struct { const VapItem *i; uint64_t off, len, at; } VapSpan;      /* at: in the group */
-typedef struct { VapSpan *s; uint64_t ns, cap; uint32_t n; int shape; uint32_t width, near_, far_; VagPacked out, fast; int has_fast, stored, done; } VapGroup;      /* stored: of bytes that do not pack */
+typedef struct { VapSpan *s; uint64_t ns, cap; uint32_t n; int shape; uint32_t width, near_, far_; VagPacked out, fast; int has_fast, stored, done;  V9Share tell; } VapGroup;      /* stored: of bytes that do not pack */
 static uint8_t *vap_gather(const VapGroup *g) { uint8_t *p = (uint8_t *)box_xmalloc(g->n); for (uint64_t k = 0; k < g->ns; k++) memcpy(p + g->s[k].at, g->s[k].i->p + g->s[k].off, (size_t)g->s[k].len); return p; }
-static void vap_pack_one(uint64_t k, void *ctx) { VapGroup *g = &((VapGroup *)ctx)[k]; if (g->done) return; g->done = 1; uint8_t *p = vap_gather(g); if (g->stored) { g->out = (VagPacked){.p = p, .n = g->n, .time = (uint64_t)g->n * VAG_T_COPY}; return; } vag_pack(p, g->n, g->shape, g->width, g->near_, g->far_, &g->out); free(p); }
+static void vap_pack_one(uint64_t k, void *ctx) { VapGroup *g = &((VapGroup *)ctx)[k]; if (g->done) return; g->done = 1; V9Share *const own = v9_inner; V9Share mine = g->tell; v9_inner = &mine; uint8_t *p = vap_gather(g); if (g->stored) { g->out = (VagPacked){.p = p, .n = g->n, .time = (uint64_t)g->n * VAG_T_COPY}; p = NULL; } else vag_pack(p, g->n, g->shape, g->width, g->near_, g->far_, &g->out); free(p); if (mine.p) v9_share_end(&mine); v9_inner = own; }
 static void vap_pack_fast(uint64_t k, void *ctx) { VapGroup *g = &((VapGroup *)ctx)[k]; uint8_t *p = vap_gather(g); g->has_fast = g->out.prog.n && vag_pack_fast(p, g->n, &g->fast); free(p); }
 static int vap_cmp_fast(const void *a, const void *b) {               /* seconds saved for each byte more: the most first */
     const VapGroup *x = *(VapGroup *const *)a, *y = *(VapGroup *const *)b;
@@ -1197,7 +1201,11 @@ static int vap_groups(VapJob *j, VapItems *l, char *err, size_t errlen) {
     int threads = j->threads, rc = VU_OK;
     if (j->l.memory != VAC_NONE && need * (uint64_t)threads > j->l.memory) threads = (int)(j->l.memory / need);
     if (!threads) rc = vu_fail(err, errlen, VU_E_LIMIT, "packing needs %llu bytes of memory: more than the limit", VU_U(need));
+    uint64_t sum = 0; V9Share *const own = v9_inner; v9_inner = NULL;
+    for (uint64_t k = 0; k < ng; k++) sum += g[k].n;
+    for (uint64_t k = 0; k < ng && own && own->p; k++) g[k].tell = (V9Share){own->p, (uint64_t)((double)own->all * VAP_T_PACK / VAP_T_OPEN * g[k].n / (double)sum), 0, (g[k].width ? 4ull : 2ull) * g[k].n};
     if (!rc) w5_map(threads, ng, vap_pack_one, g);
+    for (uint64_t k = 0; k < ng; k++) memset(&g[k].tell, 0, sizeof g[k].tell);
     for (int turn = 0; turn < 4 && !rc; turn++) {                     /* those that take too long are cut into equal parts */
         const uint64_t had = ng, may = j->longest > VAG_SHORT ? j->longest : VAG_SHORT;
         for (uint64_t k = 0; k < had; k++) {
@@ -1213,7 +1221,7 @@ static int vap_groups(VapJob *j, VapItems *l, char *err, size_t errlen) {
         if (ng == had) break;
         w5_map(threads, ng, vap_pack_one, g);
     }
-    j->batch_groups = j->ngroup;
+    v9_inner = own; j->batch_groups = j->ngroup;
     if (!rc) {
         for (uint64_t k = 0; k < ng; k++) time += g[k].out.time;
         if ((int64_t)time > j->room) {                                /* over the budget: the groups that lose least by it are packed with zstd */
@@ -1411,7 +1419,7 @@ static int64_t vap_fill(int fd, uint8_t *p, uint64_t n) {             /* -> byte
     }
     return (int64_t)at;
 }
-typedef struct { VapIn *in; VapNode *x; uint8_t sum[32], sha[32]; int want_sha; } VapLoad;
+typedef struct { VapIn *in; VapNode *x; uint8_t sum[32], sha[32]; int want_sha;  V9Part *tell; } VapLoad;
 static void vap_load(uint64_t k, void *ctx) {
     VapLoad *l = &((VapLoad *)ctx)[k];
     VapIn *in = l->in;
@@ -1443,7 +1451,7 @@ static void vap_load(uint64_t k, void *ctx) {
     VacSum s;
     vac_sum_new(&s); vac_sum_add(&s, l->x->p, l->x->n); vac_sum_end(&s, l->sum);
     if (l->want_sha) v9_sha256(l->x->p, l->x->n, l->sha);
-    l->x->in = in;
+    l->x->in = in; v9_part_add(l->tell, in->n * VAP_T_LOAD);
 }
 static int vap_from_src(void *who, uint64_t k, const uint8_t *p, uint64_t n, uint64_t at, int last, int rc, const char *why) {      /* contents of another archive */
     VapLoad *l = ((VapLoad **)who)[k];
@@ -1459,7 +1467,7 @@ static int vap_load_all(VapJob *j, VapLoad *l, uint64_t n, char *err, size_t err
     int rc = VU_OK;
     const VaxContent **c = (const VaxContent **)box_xmalloc((size_t)(n + 1) * sizeof *c);
     VapLoad **of = (VapLoad **)box_xmalloc((size_t)(n + 1) * sizeof *of);
-    for (uint64_t k = 0; k < n; k++) { l[k].want_sha = (j->flags & VAC_SHA256) != 0; if (l[k].in->src) { src = l[k].in->src; c[m] = vax_content(vac_ix(src), l[k].in->src_id); of[m++] = &l[k]; } }
+    for (uint64_t k = 0; k < n; k++) { l[k].tell = &j->tell; l[k].want_sha = (j->flags & VAC_SHA256) != 0; if (l[k].in->src) { src = l[k].in->src; c[m] = vax_content(vac_ix(src), l[k].in->src_id); of[m++] = &l[k]; } }
     if (m) rc = vag_each(src, c, m, vap_from_src, of, NULL, NULL, err, errlen);
     free(c); free(of);
     if (!rc) w5_map(j->threads, n, vap_load, l);
@@ -1468,14 +1476,20 @@ static int vap_load_all(VapJob *j, VapLoad *l, uint64_t n, char *err, size_t err
 /* files of up to VAC_PIECE bytes each, or one piece of a larger one (big: its parts so far) */
 typedef struct { VaxPart *part; uint64_t n, cap; } VapBig;
 static int vap_pack_nodes(VapJob *j, VapNode **x, uint64_t n, VapItems *l, char *err, size_t errlen) {
-    int64_t left = 0;
+    int64_t left = 0; uint64_t bytes = 0;
+    for (uint64_t k = 0; k < n; k++) bytes += x[k]->n;
+    V9Share look = {&j->tell, bytes * VAP_T_OPEN, 0, bytes * 4}, *const own = v9_inner;      /* the trials: about so much is packed for them */
+    v9_inner = j->tell.w ? &look : NULL;
     vap_open(j, x, n, &left);
     for (uint64_t k = 0; k < n; k++) vap_items(l, x[k]);
     int rc = vap_cut(j, l, err, errlen);
-    if (rc) return rc;
+    if (rc) { v9_inner = own; return rc; }
     vap_lines(j, x, n, l);
+    if (v9_inner) v9_share_end(&look);
     for (uint64_t k = 0; k < l->n; k++) if (l->i[k]->used == 2 && l->i[k]->n && !l->i[k]->nloc) vap_loc(l->i[k], (VapLoc){0, 0, l->i[k]->n, VAX_P_GROUP, 0, 0});
-    return vap_groups(j, l, err, errlen);
+    rc = vap_groups(j, l, err, errlen);
+    v9_inner = own;
+    return rc;
 }
 static void vap_items_free(VapItems *l) { for (uint64_t k = 0; k < l->n; k++) { free(l->i[k]->own); free(l->i[k]->loc); free(l->i[k]); } free(l->i); memset(l, 0, sizeof *l); }
 static int vap_batch(VapJob *j, VapIn *in, uint64_t n, char *err, size_t errlen) {
@@ -1606,6 +1620,7 @@ static int vap_run(VapJob *j, VapIn *in, uint64_t n, VapFlush flush, void *who, 
         }
         free(live);
     }
+    v9_part_begin(&j->tell, "packing", j->total * (VAP_T_LOAD + VAP_T_OPEN + VAP_T_PACK));
     for (uint64_t k = 0; k < n && !rc; ) {
         uint64_t m = k + 1, sum = in[k].n;
         if (in[k].n > VAC_PIECE) rc = vap_big(j, &in[k], flush, who, err, errlen);
@@ -1614,9 +1629,10 @@ static int vap_run(VapJob *j, VapIn *in, uint64_t n, VapFlush flush, void *who, 
             rc = vap_batch(j, in + k, m - k, err, errlen);
             if (!rc && flush) rc = flush(who, j, err, errlen);
         }
-        k = m; done += sum;
+        k = m; done += sum; v9_part_to(&j->tell, done * (VAP_T_LOAD + VAP_T_OPEN + VAP_T_PACK));
         if (!rc && j->o->go && j->o->go(j->o->who, done, j->total)) rc = vu_fail(err, errlen, VU_E_OTHER, "stopped by the caller");
     }
+    v9_part_end(&j->tell);
     return rc;
 }
 static void vap_in_free(VapIn *in, uint64_t n) { for (uint64_t k = 0; k < n; k++) free(in[k].why); free(in); }

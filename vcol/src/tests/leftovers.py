@@ -151,6 +151,32 @@ def main():
                         assert f.read().strip() == "1 " + url
                     os.unlink(got)
             print("  PASS  browser")
+            if sys.platform.startswith("linux"):         # a window of its own, else a tab that says why; a file that is named goes along
+                bin_ = os.path.join(top, "bin")
+                os.mkdir(bin_)
+                clean = {k: x for k, x in env.items() if k not in ("BROWSER", "WSL_DISTRO_NAME")}
+                clean.update(PATH=bin_ + ":/usr/bin:/bin", DISPLAY=":none")
+                named = os.path.join(data, "n\u00e4me.vcol")
+                run("import", small, named)
+                there = "-o0." + "n\u00e4me.vcol".encode().hex()
+                for name, a, what, want in (("xdg-open", [], data, "%s-t"), ("xdg-open", ["--tab"], data, "%s"), ("chromium", [], data, "--app=%s"), ("chromium", [], named, "--app=%s"), ("chromium", ["--tab"], data, "%s")):
+                    with open(prog) as f, open(os.path.join(bin_, name), "w") as g:
+                        g.write(f.read())
+                    os.chmod(os.path.join(bin_, name), 0o755)
+                    p = subprocess.Popen([VCOL, "app", what, "--browser", *a], env=clean, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                    url = p.stdout.readline().strip()
+                    for _ in range(100):
+                        if os.path.exists(got):
+                            break
+                        time.sleep(0.05)
+                    p.terminate()
+                    p.wait()
+                    p.stdout.close()
+                    with open(got) as f:
+                        said = f.read().strip()
+                    os.unlink(got)
+                    assert said == "1 " + want % url and url.endswith(there) == (what == named), (name, a, said, url)
+                print("  PASS  window")
 
 
 if __name__ == "__main__":

@@ -42,7 +42,7 @@ fn refused_ones() {
 #[test]
 fn noise_and_strangers() {
     for v in [&[][..], &[0], &[8], &[255; 11], &u(1, 7), &b(5, &[]), &[u(1, 0), b(5, &[])].concat(), &[q(5, &[]), u(1, 8)].concat(), &[q(5, &[]), b(7, &[])].concat(), &[q(5, &[]), u(5, 1)].concat()] { noise(v); }
-    for k in [27, 36, 37, 39, 4000] { assert_eq!(page(&q(k, &[u(1, 1)])), Asked::Unknown { id: 7 }); }
+    for k in [27, 40, 41, 4000] { assert_eq!(page(&q(k, &[u(1, 1)])), Asked::Unknown { id: 7 }); }
     let hello = q(2, &[b(1, b"code")]);
     assert_eq!(ask(&hello, From::Stranger), Asked::Good { id: 7, kind: 2 });
     for v in [q(3, &[]), q(36, &[]), q(2, &[u(1, 1)]), q(2, &[b(1, b"a\0")]), q(2, &[b(3, b"a")]), q(2, &[b(2, &[b'a'; 1025])])] { assert!(matches!(ask(&v, From::Stranger), Asked::Noise(_))); }

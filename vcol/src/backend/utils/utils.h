@@ -228,6 +228,10 @@ typedef struct {
     uint64_t if_snapshot;                       /* only on top of this state (0: on the newest) */
     int digest;                                 /* 1: with the SHA-256 of the added files */
 } VuCommit;
+/* a page of the rows of a state (0: the newest): those that pass the tests (all of them, any: one is enough), in the order of `sort`, "name, price desc" (NULL: as the files stand there, nulls last
+ * and with desc first), without the first `skip`, at most `most`. out: {"state","rows": of the state,"found": how many pass,"numbers":[..],"data":[{..}]}; a number counts through all files from 0 on */
+typedef struct { const char *const *cols; uint32_t ncols; const VuTest *tests; uint32_t ntests; int any; const char *sort; uint64_t skip, most; } VuFind;
+int vu_ds_rows(const char *dir, uint64_t snapshot, const VuFind *f, WJBuf *out, char *err, size_t errlen);
 /* -> VU_OK, 1: batch_id was in already (*snapshot: since where), VU_E_CONFLICT: a removed file is gone or if_snapshot is not the newest. Added files must have the columns of the others */
 int vu_ds_commit(const char *dir, const VuCommit *c, uint64_t *snapshot, char *err, size_t errlen);
 /* merges small files of one folder up to target bytes, as one commit -> *merged: files that went into others. They stay on disk until vu_ds_vacuum */

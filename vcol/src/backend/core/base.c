@@ -388,9 +388,51 @@ void w5_blake2b(uint8_t *out, size_t outlen, const uint8_t *key, size_t keylen, 
 }
 
 /* ---- long work: whoever started it can be told how far it is and can have it ended. It belongs to the thread that does the work; without it nothing is told */
-typedef struct { const volatile int *stop; void (*tell)(void *ctx, uint64_t done, uint64_t total); void *ctx; } V9Work;      /* rows; total 0: not known */
+typedef struct V9Part V9Part;
+typedef struct { const volatile int *stop; void (*tell)(void *ctx, uint64_t done, uint64_t total); void *ctx; void (*see)(void *ctx, const char *step, uint64_t done, uint64_t total); V9Part *in; } V9Work;      /* rows; total 0: not known. see: is told of every step (vcol_progress) */
 static V9_THREAD_LOCAL V9Work *v9_work;
-static int v9_step(uint64_t done, uint64_t total) { V9Work *w = v9_work; if (!w) return 0; if (w->tell) w->tell(w->ctx, done, total); return v9_told(w->stop); }      /* 1: end it */
+static int v9_step(uint64_t done, uint64_t total) { V9Work *w = v9_work; if (!w) return 0; if (w->tell) w->tell(w->ctx, done, total); if (w->see && total && !w->in) w->see(w->ctx, "working", done, total); return v9_told(w->stop); }      /* 1: end it */
+/* a step that several threads do together. All of them add what they have done, but only the thread that began it tells: nobody is called from two threads. A step inside a step is part of it.
+ * Where nobody looks nothing is counted */
+struct V9Part { V9Work *w; const char *step; uint64_t total, done; };
+static void v9_part_begin(V9Part *p, const char *step, uint64_t total) {
+    V9Work *w = v9_work;
+    memset(p, 0, sizeof *p);
+    if (!w || !w->see || w->in || !total) return;
+    p->w = w; p->step = step; p->total = total; w->in = p;
+    w->see(w->ctx, step, 0, total);
+}
+static V9Part *v9_part_here(void) { return v9_work ? v9_work->in : NULL; }      /* the one that this thread began */
+static void v9_part_add(V9Part *p, uint64_t n) {
+    if (!p || !p->w) return;
+    const uint64_t d = __atomic_add_fetch(&p->done, n, __ATOMIC_RELAXED);
+    if (v9_work == p->w) p->w->see(p->w->ctx, p->step, d < p->total ? d : p->total, p->total);
+}
+static void v9_part_to(V9Part *p, uint64_t n) { if (p->w) { const uint64_t d = __atomic_load_n(&p->done, __ATOMIC_RELAXED); if (d < n) v9_part_add(p, n - d); } }      /* at least so far */
+static void v9_part_back(V9Part *p, uint64_t n) { if (p && p->w) __atomic_sub_fetch(&p->done, n, __ATOMIC_RELAXED); }      /* it is done once more */
+static void v9_part_end(V9Part *p) { if (p->w) { p->w->in = NULL; p->w->see(p->w->ctx, NULL, 0, 0); p->w = NULL; } }      /* no step: this one has ended, well or not */
+/* what one thread does of a step, `all` of its total, in stages that take so many percent of it each and may be cut into jobs */
+typedef struct { V9Part *p; uint64_t all, given, of; } V9Share;      /* of: the work of it that v9_share_some counts */
+static V9_THREAD_LOCAL V9Share *v9_share;                              /* the next image that this thread writes is this share */
+static void v9_share_add(V9Share *s, uint64_t percent, uint64_t jobs) {      /* one job of a stage is done */
+    if (!s->p || !s->p->w || !jobs) return;
+    const uint64_t n = s->all * percent / 100 / jobs;
+    if (__atomic_fetch_add(&s->given, n, __ATOMIC_RELAXED) + n <= s->all) v9_part_add(s->p, n); else __atomic_sub_fetch(&s->given, n, __ATOMIC_RELAXED);      /* one image may be made twice, its share is one */
+}
+static V9_THREAD_LOCAL V9Share *v9_inner;                              /* what the packers of this thread work for */
+static void v9_share_some(V9Share *s, uint64_t n) {                   /* n more of its work */
+    if (!s || !s->p || !s->p->w || !s->of) return;
+    const uint64_t m = (uint64_t)((double)n * (double)s->all / (double)s->of);
+    if (__atomic_fetch_add(&s->given, m, __ATOMIC_RELAXED) + m <= s->all) v9_part_add(s->p, m); else __atomic_sub_fetch(&s->given, m, __ATOMIC_RELAXED);
+}
+static void v9_share_end(V9Share *s) { const uint64_t n = __atomic_load_n(&s->given, __ATOMIC_RELAXED); if (n < s->all) v9_part_add(s->p, s->all - n); }
+static V9_THREAD_LOCAL V9Work v9_seen;
+void vcol_progress(void (*see)(void *ctx, const char *step, uint64_t done, uint64_t total), void *ctx) {
+    static const volatile int go_on = 0;
+    if (!see) { if (v9_work == &v9_seen) v9_work = NULL; return; }
+    v9_seen = (V9Work){.stop = &go_on, .ctx = ctx, .see = see};
+    v9_work = &v9_seen;
+}
 
 /* ---- which commit this will be: told on the thread that commits, right before the bytes are written that make it count (db/db.c), so that it can be looked up after a crash (vd_became).
  * at: its record in the WAL; 0: a trailer of the file. again: the one before it once more, moved from the WAL into the file. c NULL: something else was written that cannot be looked up */

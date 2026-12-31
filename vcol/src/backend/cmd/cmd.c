@@ -84,7 +84,7 @@ static const COpt co_cat[] = {O_TABLE, O_COLS, O_WHERE, {'n', "number", CO_FLAG,
         {0, "password-file", CO_TEXT, "FILE", "read the password of the user from FILE"}, {0, "no-password", CO_FLAG, NULL, "none: only OAuth"}, {0, "must-change", CO_FLAG, NULL, "to be changed at the next sign-in"},
         {0, "on", CO_FLAG, NULL, "set: the account works"}, {0, "off", CO_FLAG, NULL, "it does not; provider: take it away"}, O_END},
     co_app[] = {{0, "of", CO_TEXT, "APP", "which app: databases (when nothing is said), hub, archive, files, versions or dataset"}, {'k', "key", CO_TEXT, "FILE", "NAME.key opens the file of users (vcol users), in place of its password"}, {0, "master-file", CO_TEXT, "FILE", "read the password of the file of users (or of --key) from FILE"},
-        {0, "idle", CO_NUM, "N", "seconds without a page until it ends (30)"}, {0, "port", CO_NUM, "N", "always this port, not any free one: for a provider that has to know http://127.0.0.1:N/oauth"}, {0, "no-browser", CO_FLAG, NULL, "only show the address, do not open the browser"}, {0, "browser", CO_FLAG, NULL, "open the browser also when the output is no terminal"}, O_END},
+        {0, "idle", CO_NUM, "N", "seconds without a page until it ends (30)"}, {0, "port", CO_NUM, "N", "always this port, not any free one: for a provider that has to know http://127.0.0.1:N/oauth"}, {0, "no-browser", CO_FLAG, NULL, "only show the address, do not open the browser"}, {0, "browser", CO_FLAG, NULL, "open the browser also when the output is no terminal"}, {0, "tab", CO_FLAG, NULL, "a normal tab of the browser, not a window of its own"}, O_END},
     co_mv[] = {O_TABLE, {0, "rename-table", CO_FLAG, NULL, "a table, not a column"}, {0, "rename-db", CO_FLAG, NULL, "a database"}, O_END},
 #define O_MAKE {0, "optimize", CO_NUM, "N", "0 to 3: a smaller file, for more time"}, {0, "level", CO_NUM, "N", "level of zstd"}, {0, "safe", CO_FLAG, NULL, "a file that --untrusted can check"}, {0, "hashes", CO_FLAG, NULL, "with SHA-256 of its parts (safe files)"}, {0, "lepton", CO_FLAG, NULL, "JPEG files in columns of images a fifth smaller, but slower to read"}, \
     {0, "mask", CO_TEXT, "COL=HOW,..", "hide values: null, fixed (***), last4, hash"}, {0, "mask-key", CO_TEXT, "FILE", "the secret of hash: the same value and key, the same hash"}, O_FORCE
@@ -126,7 +126,7 @@ static const COpt co_paste[] = {O_TABLE, {0, "from", CO_TEXT, "FORMAT", "csv or 
     co_scope[] = {O_TABLE, O_COLS, O_WHERE, {0, "row", CO_TEXT, "0,5,10-19", "these rows; the first one is 0"}, {0, "drop", CO_FLAG, NULL, "forget the scope"}, O_END},
     co_tui[] = {{0, "ask", CO_FLAG, NULL, "begin with 'ask first': changes are shown before they are done"}, {0, "look", CO_FLAG, NULL, "begin with 'look only': nothing can be changed"},
         {0, "plain", CO_FLAG, NULL, "lines of text without frames, for screen readers and pipes"}, O_END},
-    co_dataset[] = {{0, "at", CO_NUM, "STATE", "list: an older state"}, {0, "id", CO_TEXT, "NAME", "add: a delivery that counts only once"}, {0, "digest", CO_FLAG, NULL, "add: with the SHA-256 of the files"}, {0, "size", CO_NUM, "BYTES", "compact: up to this size, like 256M"},
+    co_dataset[] = {{0, "at", CO_NUM, "STATE", "list, read: an older state"}, O_COLS, O_WHERE, O_SORT, {0, "skip", CO_NUM, "N", "read: not the first N rows"}, {0, "rows", CO_NUM, "N", "read: at most N rows (1000)"}, {0, "id", CO_TEXT, "NAME", "add: a delivery that counts only once"}, {0, "digest", CO_FLAG, NULL, "add: with the SHA-256 of the files"}, {0, "size", CO_NUM, "BYTES", "compact: up to this size, like 256M"},
         {0, "states", CO_NUM, "N", "vacuum: keep the newest N (1)"}, {0, "older", CO_NUM, "HOURS", "vacuum: only what was replaced that long ago (24)"}, {0, "dry-run", CO_FLAG, NULL, "vacuum: only say what would go"}, O_END},
     co_step[] = {O_TABLE, {'c', "columns", CO_TEXT, "COLUMN", "the column of machines, when there are several"}, {0, "row", CO_TEXT, "N", "its row (0)"}, {0, "event", CO_TEXT, "NAME", "this event came"}, {0, "value", CO_TEXT, "JSON", "this value came"}, {0, "waited", CO_TEXT, "TIME", "so long in this state: 90, 1500ms, 2h"},
         {0, "previous", CO_TEXT, "STATE", "the state before, for transitions that go back"}, {0, "to", CO_TEXT, "STATE", "the state that the event names"}, {0, "doubts", CO_FLAG, NULL, "what looks like a mistake in the machine; ends with 1 if anything does"}, O_READ, O_END},
@@ -180,7 +180,7 @@ static const COpt co_partitions[] = {{0, "by", CO_TEXT, "HOW", "add: rows (the d
         {0, "safe", CO_FLAG, NULL, "add, append: safe files"}, {0, "level", CO_NUM, "N", "1 to 22: a smaller file, for more time"}, {0, "from-table", CO_TEXT, "TABLE", "add, append, update: a table of a database file"}, {0, "sheet", CO_TEXT, "NAME", "add, append, update: a sheet of a file of Excel"},
         O_COLS, {0, "ids", CO_TEXT, "1,2,..", "read, where, delete: these rows, by id"}, {0, "start", CO_NUM, "N", "read, where, delete: from this row number on; update: from this id on"}, {0, "count", CO_NUM, "N", "so many rows (read: 1000)"},
         {0, "limit-rows", CO_NUM, "N", "create, add, limits, rebuild: an append begins a new file after so many rows"}, {0, "limit-bytes", CO_NUM, "SIZE", "the same by size"}, {0, "ecc", CO_NUM, "PERCENT", "create, add, rebuild: error correction of the lookup file: 0, 20, 50 or 80 (50)"},
-        {0, "file", CO_NUM, "N", "rotate: only this file"}, {0, "folders", CO_NUM, "N", "look for moved files so many folders deep"}, O_FORCE, O_END};
+        O_WHERE, O_SORT, {0, "file", CO_NUM, "N", "rotate: only this file"}, {0, "folders", CO_NUM, "N", "look for moved files so many folders deep"}, O_FORCE, O_END};
 static const COpt co_perms[] = {{0, "allow", CO_TEXT, "LETTERS", "these too, like au"}, {0, "deny", CO_TEXT, "LETTERS", "these not any more, like d"},
     {0, "set", CO_TEXT, "WHAT", "exactly these: letters, or all, readonly, append-only, no-delete, inbox, locked"}, {0, "internal", CO_TEXT, "on|off", "may versions be kept inside the file (--keep)?"},
     {0, "drop-versions", CO_FLAG, NULL, "--internal off: the versions inside the file go"}, {0, "unsign", CO_FLAG, NULL, "a signature covers the permissions: take it off"},
@@ -228,7 +228,8 @@ static const CCmd c_cmds[] = {
     {"checkpoint", "Databases", "FILE", "what is in the WAL goes into the file", NULL, co_none, 1, 1, 0, c_checkpoint},
     {"rules", "Databases", "FILE [JSON]", "show or replace the rules of a table: keys, checks, defaults", NULL, co_rules, 1, 2, CF_CHANGES, c_rules},
     {"note", "Databases", "FILE [JSON]", "what is kept beside the file about a table or the database", NULL, co_note, 1, 2, CF_CHANGES, c_note_cmd},
-    {"dataset", "Databases", "FOLDER [WHAT ...]", "a folder of files as one table with its states", "list, add FILE..., remove FILE..., compact, vacuum. Files are named from FOLDER on.", co_dataset, 1, ANY, 0, c_dataset},
+    {"dataset", "Databases", "FOLDER [WHAT ...]", "a folder of files as one table with its states", "list, read, add FILE..., remove FILE..., compact, vacuum. Files are named from FOLDER on.\n\n"
+        "  vcol dataset sales read -w \"price >= 10\" --sort \"day desc, id\" --rows 20      row: its number in the whole dataset", co_dataset, 1, ANY, 0, c_dataset},
     {"log", "Versions", "FILE", "the versions that were kept (--keep)", NULL, co_log, 1, 1, 0, c_log},
     {"restore", "Versions", "FILE VERSION | FILE --undo", "back to what it was before a change", NULL, co_restore, 1, 2, CF_CHANGES, c_restore},
     {"fold", "Versions", "FILE", "write changes into the columns, for faster reading", NULL, co_fold, 1, 1, CF_CHANGES, c_fold},
@@ -286,8 +287,9 @@ static const CCmd c_cmds[] = {
         "--untrusted: for list, find, grep, cat, unpack, info and test of an archive from somebody else. A process that can do nothing\n"
         "else unpacks it (Linux); names that lead out of the folder are refused as always.", co_archive, 1, ANY, CF_CHANGES, c_archive},
     {"tui", "Look", "[FOLDER|FILE]", "all of this on the whole terminal, with keys and the mouse", "It needs the program vcol-tui beside vcol or in a folder of PATH. F1 or ? shows its keys.", co_tui, 0, 1, 0, c_tui},
-    {"app", "Databases", "[FOLDER|FILE ...]", "the files of these folders in a browser on this computer",
-        "It opens the browser and shows the address, which works once, for 30 seconds, and only here. The variable BROWSER names another program.\nNobody else on the network can reach it. It ends 30 seconds after the last\npage was closed (--idle N: N seconds).\n"
+    {"app", "Databases", "[FOLDER|FILE ...]", "the files of these folders in a window, or in a browser on this computer",
+        "When the desktop program (vcol-desktop) lies beside this one, that is opened, without any address. Otherwise, and with --browser, --port, --idle, --of or --key:\n"
+        "it opens in a window of its own when Chrome, Edge or Chromium is there, else in a tab of the browser (--tab: always). A FILE is opened at once.\nIt also shows the address, which works once, for 30 seconds, and only here. The variable BROWSER names another program.\nNobody else on the network can reach it. It ends 30 seconds after the last\npage was closed (--idle N: N seconds).\n"
         "When there is a file of users (vcol users), it asks for the password of that file here, and everybody who opens the page has to sign in and can do only what their permissions allow.\n"
         "vcol users may change them while it runs; that counts at the next question. Who does nothing for 30 minutes is signed out (policy idle_minutes).", co_app, 0, 16, CF_CHANGES, c_app},
     {"users", "Safety", "WHAT [NAME]", "who may sign in, in one encrypted file",
@@ -371,6 +373,7 @@ static const CCmd c_cmds[] = {
         "  vcol partitions append sales.ptn.lku orders more.jsonl\n"
         "  vcol partitions update sales.ptn.lku orders prices.csv --start 500             rows 500, 501, .. by id; only the columns of the file\n"
         "  vcol partitions read   sales.ptn.lku orders --start 2000000 --count 20 -c id,price\n"
+        "  vcol partitions read   sales.ptn.lku orders -w \"price >= 10\" --sort \"price desc\" --count 20\n"
         "  vcol partitions where  sales.ptn.lku orders --ids 7,2000001                    which files have them\n"
         "  vcol partitions export sales.ptn.lku orders all.vcol\n"
         "  vcol partitions list   sales.ptn.lku\n\n"
@@ -385,7 +388,7 @@ static const CCmd c_cmds[] = {
         "A change does not wait for the replicas: what the last moment before a loss brought may be missing in a copy.", co_replica, 1, 4, 0, c_replica},
     {"help", "Program", "[COMMAND]", "this list, or one command", NULL, co_none, 0, 1, 0, c_help},
     {"completion", "Program", "bash|zsh|fish|powershell", "a script that lets Tab complete commands", "bash: eval \"$(vcol completion bash)\"   zsh: the same with zsh\nfish: vcol completion fish | source\nPowerShell: vcol completion powershell | Out-String | Invoke-Expression", co_none, 1, 1, 0, c_completion},
-    {"icon", "Program", "[on|off|state]", "the logo of Vcol as the icon of .vcol files", "on      files that end with .vcol get the logo as their icon: for this user, on this computer\noff     takes away what \"on\" wrote\nstate   on or off\n\nNot on macOS: there only an app can do it.", co_none, 0, 1, 0, c_icon},
+    {"icon", "Program", "[on|app|off|state]", "the logo of Vcol as the icon of .vcol files, and opening them with Vcol", "on      files that end with .vcol get the logo as their icon: for this user, on this computer\napp     the same, and: .vcol and .qvcol files open with vcol app, which also stands in the start menu\noff     takes away what \"on\" and \"app\" wrote\nstate   on, app or off\n\nNot on macOS: there only an app can do it.", co_none, 0, 1, 0, c_icon},
     {"version", "Program", "", "the version of this program", NULL, co_version, 0, 0, 0, c_version},
 };
 /* the commands in the order of vcol help. Those of the query program (db/cli) stand before "step" */

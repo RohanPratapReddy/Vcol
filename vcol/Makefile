@@ -221,7 +221,7 @@ spirv:
 	sh $(TOP)/src/backend/kernels/gpu/spirv.sh
 
 # trees, graphs and state machines: both readers on files made by hand (SPEC 19.16 to 19.18); files: from and to other programs (19.22); code: words that nothing runs (19.23)
-$(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/parts $(B)/names $(B)/blocks $(B)/excel $(B)/history $(B)/dataset $(B)/config $(B)/late: $(B)/%: $(TOP)/src/tests/%.c $(TOP)/src/tests/trees.c $(TOP)/src/tests/graphs.c $(TOP)/src/tests/machines.c $(TOP)/src/tests/changes.c $(B)/vcol.o $(B)/check.o $(RUST)
+$(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/parts $(B)/names $(B)/blocks $(B)/excel $(B)/history $(B)/desk $(B)/dataset $(B)/config $(B)/late: $(B)/%: $(TOP)/src/tests/%.c $(TOP)/src/tests/trees.c $(TOP)/src/tests/graphs.c $(TOP)/src/tests/machines.c $(TOP)/src/tests/changes.c $(B)/vcol.o $(B)/check.o $(RUST)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
 
 vectors: $(B)/make_vectors
@@ -239,6 +239,7 @@ check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)
 	cd $(B) && TMPDIR=$(B) $(B)/partset
 	cd $(B) && TMPDIR=$(B) $(B)/first
 	cd $(B) && TMPDIR=$(B) $(B)/history
+	cd $(B) && TMPDIR=$(B) $(B)/desk
 	if [ -n "$(FORKS)" ]; then set -e; cd $(B); export TMPDIR=$(B); rm -rf late.tmp; mkdir -p dataset.tmp config.tmp late.tmp; ./dataset $(B)/dataset.tmp; ./config $(B)/config.tmp; ./late $(B)/late.tmp all 3; fi
 	cd $(B) && TMPDIR=$(B) $(B)/tables $(REPO)/.dmp/conformance/*.vcol
 	mkdir -p $(B)/commands.tmp && $(B)/commands $(B)/commands.tmp

@@ -4,6 +4,7 @@
 #include "page.h"
 #include "wire.h"
 #include "door.h"
+#include "desk.h"
 #include "../users/oauth.h"
 typedef struct { const char *path, *type; const uint8_t *p; uint32_t n; int gz; } WapPage;
 typedef struct { const char *of; const WapPage *pages; uint32_t n; } WapApp;
@@ -65,12 +66,12 @@ typedef struct Wap {
     const WapServe *o; pthread_mutex_t mu; pthread_cond_t gone; uint32_t n, pages; uint64_t alone; char on[WAP_CONNS]; int closing;      /* alone: since when nobody is there */
     char code[33], secret[65], host[32], origin[48]; uint64_t code_until; WapFolder *folder; uint32_t nfolder;
     pthread_mutex_t wm; WapWork *work; uint64_t works; WapFile *left; char again[65], *door;      /* wm: the list of work; left: files whose page has gone, with mu; again: who shows this gets a new code; door: the file in which it stands, while somebody may need it */
-    int host_side; char *hide; uint8_t run[16]; pthread_mutex_t em; struct WapEnd *ends; struct WapConn *conn; WapWaits *waits;      /* host.c; em: ends, conn and waits */
+    int host_side, desk; char *hide; uint8_t run[16]; pthread_mutex_t em; struct WapEnd *ends; struct WapConn *conn; WapWaits *waits;      /* host.c; em: ends, conn and waits */
     pthread_mutex_t sm; struct WapServer *server; uint32_t nserver, server_next;      /* far.c: the servers of this person; sm: all of them */
     pthread_mutex_t mm; pthread_cond_t mcond; struct WapMount *mount;      /* use/disk.c: file systems that are folders of this computer as long as this service runs */
     struct { char state[65], *code, *iss; int no; } away[WAP_CONNS];      /* by slot: what the page of a provider has brought back. no: it said no */
 } Wap;
-typedef struct WapConn { Wap *a; struct WapViews *views; VsoFd fd; uint32_t slot; const VcolDoorLine *out; int known; WJBuf o; WapFile *file[WAP_FILES]; uint32_t last;      /* out: the way to the page; o: what the thread of this connection writes into */
+typedef struct WapConn { Wap *a; struct WapViews *views; VsoFd fd; uint32_t slot; const VcolDoorLine *out; void (*say)(void *ctx, const uint8_t *p, uint64_t n); void *say_ctx; int known; WJBuf o; WapFile *file[WAP_FILES]; uint32_t last;      /* out: the way to the page; say: in its place, when the page is in this program (desk.c), one after the other with lm; o: what the thread of this connection writes into */
    
     VsoLink *l; pthread_mutex_t lm; int broken, may, prog; struct WapNote *note; char who[72]; const char *root; uint8_t token[16]; struct WapConn *next;      /* host.c: it comes over the network, by l, instead of out; lm: who writes there. broken: nobody hears it any more */
     struct WapLine *line[WAP_LINES]; uint32_t nline; int cuts, wants, desk_on, desk_busy; pthread_t desk;      /* far.c. cuts: a connection to a server broke; wants: it hears how the servers are; desk: a thread for what takes long */
@@ -81,6 +82,7 @@ typedef struct WapConn { Wap *a; struct WapViews *views; VsoFd fd; uint32_t slot
 static void wap_new(WJBuf *o, uint64_t id) { o->n = 0; if (id) pb_num(o, 1, id); }
 static int wap_out(WapConn *c, WJBuf *o, int end) {
     if (end) pb_num(o, 2, 1);
+    if (c->say) { pthread_mutex_lock(&c->lm); const int off = c->broken; if (!off) c->say(c->say_ctx, o->p, o->n); pthread_mutex_unlock(&c->lm); return off ? -1 : 0; }
     if (!c->l) return __atomic_load_n(&c->broken, __ATOMIC_ACQUIRE) || vcol_door_say(c->out, o->p, o->n) ? -1 : 0;
     char e[80]; pthread_mutex_lock(&c->lm);
     if (!c->broken && vso_say(c->l, VSO_M_SAID, 0, o->p, o->n, e, sizeof e)) { c->broken = 1; vso_fd_stop(c->fd); }
@@ -504,6 +506,7 @@ static int wap_begin(WapConn *c, WJBuf *o, uint64_t id, PbIn r, char *err, size_
     if (rc && protect && path && vu_exists(path) == 0) vfi_guard_off(path);
     rg_cap_drop(cap); free(path); free(rel); return rc;
 }
+#include "last.c"
 #include "host.c"
 #include "far.c"
 #include "view.c"
@@ -511,19 +514,20 @@ static int wap_same(const char *a, const uint8_t *b, uint64_t n) { const size_t 
 static int wap_hello(WapConn *c, WJBuf *o, uint64_t id, PbIn r) {
     Wap *a = c->a; int ok = 0;
     while (pb_next(&r)) {
-        if (r.w != 2) continue;
+        if (r.w != 2 || c->say) continue;
         pthread_mutex_lock(&a->mu);
         if (r.f == 1 && sys_mono_ms() < a->code_until && wap_same(a->code, r.s, r.v)) { ok = 1; a->code_until = 0; }
         if (r.f == 2 && wap_same(a->secret, r.s, r.v)) ok = 1;
         pthread_mutex_unlock(&a->mu);
     }
+    if (c->say) ok = 1;                                               /* nobody else can speak here */
     if (!ok || r.bad) { char e[] = "this code does not count, or not any more: start vcol app again"; wap_fail(c, o, id, VU_E_PERM, e); return 0; }
     wap_new(o, id); const uint64_t at = pb_open(o, 3);
     pb_str(o, 1, a->secret); pb_str(o, 2, w5_version()); for (uint32_t k = 0; k < a->nfolder; k++) pb_str(o, 3, a->folder[k].name);
     if (a->o->users) {
         VucProvider v; char e[300];
         pb_num(o, 4, 1);
-        for (uint32_t k = 0; !vuc_provider(a->o->users, NULL, k, &v, e, sizeof e); k++) pb_str(o, 5, v.name);
+        for (uint32_t k = 0; !c->say && !vuc_provider(a->o->users, NULL, k, &v, e, sizeof e); k++) pb_str(o, 5, v.name);
         OPENSSL_cleanse(&v, sizeof v);
     }
     pb_shut(o, at);
@@ -630,6 +634,7 @@ static int wap_sign(WapConn *c, WJBuf *o, uint64_t id, int kind, PbIn r, char *e
 static int wap_oauth(WapConn *c, WJBuf *o, uint64_t id, int kind, PbIn r, char *err, size_t errlen) {
     Wap *a = c->a; VucStore *u = a->o->users; VucProvider v; char *name = NULL, *url = NULL, back[80]; int bad = 0, link = 0, rc;
     if (!u) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "nobody signs in here: there is no file of users");
+    if (c->say) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "a provider sends its answer to a browser: sign in with name and password here, or start vcol app --tab");
     memset(&v, 0, sizeof v);
     if (kind == 15) {
         while (pb_next(&r)) { if (r.f == 1) { free(name); bad |= !(name = wap_text(&r)); } else if (r.f == 2) link = r.v != 0; }
@@ -777,6 +782,7 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
     if (kind != 5 && kind != 9 && (rc = wap_allowed(c, kind >= 17 && kind <= 19, err, sizeof err))) return wap_fail(c, o, id, rc, err);      /* closing and stopping are always right */
     if (kind >= 17 && kind <= 19) { rc = wap_users(c, o, id, (int)kind, pb_in(p, n), err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }
     if (kind >= 33 && kind <= 38) { rc = wap_view(c, id, kind, p, n, err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }      /* view.c */
+    if (kind == 39 && !c->l) { WJBuf j = {NULL, 0, 0}; if (!(rc = wap_last(c, pb_in(p, n), &j, err, sizeof err))) { const int gone = wap_done(c, o, id, 0, &j); free(j.p); return gone; } return wap_fail(c, o, id, rc, err); }
     PbIn in = pb_in(p, n); uint64_t no = 0, change = 0, one = 0;
     if (!c->l) wap_far_sweep(c);
     if (c->a->o->users && !c->now.manage && wap_is_far(c, kind, in)) { char e[] = "servers are only for who may manage the users: the keys to them belong to this account"; return wap_fail(c, o, id, VU_E_PERM, e); }
@@ -941,27 +947,42 @@ static int wap_knock(const Wap *a, char *at, size_t room) {
     }
     free(p); return ok;
 }
+/* one more folder; *no: which. The room for it is there already, so whoever reads the others meanwhile is not disturbed */
+static int wap_folder(Wap *a, const char *path, uint32_t *no, char *err, size_t errlen) {
+    char full[PATH_MAX]; V9Stat st;
+    if (!v9_realpath(path, full) || v9_stat(full, &st)) return VU_SYS(path);
+#ifdef _WIN32
+    for (char *p = full; *p; p++) if (*p == '\\') *p = '/';
+#endif
+    for (size_t z = strlen(full); z > 1 && full[z - 1] == '/'; z--) full[z - 1] = 0;
+    if (!V9_ISDIR(st.st_mode)) return vu_fail(err, errlen, VU_E_ARG, "%s: not a folder", path);
+    if (!strcmp(full, "/")) return vu_fail(err, errlen, VU_E_ARG, "not the whole disk: name a folder");
+    const char *s = strrchr(full, '/'); const uint32_t n = a->nfolder; s = s ? s + 1 : full;
+    if (no) for (uint32_t k = 0; k < n; k++) if (!strcmp(a->folder[k].root, full)) { *no = k; return VU_OK; }
+    a->folder[n].root = vu_dup(full, strlen(full)); a->folder[n].name = vk()->utf8((const uint8_t *)s, strlen(s)) ? vu_dup(s, strlen(s)) : vu_dup("folder", 6);
+    __atomic_store_n(&a->nfolder, n + 1, __ATOMIC_RELEASE); if (no) *no = n; return VU_OK;
+}
+static void wap_folders_free(Wap *a) { for (uint32_t k = 0; k < a->nfolder; k++) { free(a->folder[k].root); free(a->folder[k].name); } free(a->folder); }
+static void wap_ready(Wap *a) { pthread_mutex_init(&a->mu, NULL); pthread_mutex_init(&a->wm, NULL); pthread_mutex_init(&a->em, NULL); pthread_mutex_init(&a->sm, NULL); pthread_cond_init(&a->gone, NULL); pthread_mutex_init(&a->mm, NULL); pthread_cond_init(&a->mcond, NULL); }
+static void wap_over(Wap *a) {                                         /* closing is set, and nobody new comes */
+    pthread_mutex_lock(&a->mu);
+    wap_left_stop(a);
+    while (a->n || a->left) pthread_cond_wait(&a->gone, &a->mu);      /* a change that has begun is finished; long work ends */
+    wap_door_shut(a);
+    pthread_mutex_unlock(&a->mu);
+    while (a->work) wap_work_drop(a, a->work);
+    wap_mounts_end(a); wap_servers_free(a); wap_give_back(a);
+}
 int wap_serve(const WapServe *o, char *err, size_t errlen) {
     VU_ERR; Wap a; VsoFd l[VSO_LISTENS]; uint32_t nl = 0; int rc = VU_OK; char at[128];
     if (!o || !o->nfolder || !o->stop || !o->ready) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
     if (o->of && !wap_real(o->of)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "this program was built without the pages of the app '%s'", o->of);
     memset(&a, 0, sizeof a); a.o = o; a.folder = (WapFolder *)edit_xcalloc((size_t)o->nfolder * sizeof *a.folder);
-    for (uint32_t k = 0; k < o->nfolder && !rc; k++) {
-        char full[PATH_MAX]; V9Stat st;
-        if (!v9_realpath(o->folder[k], full) || v9_stat(full, &st)) { rc = VU_SYS(o->folder[k]); break; }
-#ifdef _WIN32
-        for (char *p = full; *p; p++) if (*p == '\\') *p = '/';
-#endif
-        for (size_t z = strlen(full); z > 1 && full[z - 1] == '/'; z--) full[z - 1] = 0;
-        if (!V9_ISDIR(st.st_mode)) rc = vu_fail(err, errlen, VU_E_ARG, "%s: not a folder", o->folder[k]);
-        else if (!strcmp(full, "/")) rc = vu_fail(err, errlen, VU_E_ARG, "not the whole disk: name a folder");
-        else { const char *s = strrchr(full, '/'); a.folder[a.nfolder].root = vu_dup(full, strlen(full)); s = s ? s + 1 : full; a.folder[a.nfolder++].name = vk()->utf8((const uint8_t *)s, strlen(s)) ? vu_dup(s, strlen(s)) : vu_dup("folder", 6); }
-    }
+    for (uint32_t k = 0; k < o->nfolder && !rc; k++) rc = wap_folder(&a, o->folder[k], NULL, err, errlen);
     if (!rc && wap_knock(&a, at, sizeof at)) {
         if (o->said) o->said(o->ctx, "vcol app is still there for these folders and has work: this is a new page of it");
         o->ready(o->ctx, at);
-        for (uint32_t k = 0; k < a.nfolder; k++) { free(a.folder[k].root); free(a.folder[k].name); }
-        free(a.folder); return VU_OK;
+        wap_folders_free(&a); return VU_OK;
     }
     wap_hex(a.code, 16); wap_hex(a.secret, 32); wap_hex(a.again, 32);
     if (!rc && (!*a.code || !*a.secret || !*a.again)) rc = vu_fail(err, errlen, VU_E_OTHER, "no random numbers");
@@ -974,7 +995,7 @@ int wap_serve(const WapServe *o, char *err, size_t errlen) {
     }
     if (!rc) {
         snprintf(a.origin, sizeof a.origin, "http://%s", a.host); snprintf(at, sizeof at, "%s/#%s", a.origin, a.code);
-        pthread_mutex_init(&a.mu, NULL); pthread_mutex_init(&a.wm, NULL); pthread_mutex_init(&a.em, NULL); pthread_mutex_init(&a.sm, NULL); pthread_cond_init(&a.gone, NULL); pthread_mutex_init(&a.mm, NULL); pthread_cond_init(&a.mcond, NULL);
+        wap_ready(&a);
         const uint32_t idle = o->idle_ms ? o->idle_ms : 30000;
         a.alone = sys_mono_ms(); a.code_until = a.alone + 30000;
         uint64_t saw = a.alone;
@@ -993,16 +1014,10 @@ int wap_serve(const WapServe *o, char *err, size_t errlen) {
         __atomic_store_n(&a.closing, 1, __ATOMIC_RELAXED);
         pthread_mutex_lock(&a.mu); wap_left_stop(&a); pthread_mutex_unlock(&a.mu);
         vcol_door_close(door);
-        pthread_mutex_lock(&a.mu);
-        wap_left_stop(&a);
-        while (a.n || a.left) pthread_cond_wait(&a.gone, &a.mu);      /* a change that has begun is finished; long work ends */
-        wap_door_shut(&a);
-        pthread_mutex_unlock(&a.mu);
-        while (a.work) wap_work_drop(&a, a.work);
-        wap_mounts_end(&a); wap_servers_free(&a); wap_give_back(&a);
+        wap_over(&a);
     } else if (nl) vso_fd_close(l[0]);
-    for (uint32_t k = 0; k < a.nfolder; k++) { free(a.folder[k].root); free(a.folder[k].name); }
-    free(a.folder);
+    wap_folders_free(&a);
     return rc;
 }
+#include "desk.c"
 #endif

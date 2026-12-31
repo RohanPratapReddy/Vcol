@@ -814,6 +814,7 @@ static int vu_copy_bytes(const char *src, const char *dst, int shared, char *err
     if (!rc && out < 0) rc = VU_SYS(dst);
     uint8_t *b = (uint8_t *)edit_xmalloc(1u << 20);
     uint64_t at = 0, size = rc ? 0 : e.live ? e.end : (uint64_t)st.st_size;
+    V9Part tell; v9_part_begin(&tell, "copying", size);
     while (!rc && at < size) {
         int64_t k = v9_pread(in, b, size - at < 1u << 20 ? (size_t)(size - at) : 1u << 20, at);
         if (k < 0 && errno == EINTR) continue;
@@ -821,9 +822,9 @@ static int vu_copy_bytes(const char *src, const char *dst, int shared, char *err
         else if (!k && shared && at >= e.end) break;                 /* its error correction went away for a change */
         else if (!k) rc = vu_fail(err, errlen, VU_E_CONFLICT, "%s: it was cut off while it was read", src);
         else if (wall(out, b, (uint64_t)k, at)) rc = VU_SYS(dst);
-        else at += (uint64_t)k;
+        else { at += (uint64_t)k; v9_part_add(&tell, (uint64_t)k); }
     }
-    free(b);
+    v9_part_end(&tell); free(b);
     if (!rc && shared && !e.live && e.end < size && mark_no(src) != e.seq && v9_ftruncate(out, e.end)) rc = VU_SYS(dst);      /* a change began: what lies behind the state may be of two */
     if (out >= 0 && v9_close_fd(out) && !rc) rc = VU_SYS(dst);
     v9_close_fd(in);
@@ -1468,7 +1469,9 @@ int vu_merge(const char *const *srcs, uint32_t n, const char *dst, const VuReadO
             if (!rc) { if (!o.schema && n > 1) vu_schema_in(&b, &first); rc = vu_mask(&b, keep.masks, keep.nmasks, err, errlen); if (!rc) rc = vu_writer_push(w, &b, err, errlen); vu_batch_free(&b); }
             r->o = keep;
         }
-        while (!rc && (rc = vu_next(r, &b, err, errlen)) == 1) { rc = vu_writer_push(w, &b, err, errlen); vu_batch_free(&b); }
+        V9Part tell; v9_part_begin(&tell, "reading", o.most ? 0 : w5set_rows(r->s)); uint64_t was = 0;
+        while (!rc && (rc = vu_next(r, &b, err, errlen)) == 1) { rc = vu_writer_push(w, &b, err, errlen); vu_batch_free(&b); v9_part_add(&tell, r->m.rows_read - was); was = r->m.rows_read; }
+        v9_part_end(&tell);
         vu_add_read(&mm, &r->m);
         vu_close(r);
     }

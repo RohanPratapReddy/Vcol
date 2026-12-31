@@ -24,9 +24,12 @@ MAY = {("backend", "docker.c"): "a program of its own, no part of the library: s
 # add-ons (the user, 2026-12-29): decoders that the owner of the account has registered by hand, never anything that a file names. The port in Rust starts only the program vcol; that one sets the locks
 # and becomes the add-on. launch.c is in the program too, not in the library
 # mounting (the user, 2026-12-29): fuse.c starts fusermount3, nfs.c starts mount_nfs and umount of macOS. Always from fixed paths of the system, never what a file names
-MAY_NAME = {("box.c", "posix_spawn"), ("box.c", "PROT_EXEC"), ("browse.c", "posix_spawnp"), ("browse.c", "ShellExecuteW"),
+MAY_NAME = {("box.c", "posix_spawn"), ("box.c", "PROT_EXEC"), ("browse.c", "posix_spawnp"), ("browse.c", "ShellExecuteExW"), ("browse.c", "CreateProcessW"),      # the browser, or vcol-desktop beside this program
+           
             ("process.rs", "Command::new"), ("launch.c", "execve"), ("launch.c", "fork"), ("launch.c", "CreateProcessW"),
             ("fuse.c", "posix_spawn"), ("nfs.c", "posix_spawn"),
+            ("tui.c", "execvp"), ("tui.c", "_wspawnvp"),                        # vcol tui (the user, 2026-12-29) becomes the program vcol-tui beside vcol or in PATH; a file names nothing of it. In the program, not in the library
+            ("term.c", "fork"), ("term.c", "execve"), ("term.c", "CreateProcessW"),        # the terminal of a page: only this program itself with "tui"; in the program, not in the library
             ("extern.c", "posix_spawn"), ("extern.c", "CreateProcessW"),        # LibreOffice, ffmpeg and git of the user, only after they were switched on
             ("linker.c", "posix_spawnp"), ("linker.c", "ShellExecuteW")}        # "open with": a program that the user picks from the list of this computer; never one that a file names, and never a file that runs itself
 MAY_ASK = {"posix_spawn", "posix_spawnp"}                                               # so the library asks the system for it; the sources above say that nobody else does

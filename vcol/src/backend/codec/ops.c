@@ -633,7 +633,9 @@ static int64_t lz_encode_with(LzShare *h, int me, uint8_t *dst, uint64_t cap, co
     uint32_t *path = (uint32_t *)malloc((LZ_OPTS + LZ_MAX + 2) * sizeof *path);
     if (!path) goto out;
     uint64_t priced = 0;
+    V9Share *const tell = v9_inner; uint64_t told = 0;
     while (pos < n) {
+        if (tell && pos - told >= 65536) { v9_share_some(tell, pos - told); told = pos; }
         if (!pos || pos - priced >= 512) { lz_refresh(c); priced = pos; }      /* the prices follow the chances now and then */
         nd[0].price = 0; nd[0].state = (uint8_t)state; memcpy(nd[0].rep, rep, sizeof rep);
         uint32_t reach = 0, end = 0, i = 0;
@@ -772,7 +774,7 @@ out:
     free(c); free(nd); free(found); lz_mf_free(&mf); free(pr);
     return res;
 }
-typedef struct { LzShare h; int ne, first; uint8_t *const *dst; uint64_t cap; const uint32_t *arg; unsigned nice, depth; int64_t *res; } LzTwo;
+typedef struct { LzShare h; int ne, first; uint8_t *const *dst; uint64_t cap; const uint32_t *arg; unsigned nice, depth; int64_t *res; V9Share *tell; } LzTwo;
 static void lz_two_job(uint64_t k, void *arg) {                       /* the encoders come first: when there is no thread to help, the first one does everything, then the second */
     LzTwo *t = (LzTwo *)arg;
     if (k == (uint64_t)t->ne) { lz_ahead(&t->h); return; }
@@ -781,7 +783,9 @@ static void lz_two_job(uint64_t k, void *arg) {                       /* the enc
     const int with = t->h.used[me] != LZ_OUT;
     t->h.begun[me] = 1;
     pthread_mutex_unlock(&t->h.mu);
+    V9Share *const own = v9_inner; v9_inner = t->tell;
     t->res[k] = lz_encode_with(with ? &t->h : NULL, me, t->dst[k], t->cap, t->h.mf.s, t->h.mf.n, t->arg[k], t->nice, t->depth);
+    v9_inner = own;
     pthread_mutex_lock(&t->h.mu);
     t->h.used[me] = LZ_OUT;
     if (!me && t->first && t->res[0] < 0) t->h.bad = 1;               /* nobody asks for the second one then */
@@ -791,7 +795,7 @@ static void lz_two_job(uint64_t k, void *arg) {                       /* the enc
 /* the same bytes with ne (1 or 2) settings, side by side where there are threads. res[k] as lz_encode_with gives it. first 1: when the first one gives -1, the second is not needed */
 static void lz_encode_all(int ne, int first, uint8_t *const *dst, uint64_t cap, const uint8_t *src, uint64_t n, const uint32_t *arg, unsigned nice, unsigned depth, int64_t *res) {
     const int hands = n < 1u << 17 || n > 0xFFFFFFF0u ? 1 : threads_for(0);
-    LzTwo t = {.ne = ne, .first = first, .dst = dst, .cap = cap, .arg = arg, .nice = nice, .depth = depth, .res = res};
+    LzTwo t = {.ne = ne, .first = first, .dst = dst, .cap = cap, .arg = arg, .nice = nice, .depth = depth, .res = res, .tell = v9_inner};
     LzShare *h = &t.h;
     if (hands > 1 && !lz_mf_open(&h->mf, src, n, depth) && (h->ring = (LzBlk *)calloc(LZ_RING, sizeof *h->ring))) {
         h->total = (n - 1) / LZ_BLOCK + 1;

@@ -18,6 +18,7 @@
  *   update         table start, and rows or from         new values for the row ids start, start + 1, ..; only the columns that are given. {"rows"}
  *   delete         table, and ids or start and count     {"rows"}: how many were there
  *   read           table [columns, ids or start and count (1000)]      {"rows": of the table, "ids":[..], "data":[{..}]}. ids: in this order, without those that are deleted
+ *                  [where match sort]                    only rows that fit, in the order of columns; start and count then count those rows, and "found" says how many there are
  *   export         table to [columns replace level]      all rows as one plain file, with their exact types. {"rows"}
  *   where          table, and ids or start and count [columns]      {"cells":[{"id","column","file","row"}]}: which file has them, without reading them; null: the row is deleted
  *   limits         limit_rows, limit_bytes               for what is appended from now on; 0: none
@@ -30,6 +31,8 @@
  * split: {"by": "rows", "rows": in each file, or "files": how many} | {"by": "sizes", "sizes": [..]} | {"by": "shuffle", "files", "seed"} |
  *   {"by": "value", "column" [unit: year, month, day] [most: 1000]}: a file for each value | {"by": "hash", "column", "files"}. Without: the limits of the set, else one file.
  *   Rows that come later go to the end, whatever the split was.
+ * where: [{"column", "op", "value"[, "to"]}]: op is = != < <= > >= ^= (begins with) between null not-null, value a text or a number; match: "all" (as it is) or "any" of them.
+ * sort: "name, price desc": the columns that decide; nulls last, with desc first.
  * column_sets: [["id", "name"], ["photo"]]: these columns together in files of their own; the others in one more. database: the files are database files.
  * folders: how deep files that were moved are looked for (0: only beside the lookup file) */
 #ifndef VCOL_SETS_H

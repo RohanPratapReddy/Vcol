@@ -620,19 +620,22 @@ static int vsl_what(const VslSrc *s, uint64_t end, int kind, VslWhat *w, char *e
 
 /* ---- the index (4.3): the whole content in pieces of 1 MiB, whatever it is, so nothing in it can be forgotten */
 typedef struct { uint64_t off, len, more; uint32_t kind; uint8_t h[32]; } VslEnt;
-typedef struct { const VslSrc *s; const VslEnt *e; uint8_t *out; int bad; } VslPieces;
+typedef struct { const VslSrc *s; const VslEnt *e; uint8_t *out; int bad; V9Part tell; } VslPieces;
 static void vsl_piece_job(uint64_t k, void *ctx) {
     VslPieces *j = (VslPieces *)ctx;
     const VslEnt *e = &j->e[k];
-    if (j->s->map && e->off && e->off <= j->s->size && e->len <= j->s->size - e->off) { v9_sha256(j->s->map + e->off, e->len, j->out + 32 * k); return; }
+    if (j->s->map && e->off && e->off <= j->s->size && e->len <= j->s->size - e->off) { v9_sha256(j->s->map + e->off, e->len, j->out + 32 * k); v9_part_add(&j->tell, e->len); return; }
     uint8_t *b = (uint8_t *)malloc((size_t)e->len + 1);
     if (!b || vsl_read(j->s, e->off, e->len, b)) v9_atomic_store_i32(&j->bad, 1);
     else { if (!e->off) vsl_blank(b, e->len); v9_sha256(b, e->len, j->out + 32 * k); }
-    free(b);
+    free(b); v9_part_add(&j->tell, e->len);
 }
 static int vsl_pieces(const VslSrc *s, const VslEnt *e, uint64_t n, uint8_t *out) {      /* the hashes of n pieces */
-    VslPieces j = {s, e, out, 0};
+    VslPieces j = {.s = s, .e = e, .out = out};
+    uint64_t all = 0; for (uint64_t k = 0; k < n; k++) all += e[k].len;
+    v9_part_begin(&j.tell, "checking", all);
     w5_map(s->x || n < 2 ? 1 : threads_for(0), n, vsl_piece_job, &j);
+    v9_part_end(&j.tell);
     return j.bad ? -1 : 0;
 }
 static VslEnt *vsl_cover(uint64_t last, uint64_t *n) {                /* entries for a content of `last` bytes, without hashes */

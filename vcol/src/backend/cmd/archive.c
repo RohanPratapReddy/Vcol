@@ -6,23 +6,13 @@
 #define C_SLASH(c) ((c) == '/')
 #endif
 
-static int c_arc_go(void *who, uint64_t done, uint64_t all) {          /* on a terminal how far it is, at most four times a second */
-    double *last = (double *)who;
+static int c_arc_go(void *who, uint64_t done, uint64_t all) {          /* how far it is; packing tells more by itself */
+    *(double *)who = 1;
     if (c_stop) return 1;
-    if (!c_quiet && c_tty(stderr)) {
-        struct timespec t;
-        clock_gettime(CLOCK_MONOTONIC, &t);
-        const double now = (double)t.tv_sec + (double)t.tv_nsec / 1e9;
-        if (now - *last >= 0.25) {
-            char x[24], y[24];
-            *last = now;
-            if (all) fprintf(stderr, "\r%s of %s   ", c_size(done, x), c_size(all, y)); else fprintf(stderr, "\r%s   ", c_size(done, x));
-            fflush(stderr);
-        }
-    }
+    if (!c_at.step || !strcmp(c_at.step, "working")) c_see(NULL, "working", done, all);
     return 0;
 }
-static void c_arc_quiet(const double *last) { if (*last > 0) { fputs("\r                                        \r", stderr); fflush(stderr); } }      /* that line goes */
+static void c_arc_quiet(const double *last) { if (*last > 0) c_see(NULL, NULL, 0, 0); }      /* that line goes */
 /* files with which something went wrong, one line each -> how the program ends */
 static int c_arc_notes(VacReport *r, int rc) {
     for (uint64_t k = 0; k < r->n; k++) { const VacNote *t = &r->note[k]; const int e = c_say(t->code, "%s%s%s", t->path ? t->path : "", t->path && *t->path ? ": " : "", t->text ? t->text : ""); if (!rc) rc = e; }

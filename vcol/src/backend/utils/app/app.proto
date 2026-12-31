@@ -12,7 +12,7 @@ message Ask {
     Take take = 20; Part part = 21; Work work = 22; Jobs jobs = 23; Follow follow = 24;
     Servers servers = 25; Server server = 26; Ended ended = 28; History history = 29; Node node = 31; Autosave autosave = 32;
     View view = 33; Link link = 34; Extern extern = 35; Use use = 36; Term term = 37;
-    Search search = 38;
+    Search search = 38; Last last = 39;
   }
   bool quiet = 30;                                       // the page asks by itself, nobody did anything: it does not keep a user signed in
 }
@@ -64,6 +64,9 @@ message Server { uint32 do = 1; uint32 no = 2; string name = 3; string address =
 // one began (24 bytes: which start of the server it was, and of its machine), so that it can look into its notes when it was started anew since
 message Ended  { bytes token = 1; uint64 id = 2; bytes run = 3; uint64 boot = 4; }
 message Follow { uint64 job = 1; }
+// what was open the last time, for the same folders and the same user of the service. json: keep this from now on, at most 32 KB, the page's own; without it: Done.json is what was kept. Only for a page on this computer
+// the desktop program has other folders every time: there the json that comes back also has "now": [..], for each number of a folder then the number now, -1: it is gone
+message Last   { optional string json = 1; }
 // what was done to a file (utils/history/history.h), do: 1 its state, 2 on, 3 off, 4 the list. json: of 2 {"most"}, of 4 {"table","kind","who","from","to","skip","limit","without_cleanup"}. Done.json is what vcol_history answers.
 // 2 and 3 only on the computer where the file is; 1 and 4 only for who may read the whole file
 // what a cluster of files is told about another file, which the page can only name by folder and path. do: 1 it joins, name: how it is called (or ""); 2 it is a live copy of the node; 3 it is one no more;

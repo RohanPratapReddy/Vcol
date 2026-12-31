@@ -1546,13 +1546,14 @@ static inline void block(const W5Enc *e, const W5Work *w, W5Part *p) {
     w5buf_free(&tables);
 }
 
-typedef struct { const W5Enc *e; W5Work *works; } Blocks;
+typedef struct { const W5Enc *e; W5Work *works; V9Share *share; uint64_t n; } Blocks;
 static void block_job(uint64_t i, void *ctx) {
     const Blocks *b = (const Blocks *)ctx;
     W5Work *w = &b->works[i];
     block(b->e, w, &b->e->parts[i]);
     for (uint64_t k = 0; k < w->ncuts; k++) { for (uint32_t j = 0; j < w->nchunk[k]; j++) w5asm_free(w->chunks[k][j]); free(w->chunks[k]); }
     free(w->chunks); free(w->nchunk); free(w->cuts); free(w->ids);
+    v9_share_add(b->share, 25, b->n);
 }
 
 /* partitions of one small chunk over the same rows become one partition: a tiny table is read with one fetch and has one block */
@@ -1608,11 +1609,12 @@ static inline uint32_t together(W5Enc *e, W5Work *works, uint32_t n) {
 /* ================================================================================================ run */
 
 typedef struct { uint32_t set; uint64_t at, n; } enc_Job;
-typedef struct { W5Enc *e; W5Set *sets; Ranking **rankings; enc_Job *jobs; W5Work *out; } PartJobs;
+typedef struct { W5Enc *e; W5Set *sets; Ranking **rankings; enc_Job *jobs; W5Work *out; V9Share *share; uint64_t n; } PartJobs;
 static inline void part_job(uint64_t k, void *p) {
     PartJobs *j = (PartJobs *)p;
     enc_Job q = j->jobs[k];
     partition(j->e, &j->sets[q.set], q.at, q.n, j->rankings[q.set], &j->out[k]);
+    v9_share_add(j->share, 60, j->n);
 }
 typedef struct { W5Enc *e; Trained *t; } TrainJob;
 static inline void train_job(uint64_t i, void *p) {
@@ -1713,12 +1715,13 @@ static int enc_run_safe(W5Enc *e) {
     free(works);
     return 0;
 }
-int w5_enc_run(W5Enc *e) {
+static int enc_run(W5Enc *e, V9Share *share) {
     if (e->opt.safe) return enc_run_safe(e);
     same_begin(e);
     Trained *trained = (Trained *)w5_zalloc((e->ncols + 1) * sizeof *trained);
     TrainJob tj = {e, trained};
     w5_map(e->opt.threads, e->ncols, train_job, &tj);
+    v9_share_add(share, 5, 1);
     uint32_t before = e->nmodels, nsets = 0;
     W5Set *sets = w5_related(e, &nsets);
     if (e->lead) {
@@ -1729,6 +1732,7 @@ int w5_enc_run(W5Enc *e) {
     Word *words = vocabularies(e, trained, &nwords);
     uint32_t nother = 0;
     int32_t *others = (int32_t *)w5_alloc((e->ncols + 1) * 4);
+    v9_share_add(share, 10, 1);
     for (uint32_t s = 0; s < nsets; s++) {
         if (sets[s].fam || sets[s].nids != 1) continue;
         int32_t i = sets[s].ids[0];
@@ -1787,7 +1791,7 @@ int w5_enc_run(W5Enc *e) {
         uint64_t nf = 0, nl = 0;
         for (uint64_t k = 0; k < nj; k++) { if (loses(e, &sets[jobs[k].set])) lossy[nl++] = jobs[k]; else free_[nf++] = jobs[k]; }
         for (uint64_t k = 0; k < nl; k++) { all[nall] = lossy[k]; partition(e, &sets[lossy[k].set], lossy[k].at, lossy[k].n, rankings[lossy[k].set], &works[nall]); nall++; }
-        PartJobs pj = {e, sets, rankings, free_, works + nall};
+        PartJobs pj = {e, sets, rankings, free_, works + nall, share, total};
         w5_map(e->opt.threads, nf, part_job, &pj);
         for (uint64_t k = 0; k < nf; k++) all[nall++] = free_[k];
         free(free_); free(lossy);
@@ -1855,7 +1859,7 @@ int w5_enc_run(W5Enc *e) {
         const W5Work *w = &works[i];
         for (uint64_t k = 0; k < w->ncuts; k++) for (uint32_t t = 0; t < w->nids; t++) for (uint32_t s = 0; s < w->nchunk[k]; s++) e->cols[w->ids[t]].stages |= w->chunks[k][s]->stages;
     }
-    Blocks blocks_of = {e, works};
+    Blocks blocks_of = {e, works, share, nw};
     uint8_t none[32]; v9_sha256(none, 0, none);                        /* OpenSSL sets itself up in this thread: what a helper sets up is not freed at the end of the program */
     w5_map(e->opt.threads, nw, block_job, &blocks_of);
     e->nparts = nw;
@@ -1869,6 +1873,15 @@ int w5_enc_run(W5Enc *e) {
     free(rankings); free(sets); free(first); free(rest); free(all); free(works); free(others);
     if (e->lead) e->same->made = 1;
     return 0;
+}
+int w5_enc_run(W5Enc *e) {                                           /* a step of its own, or the share of a larger one */
+    V9Share *const given = v9_share, mine = {0}; V9Part step;
+    v9_share = NULL;
+    if (!given) { v9_part_begin(&step, "packing", 1u << 20); if (step.w) { mine.p = &step; mine.all = step.total; } }
+    const int rc = enc_run(e, given ? given : &mine);
+    if (!given) { v9_share_end(&mine); v9_part_end(&step); }
+    v9_share = given;
+    return rc;
 }
 #undef LONG
 #undef USES

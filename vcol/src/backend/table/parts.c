@@ -86,8 +86,9 @@ static int parts_ids(const uint64_t *ids, uint64_t rows, uint64_t next, int safe
     *x = (W5Ext){(const uint8_t *)"vcol.rowids", 11, -1, 0, 1, r, z + 8};
     return 0;
 }
+#define PART_TELL 1024                                               /* so finely is told what is done of a row */
 /* one piece: rows at .. at + t of the input. Pieces are made side by side (w5_map), so what belongs to the thread is handed on */
-typedef struct { const W5In *in; uint32_t n; const W5Write *w; const uint64_t *ids; uint64_t next; const VHead *head; char **path; uint64_t at, each, rows; uint64_t *size; EncSame *same; uint64_t unit; const uint32_t *no; int bad; char why[400]; pthread_mutex_t mu; } PartJob;
+typedef struct { V9Part *tell; const W5In *in; uint32_t n; const W5Write *w; const uint64_t *ids; uint64_t next; const VHead *head; char **path; uint64_t at, each, rows; uint64_t *size; EncSame *same; uint64_t unit; const uint32_t *no; int bad; char why[400]; pthread_mutex_t mu; } PartJob;
 static uint64_t parts_from(const PartJob *j, uint64_t k) { const uint64_t a = j->at + k * j->each; return a < j->rows ? a : j->rows; }
 static void parts_one(uint64_t q, void *p) {
     PartJob *j = (PartJob *)p;
@@ -120,7 +121,10 @@ static void parts_one(uint64_t q, void *p) {
     const VHead *was = w5_head; const int scratch = w5_scratch; EncSame *const same = enc_same;
     enc_same = j->same ? &j->same[k / PART_BLOBS] : NULL;
     w5_head = at ? NULL : j->head; w5_scratch = 1;                  /* it is copied into a file that is flushed itself; parts_new flushes the one that is not */
+    V9Share share = {j->tell, t * PART_TELL, 0};
+    if (j->tell) v9_share = &share;
     if (!rc) rc = write_in(j->path[k], c ? c : j->in, j->n, &o, err, sizeof err);
+    if (j->tell) { v9_share = NULL; v9_share_end(&share); }
     w5_head = was; w5_scratch = scratch; enc_same = same;
     w5b_keep_free(&keep); free(c);
     V9Stat st;
@@ -172,7 +176,7 @@ static int parts_try(const char *path, const PartJob *big, uint64_t rows, uint64
     PartJob j = *big;
     Files f = {0};
     uint64_t bytes = 0, seen = 0;
-    j.at = 0; j.each = each; j.rows = rows; j.bad = 0;
+    j.at = 0; j.each = each; j.rows = rows; j.bad = 0; j.tell = NULL;
     pthread_mutex_init(&j.mu, NULL);
     int rc = parts_small(path, &j, rows, 0, wide, threads, 4, &f, err, errlen);
     pthread_mutex_destroy(&j.mu);
@@ -192,6 +196,8 @@ static int parts_write(const char *path, const W5In *in, uint32_t n, const W5Wri
     }
     PartJob j = {.in = in, .n = n, .w = w, .ids = ids, .next = next, .head = head ? head : w5_head, .rows = rows};
     pthread_mutex_init(&j.mu, NULL);
+    V9Part tell; v9_part_begin(&tell, "packing", raw ? rows * PART_TELL : 0);
+    if (tell.w) j.tell = &tell;
     const int threads = threads_for(w->threads);
     uint8_t none[32]; v9_sha256(none, 0, none);                      /* OpenSSL sets itself up in this thread: what a helper sets up is not freed at the end of the program */
     int tries = 0, rc = 0;
@@ -225,7 +231,7 @@ static int parts_write(const char *path, const W5In *in, uint32_t n, const W5Wri
         if (left < 2 * to && least >= PART_ROWS) to = left;          /* not worth a cut */
         if (!to) to = 1;
         if (tries < 3 && ((most > PART_BYTES + PART_BYTES / 2 && j.each > 1) || (all / side < PART_LEAST / 2 && j.each < left && to > j.each))) {      /* once more with another number of rows */
-            tries++; at = j.at;
+            v9_part_back(j.tell, (at - j.at) * PART_TELL); tries++; at = j.at;
             while (f->n > had) { f->n--; v9_unlink(f->p[f->n]); free(f->p[f->n]); }
         } else {
             tries = 0;
@@ -238,6 +244,7 @@ static int parts_write(const char *path, const W5In *in, uint32_t n, const W5Wri
                 look = 0;
                 if (yes < 0) rc = -1;
                 if (yes > 0) {
+                    v9_part_back(j.tell, at * PART_TELL);
                     while (f->n > had) { f->n--; v9_unlink(f->p[f->n]); free(f->p[f->n]); }
                     j.at = 0; j.each = each;
                     rc = parts_small(path, &j, rows, first, wide, threads, 0, f, err, errlen);
@@ -247,7 +254,7 @@ static int parts_write(const char *path, const W5In *in, uint32_t n, const W5Wri
         }
         take = to;
     }
-    pthread_mutex_destroy(&j.mu);
+    pthread_mutex_destroy(&j.mu); v9_part_end(&tell);
     return rc ? -1 : 0;
 }
 
