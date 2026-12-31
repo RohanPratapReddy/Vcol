@@ -19,7 +19,7 @@ Check, sign, seal and repair.
 | [`perms`](#vcol-perms) | what may be done with a file: read, append, delete .. |
 | [`audit`](#vcol-audit) | is an audit trail whole and unchanged? |
 | [`users`](#vcol-users) | who may sign in, in one encrypted file |
-| [`addon`](#vcol-addon) | decoders and finders that you bring along |
+| [`addon`](#vcol-addon) | decoders, finders and functions that you bring along |
 
 ## `vcol verify`
 
@@ -281,7 +281,7 @@ The file is decrypted only in memory. Whoever loses its password or key loses th
 
 ## `vcol addon`
 
-Decoders and finders that you bring along.
+Decoders, finders and functions that you bring along.
 
 ```text
 vcol addon WHAT ...
@@ -300,8 +300,16 @@ vcol addon set NAME 'until=2027-06-30 threads=4'    other conditions, instead of
 vcol addon on|off|remove|test NAME
 vcol addon run NAME video.frames film.mp4 --to 2    one command by hand, as a query would use it
 vcol addon unlink NAME                              out of addon.json and of Vcol
-vcol addon sync                                     after you changed config/addon.json by hand: checks it and asks
+vcol addon functions [NAME]                         functions for formulas and SQL, such as SHOP.PRICE
+vcol addon try SHOP.PRICE 100 0.2                   calls one by hand, with values read as its inputs say (-- before -1)
+vcol addon sync [NAME]                              after you changed config/addon.json by hand: checks it and asks
+vcol addon attach shop python ./pricing java ./tax.jar   libraries as add-ons shop-python, shop-java: SHOP.NET(..) in formulas
+vcol addon attach shop cpp ./libpricing --words pricing.json   C, C++ and Rust always need words; built with your compiler (vcol dev)
+vcol addon look shop-python                         what its host found: ready, needs a word, not possible, and why
 ```
+
+Languages: python, javascript, typescript, java, kotlin, ruby, c, cpp, rust. Vcol brings a small host for each, not the language, and
+installs nothing: pip, npm, gem or cargo are yours to run, before. Finding the functions loads the library behind the locks.
 
 All of them stand in `config/addon.json` (`vcol setup --where` says which one), which you may also change by hand. What you delete
 there or switch off with `"on": false` does not start any more, at once. What you write there yourself starts only after `vcol addon sync`.
@@ -318,6 +326,7 @@ locks=all-but-files,network,programs,memory: locks that may be missing. You are 
 | `--with PROGRAM` | add: the interpreter that runs the wrapper, like /usr/bin/python3 |
 | `--set CONDITIONS` | add: when, where and how it may be used, like 'until=2027-06-30 use=video'; again for more |
 | `--off` | add: register it, but do not switch it on |
+| `--words FILE` | attach: what the functions of a library take and give (JSON), for C, C++, Rust, or where types are missing |
 | `--show` | run: only the command that it would become |
 | `--from SECONDS` | run: from here |
 | `--to SECONDS` | run: up to here |
