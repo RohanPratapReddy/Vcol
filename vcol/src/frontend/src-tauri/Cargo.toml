@@ -1,0 +1,32 @@
+[package]
+name = "vcol-apps"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "The apps of Vcol, each in a window of its own"
+publish = false
+
+# the same program text as the database app; only its pages, its name and its sign differ (apps/*.json)
+[[bin]]
+name = "vcol-apps"
+path = "../schema-viewer/src-tauri/src/main.rs"
+
+# a workspace of its own: the libraries for windows are no business of the crates for the format
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+serde = { version = "1", features = ["derive"] }
+vcol-sys = { path = "../../../../crates/vcol-sys" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

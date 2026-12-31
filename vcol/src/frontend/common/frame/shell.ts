@@ -1,0 +1,202 @@
+import { Injectable, Type, computed, inject, signal } from '@angular/core';
+import type { MenuItem } from '../ui/menu';
+import { VcolError, messageOf } from '../wire/connection';
+import { Link, Place } from '../wire/link';
+import { Joined, Page, Use } from './use';
+
+export interface Question {
+  readonly title: string;
+  readonly lines?: readonly string[];
+  /** [what it is called, whether it is the usual way]. The answer is the number of the button, -1 when it was closed. */
+  readonly buttons: readonly (readonly [string, boolean?])[];
+}
+interface Over {
+  readonly view: Type<unknown>;
+  readonly inputs: Readonly<Record<string, unknown>>;
+  readonly done: (v: unknown) => void;
+}
+export interface Problem {
+  readonly at: number;
+  readonly text: string;
+}
+/** Long work that goes on beside the pages. */
+export interface Job {
+  readonly no: number;
+  readonly use: string;
+  readonly name: string;
+  readonly at: number;
+  readonly state: 'runs' | 'done' | 'stopped' | 'failed';
+  readonly done: number;
+  readonly total: number;
+  readonly text: string;
+  readonly stop: () => void;
+  readonly show?: () => void;
+}
+
+const LOOK = 'vcol-look';
+/** How the window looks. No name of a file is ever in it. */
+interface Look {
+  readonly theme?: 'light' | 'dark';
+  readonly left?: boolean;
+  readonly right?: boolean;
+}
+function kept(): Look {
+  const m = new RegExp(`(?:^|; )${LOOK}=([^;]*)`).exec(document.cookie);
+  try {
+    return m ? (JSON.parse(decodeURIComponent(m[1]!)) as Look) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** What all uses share: the tabs, the panes, windows over the page, messages. */
+@Injectable({ providedIn: 'root' })
+export class Shell {
+  private readonly link = inject(Link);
+  private readonly look = kept();
+  readonly uses = signal<readonly Use[]>([]);
+  readonly use = signal<Use | null>(null);
+  /** The window has all uses in it. */
+  readonly joined = signal<Joined | null>(null);
+  readonly pages = signal<readonly Page[]>([]);
+  readonly now = signal<Page | null>(null);
+  readonly theme = signal<'light' | 'dark'>(this.look.theme ?? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+  readonly left = signal(this.look.left ?? true);
+  readonly right = signal(this.look.right ?? true);
+  readonly below = signal(false);
+  readonly over = signal<readonly Over[]>([]);
+  readonly menuAt = signal<{ readonly x: number; readonly y: number; readonly items: readonly MenuItem[] } | null>(null);
+  readonly toast = signal<{ readonly text: string; readonly word?: string; readonly run?: () => void } | null>(null);
+  readonly problems = signal<readonly Problem[]>([]);
+  readonly jobs = signal<readonly Job[]>([]);
+  readonly going = computed(() => this.jobs().filter((j) => j.state === 'runs').length);
+  private jobNo = 0;
+  private timer = 0;
+
+  constructor() {
+    this.show();
+  }
+
+  private show(): void {
+    document.documentElement.dataset['theme'] = this.theme();
+    const v: Look = { theme: this.theme(), left: this.left(), right: this.right() };
+    document.cookie = `${LOOK}=${encodeURIComponent(JSON.stringify(v))}; path=/; max-age=31536000; samesite=strict`;
+  }
+  turnTheme(): void {
+    this.theme.update((t) => (t === 'dark' ? 'light' : 'dark'));
+    this.show();
+  }
+  turn(what: 'left' | 'right' | 'below'): void {
+    this[what].update((v) => !v);
+    this.show();
+  }
+  /** Only the page, or everything again. */
+  turnAll(): void {
+    const any = this.left() || this.right() || this.below();
+    this.left.set(!any);
+    this.right.set(!any);
+    this.below.set(false);
+    this.show();
+  }
+
+  /** Shows a page; one with this key that is there already comes to the front. */
+  open(p: Page): Page {
+    const there = this.pages().find((x) => x.use === p.use && x.key === p.key);
+    const page = there ?? p;
+    if (!there) this.pages.update((all) => [...all, p]);
+    this.go(page);
+    return page;
+  }
+  go(p: Page): void {
+    this.now.set(p);
+    this.use.set(p.use);
+  }
+  async close(p: Page, anyway = false): Promise<boolean> {
+    if (!anyway && p.leaving && !(await p.leaving())) return false;
+    const all = this.pages();
+    const at = all.indexOf(p);
+    if (at < 0) return true;
+    const left = all.filter((x) => x !== p);
+    this.pages.set(left);
+    if (this.now() === p) {
+      const next = left[at] ?? left[at - 1] ?? null;
+      this.now.set(next);
+      if (next) this.use.set(next.use);
+      else p.use.home();
+    }
+    return true;
+  }
+  /** All pages of a use, when its file closes. */
+  async closeAll(u: Use): Promise<boolean> {
+    for (const p of this.pages().filter((x) => x.use === u)) if (p.leaving && !(await p.leaving())) return false;
+    this.pages.update((all) => all.filter((x) => x.use !== u));
+    if (this.now()?.use === u) this.now.set(this.pages()[0] ?? null);
+    return true;
+  }
+  choose(u: Use): void {
+    this.use.set(u);
+    const last = [...this.pages()].reverse().find((p) => p.use === u);
+    if (last) this.now.set(last);
+    else u.home();
+  }
+
+  /** A window over the page; settles with what it says at its end, undefined when it was closed. */
+  window<R>(view: Type<unknown>, inputs: Readonly<Record<string, unknown>> = {}): Promise<R | undefined> {
+    return new Promise((ok) => this.over.update((all) => [...all, { view, inputs, done: (v) => ok(v as R | undefined) }]));
+  }
+  shut(value?: unknown): void {
+    const top = this.over().at(-1);
+    this.over.update((all) => all.slice(0, -1));
+    top?.done(value);
+  }
+  menu(e: MouseEvent | { readonly clientX: number; readonly clientY: number }, items: readonly MenuItem[]): void {
+    if (e instanceof Event) e.preventDefault();
+    if (items.length) this.menuAt.set({ x: e.clientX, y: e.clientY, items });
+  }
+  say(text: string, word?: string, run?: () => void): void {
+    clearTimeout(this.timer);
+    this.toast.set({ text, word, run });
+    this.timer = window.setTimeout(() => this.toast.set(null), 8000);
+  }
+  /** Something went wrong: said once, and kept in the list below. */
+  fail(e: unknown): void {
+    if (e instanceof VcolError && e.quiet) return;
+    const text = messageOf(e);
+    this.problems.update((all) => [{ at: Date.now(), text }, ...all].slice(0, 200));
+    this.say(text);
+  }
+  /** Runs it and says what went wrong. undefined: it did not work. */
+  async try<R>(f: () => Promise<R>): Promise<R | undefined> {
+    try {
+      return await f();
+    } catch (e) {
+      this.fail(e);
+      return undefined;
+    }
+  }
+
+  async job<R>(use: string, name: string, f: (stop: AbortSignal, on: (done: number, total: number) => void) => Promise<R>, show?: () => void): Promise<R> {
+    const c = new AbortController();
+    const no = ++this.jobNo;
+    const put = (v: Partial<Job>): void => this.jobs.update((all) => all.map((j) => (j.no === no ? { ...j, ...v } : j)));
+    this.jobs.update((all) => [{ no, use, name, at: Date.now(), state: 'runs' as const, done: 0, total: 0, text: '', stop: () => c.abort(), show }, ...all].slice(0, 100));
+    try {
+      const r = await f(c.signal, (done, total) => put({ done, total }));
+      put({ state: 'done' });
+      return r;
+    } catch (e) {
+      put({ state: c.signal.aborted ? 'stopped' : 'failed', text: c.signal.aborted ? '' : messageOf(e) });
+      throw e;
+    }
+  }
+
+  /** Files that were named when the program began. */
+  arrive(files: readonly Place[]): void {
+    void (async () => {
+      for (const f of files) for (const u of this.uses()) if (await this.try(() => u.openFile(f))) break;
+    })();
+  }
+  folderName(n: number): string {
+    return this.link.folders()[n] ?? '';
+  }
+}

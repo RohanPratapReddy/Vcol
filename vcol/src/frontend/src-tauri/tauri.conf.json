@@ -1,0 +1,73 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Vcol",
+  "mainBinaryName": "vcol-hub",
+  "identifier": "io.github.rohanpratapreddy.vcol.hub",
+  "build": {
+    "frontendDist": "../dist/hub/browser",
+    "devUrl": "http://localhost:4200",
+    "beforeDevCommand": "npm start -- hub"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src blob:; font-src 'self'; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "devCsp": "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://localhost:4200 ipc: http://ipc.localhost; img-src 'self' blob:; media-src blob:",
+      "freezePrototype": true
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "DeveloperTool",
+    "resources": [
+      "licences.txt"
+    ],
+    "shortDescription": "All uses of .vcol files in one window",
+    "license": "Apache-2.0",
+    "icon": [
+      "../schema-viewer/src-tauri/icons/icon.png",
+      "../schema-viewer/src-tauri/icons/icon.ico",
+      "../schema-viewer/src-tauri/icons/icon.icns"
+    ],
+    "fileAssociations": [
+      {
+        "ext": [
+          "vcol",
+          "vcolx"
+        ],
+        "name": "Vcol file",
+        "mimeType": "application/x-vcol",
+        "role": "Editor"
+      },
+      {
+        "ext": [
+          "qvcol"
+        ],
+        "name": "Programs of a Vcol file",
+        "mimeType": "application/x-vcol-programs",
+        "role": "Editor"
+      }
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "libssl3t64 | libssl3",
+          "libzstd1",
+          "zlib1g"
+        ],
+        "files": {
+          "/usr/share/mime/packages/vcol-hub.xml": "../schema-viewer/src-tauri/vcol.xml"
+        }
+      }
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

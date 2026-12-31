@@ -1,0 +1,308 @@
+import { computed, signal } from '@angular/core';
+import { Kind, ending, kindOf } from '../data';
+import type { Shell } from '../frame/shell';
+import { ask, askText } from '../ui/ask';
+import { CODE, VcolError, messageOf } from '../wire/connection';
+import { Link, Place, Program, ViewKind, nameOf } from '../wire/link';
+
+/** The ways to look at a file. */
+export type Way = 'read' | 'source' | 'both' | 'text' | 'pages' | 'slides' | 'picture' | 'sound' | 'film' | 'hex' | 'entropy';
+/** How somebody wants files to be shown at first. The hub sets it; an app by itself leaves it. */
+export interface Taste {
+  readonly first: Partial<Readonly<Record<Kind, Way>>>;
+  readonly signs: boolean;
+  readonly wraps: boolean;
+  readonly per: 8 | 16 | 32;
+  readonly letters: string;
+}
+export const taste = signal<Taste>({ first: {}, signs: false, wraps: true, per: 16, letters: 'ascii' });
+export const WAYS: Readonly<Record<Way, string>> = { read: 'Read', source: 'Source', both: 'Both', text: 'Text', pages: 'Pages', slides: 'Slides', picture: 'Picture', sound: 'Sound', film: 'Film', hex: 'Hex', entropy: 'Entropy' };
+
+/** What an app says about the files that it shows: where they lie, and what saving means there. */
+export interface Keeper {
+  readonly app: 'archive' | 'fs' | 'versions' | 'hub';
+  /** The file of Vcol that holds them. */
+  readonly holds: string;
+  /** Said beside "Save". */
+  readonly saves: string;
+  /** Said before single bytes are saved: what stays as it was. */
+  readonly keeps: readonly [string, string];
+  /** null: it can be changed; else why not. */
+  readonly why: () => string | null;
+  /** Goes to a folder above, by its number in `path`. */
+  readonly up?: (k: number) => void;
+  /** Takes the file out, to a folder of the computer. */
+  readonly takeOut?: (v: Viewed) => unknown;
+  /** Another file beside this one: -1 before, 1 behind. */
+  readonly beside?: (v: Viewed, way: number) => void;
+  /** "3 of 41". */
+  readonly which?: (v: Viewed) => string;
+  readonly saved?: (v: Viewed) => void;
+}
+
+export interface State {
+  readonly change: boolean;
+  readonly changed: boolean;
+  readonly undo?: unknown;
+  readonly redo?: unknown;
+  readonly outside?: boolean;
+  readonly why?: string | null;
+}
+
+/** One file that is open in a viewer of the service. Its answers come one after the other. */
+export class Session<S extends State = State> {
+  readonly state = signal<S | null>(null);
+  view = 0;
+  constructor(private readonly link: Link) {}
+  async open(o: Parameters<Link['viewOpen']>[0]): Promise<void> {
+    const r = await this.link.viewOpen<S>(o);
+    this.view = r.view;
+    this.state.set(r.state);
+  }
+  ask<R>(q: { readonly do: string } & Readonly<Record<string, unknown>>, to?: Place, stop?: AbortSignal): Promise<R> {
+    return this.link.view<R>(this.view, q, to, stop);
+  }
+  /** A question that answers with the state behind it. */
+  async do<R extends Partial<S>>(q: { readonly do: string } & Readonly<Record<string, unknown>>): Promise<R> {
+    const r = await this.ask<R>(q);
+    if (r && 'changed' in r) this.state.update((s) => ({ ...s!, ...r }));
+    return r;
+  }
+  close(): void {
+    if (this.view) void this.link.viewClose(this.view, true).catch(() => undefined);
+    this.view = 0;
+    this.state.set(null);
+  }
+}
+
+const TEXTS: readonly Kind[] = ['text', 'table', 'program', 'other'];
+function waysOf(k: Kind, name: string): readonly Way[] {
+  switch (k) {
+    case 'markdown': return ['read', 'source', 'both', 'hex'];
+    case 'document': return ending(name) === 'docx' ? ['pages', 'text', 'hex'] : ['pages', 'hex'];
+    case 'pdf': return ['pages', 'text', 'hex'];
+    case 'slides': return ['slides', 'hex'];
+    case 'picture': return ['picture', 'hex'];
+    case 'sound': return ['sound', 'hex'];
+    case 'film': return ['film', 'hex'];
+    case 'text': case 'table': return ['text', 'hex'];
+    default: return ['hex', 'entropy'];
+  }
+}
+
+/** A file that a tab shows. It lives as long as the tab, so nothing typed is lost when another tab is looked at. */
+export class Viewed {
+  readonly name: string;
+  readonly kind = signal<Kind>('other');
+  readonly way = signal<Way>('hex');
+  readonly ways = computed<readonly Way[]>(() => {
+    const w = waysOf(this.kind(), this.name);
+    return this.entropy() && !w.includes('entropy') ? [...w, 'entropy'] : w;
+  });
+  readonly entropy = signal(false);
+  readonly change = signal(false);
+  readonly problem = signal('');
+  /** The service of a viewer needs to be there first. */
+  readonly ready = signal(false);
+  /** More of the same file at once: letters, bytes, pages. */
+  readonly text: Session<TextState>;
+  readonly hex: Session<HexState>;
+  readonly paper: Session<PaperState>;
+  readonly pdf: Session<PdfState>;
+  readonly notes: Session<NoteState>;
+  private readonly began = new Map<ViewKind, Promise<void>>();
+  /** What the right pane shows besides; set by the page that is shown. */
+  readonly at = signal(0);
+  /** The page that takes it to another program is shown instead. */
+  readonly openIn = signal(false);
+  /** The same for saving it as another kind. */
+  readonly saveAs = signal(false);
+  readonly unsaved = computed(() => [this.text, this.hex, this.paper, this.pdf, this.notes].some((s) => s.state()?.changed));
+  readonly status = signal('');
+  /** The program of somebody else that this file needs. */
+  readonly other = signal<(Outside & { readonly of: Program; readonly took?: number }) | null>(null);
+
+  constructor(
+    readonly link: Link,
+    readonly shell: Shell,
+    readonly place: Place,
+    /** Its way inside `place`; '': `place` itself. */
+    readonly inside: string,
+    /** What stands above the page. */
+    readonly path: readonly string[],
+    readonly keeper: Keeper,
+    readonly bytes: number,
+    readonly mtime = 0,
+  ) {
+    this.name = nameOf(inside || place.path);
+    this.text = new Session(link);
+    this.hex = new Session(link);
+    this.paper = new Session(link);
+    this.pdf = new Session(link);
+    this.notes = new Session(link);
+  }
+
+  /** Looks what it is. Its name says it for media; else what is in it counts more. */
+  async begin(want?: Way): Promise<void> {
+    let k = kindOf(this.name);
+    if (!['picture', 'sound', 'film', 'slides'].includes(k) && !(k === 'document' && ending(this.name) !== 'docx')) {
+      try {
+        const s = await this.link.viewKind(this.place, this.inside);
+        if (s.kind === 'text' && !TEXTS.includes(k) && k !== 'markdown') k = 'text';
+        else if (s.kind === 'text' && (k === 'other' || k === 'program')) k = 'text';
+        else if (s.kind === 'pdf') k = 'pdf';
+        else if (s.kind === 'docx') k = 'document';
+        else if (s.kind === 'markdown') k = 'markdown';
+        else if (s.kind === 'vcol') k = 'vcol';
+        else if (s.kind === 'binary' && TEXTS.concat('markdown').includes(k)) k = 'other';
+      } catch (e) {
+        if (e instanceof VcolError && e.code === CODE.LOST) throw e;
+        // then its name has to do
+      }
+    }
+    this.kind.set(k);
+    if (want === 'entropy') this.entropy.set(true);
+    const way = want ?? taste().first[k];
+    this.way.set(way && this.ways().includes(way) ? way : this.ways()[0]!);
+    this.ready.set(true);
+  }
+
+  /** The session of a viewer; opened when it is wanted for the first time. */
+  session(kind: ViewKind, password?: string): Promise<void> {
+    let p = this.began.get(kind);
+    if (!p) {
+      const s = { text: this.text, hex: this.hex, docx: this.paper, pdf: this.pdf, markdown: this.notes }[kind] as Session;
+      p = s.open({ at: this.place, inside: this.inside || undefined, kind, change: this.keeper.why() === null, password });
+      p.catch(() => this.began.delete(kind));
+      this.began.set(kind, p);
+    }
+    return p;
+  }
+
+  sessionOf(way: Way): Session | null {
+    const k = this.kind();
+    if (way === 'hex') return this.hex;
+    if (k === 'markdown') return this.notes;
+    if (way === 'text' && (k === 'text' || k === 'table')) return this.text;
+    if (way === 'pages') return k === 'pdf' ? this.pdf : k === 'document' ? this.paper : null;
+    return null;
+  }
+
+  /** true: it is saved, or there was nothing. */
+  async save(s: Session, more: Readonly<Record<string, unknown>> = {}): Promise<boolean> {
+    try {
+      await s.do({ do: 'save', ...more });
+    } catch (e) {
+      if (!(e instanceof VcolError)) throw e;
+      if (e.code !== CODE.CONFLICT && !('signature' in more) && !/sign|names|links/.test(e.message)) {
+        this.shell.fail(e);
+        return false;
+      }
+      const signed = /sign/.test(e.message);
+      const k = await ask(this.shell, `Save ${this.name}?`, [messageOf(e), signed ? 'After saving the signature covers only the older state.' : 'What the others wrote is gone when you save yours in its place.'], [['Do not save', true], ['Save anyway']]);
+      if (k !== 1) return false;
+      try {
+        await s.do({ do: 'save', ...more, anyway: true, links: true });
+      } catch (x) {
+        this.shell.fail(x);
+        return false;
+      }
+    }
+    this.shell.say(`${this.name} is saved`);
+    this.renew(s);
+    this.keeper.saved?.(this);
+    return true;
+  }
+  /** After a save the other ways to look at it show the old bytes: they open anew when they are wanted. */
+  private renew(saved: Session): void {
+    for (const [kind, s] of [['text', this.text], ['hex', this.hex], ['docx', this.paper], ['pdf', this.pdf], ['markdown', this.notes]] as const) {
+      if ((s as Session) === saved || !s.view || s.state()?.changed) continue;
+      s.close();
+      this.began.delete(kind);
+    }
+  }
+  async throwAway(s: Session, kind: ViewKind): Promise<void> {
+    s.close();
+    this.began.delete(kind);
+    await this.session(kind);
+  }
+
+  async leaving(): Promise<boolean> {
+    if (this.unsaved()) {
+      const k = await ask(this.shell, `Close ${this.name}?`, ['There are changes that are not saved.'], [['Stay'], ['Throw my changes away'], ['Save', true]]);
+      if (k < 1) return false;
+      if (k === 2) for (const s of [this.text, this.hex, this.paper, this.pdf, this.notes] as readonly Session[]) if (s.state()?.changed && !(await this.save(s))) return false;
+    }
+    this.end();
+    return true;
+  }
+  end(): void {
+    for (const s of [this.text, this.hex, this.paper, this.pdf, this.notes] as readonly Session[]) s.close();
+    this.began.clear();
+    for (const f of this.ends) f();
+  }
+  readonly ends: (() => void)[] = [];
+
+  /** All of its bytes, for what the browser shows itself. */
+  async whole(most: number): Promise<Uint8Array<ArrayBuffer>> {
+    if (this.bytes > most) throw new VcolError(CODE.LIMIT, 'It is too large to be shown in the page. Take it out, or open it with another program.');
+    return this.link.useBytes('file', this.place, { do: 'read', inside: this.inside });
+  }
+  pick(o: { readonly title: string; readonly word?: string; readonly value?: string; readonly note?: string; readonly button?: string; readonly secret?: boolean }): Promise<string | undefined> {
+    return askText(this.shell, o);
+  }
+  /** Whether the program of somebody else is there and switched on. */
+  program(p: Program): Promise<Outside> {
+    return this.link.outside<readonly Outside[]>(p, 'state').then((all) => all[p === 'office' ? 0 : 1]!);
+  }
+}
+
+export interface Outside {
+  readonly name: string;
+  readonly found: boolean;
+  readonly on: boolean;
+  readonly version: string | null;
+  readonly site: string;
+}
+export interface TextState extends State {
+  readonly size: number;
+  readonly as: string;
+  readonly sure: boolean;
+  readonly also: readonly string[];
+  readonly mark: boolean;
+  readonly ends: string;
+  readonly tabs: boolean;
+  readonly lines: number;
+  readonly all: boolean;
+}
+export interface HexState extends State {
+  readonly size: number;
+  readonly own: boolean;
+}
+export interface NoteState extends State {
+  readonly bytes: number;
+  readonly lines: number;
+  readonly mark: boolean;
+  readonly ends: string;
+  readonly as: string;
+  readonly guess: string | null;
+  readonly wrong: number | null;
+}
+export interface PaperState extends State {
+  readonly signed: boolean;
+  readonly macros: boolean;
+  readonly title: string;
+  readonly author: string;
+  readonly words: number;
+  readonly pages: number;
+}
+export interface PdfState extends State {
+  readonly signed: boolean;
+  readonly locked: boolean;
+  readonly repaired: boolean;
+  readonly form: boolean;
+  readonly pages: number;
+  readonly title: string;
+  readonly author: string;
+  readonly version: string;
+}

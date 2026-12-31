@@ -1,0 +1,20 @@
+{
+  "productName": "Vcol Archive",
+  "mainBinaryName": "vcol-archive",
+  "identifier": "io.github.rohanpratapreddy.vcol.archive",
+  "build": {
+    "frontendDist": "../dist/archive/browser",
+    "beforeDevCommand": "npm start -- archive"
+  },
+  "bundle": {
+    "shortDescription": "Folders in one small file",
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/share/mime/packages/vcol-hub.xml": null,
+          "/usr/share/mime/packages/vcol-archive.xml": "../schema-viewer/src-tauri/vcol.xml"
+        }
+      }
+    }
+  }
+}

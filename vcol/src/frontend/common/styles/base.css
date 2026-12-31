@@ -1,0 +1,79 @@
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; overflow: hidden; }
+body { background: var(--surf); color: var(--ink); font: 500 13px/18px var(--sans); }
+h1, h2, h3, p, dl, dd, pre, ul { margin: 0; padding: 0; }
+h1 { font: 700 20px/28px var(--sans); }
+h2 { font: 700 14px/20px var(--sans); }
+h3 { font: 600 13px/18px var(--sans); }
+button, input, select, textarea { color: inherit; font: inherit; }
+button { padding: 0; border: 0; background: none; text-align: left; cursor: pointer; }
+button:disabled, [aria-disabled='true'] { color: var(--off); cursor: default; }
+:focus-visible { outline: 2px solid var(--blu); outline-offset: 1px; }
+input::placeholder, textarea::placeholder { color: var(--mut); opacity: 1; }
+.icon { display: inline-flex; flex: none; color: var(--icon); }
+.icon path { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.icon.ink { color: var(--ink); }
+.icon.amb, .amb { color: var(--amb); }
+.icon.grn, .grn { color: var(--grn); }
+.blu { color: var(--blu); }
+.teal { color: var(--teal); }
+.pur { color: var(--pur); }
+.num { color: var(--num); font: 600 13px/18px var(--mono); font-variant-ligatures: none; }
+.mono, code { font: 600 13px/18px var(--mono); font-variant-ligatures: none; }
+.mut { color: var(--mut); }
+.small { color: var(--mut); font-size: 12px; line-height: 18px; }
+.strong { font-weight: 700; }
+.half { font-weight: 600; }
+.end { margin-left: auto; text-align: right; }
+.cut { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lines { white-space: pre-line; }
+.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.anchor { position: relative; }
+.text { user-select: text; }
+
+.btn { flex: none; min-width: 76px; height: 32px; padding: 0 17px; border: 1px solid var(--line); border-radius: 6px; background: var(--surf); font-weight: 600; text-align: center; white-space: nowrap; }
+.btn:not(:disabled):hover { background: var(--cho); }
+.btn.main { border-color: var(--btn); background: var(--btn); color: var(--btnink); }
+.btn.main:not(:disabled):hover { background: var(--btn); opacity: 0.88; }
+.btn.main:disabled { opacity: 0.45; }
+.sq { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 5px; }
+.sq:not(:disabled):hover, .sq.on { background: var(--cho); }
+.link { color: var(--blu); font-weight: 600; }
+.link:hover { text-decoration: underline; }
+.link:disabled { color: var(--off); text-decoration: none; }
+
+.field { min-width: 0; height: 32px; padding: 0 10px; border: 1px solid var(--field); border-radius: 6px; background: var(--surf); }
+.field[aria-invalid='true'] { border-color: var(--amb); }
+.field.mono { font: 600 13px/18px var(--mono); }
+textarea.field { height: auto; padding: 8px 10px; line-height: 20px; resize: vertical; }
+.pick { position: relative; display: inline-flex; min-width: 0; }
+.pick select { width: 100%; padding-right: 30px; appearance: none; text-overflow: ellipsis; }
+.pick .icon { position: absolute; top: 9px; right: 10px; pointer-events: none; }
+
+/* ticks and choices */
+.tick { display: grid; grid-template-columns: 16px minmax(0, 1fr); column-gap: 10px; min-height: 28px; cursor: pointer; }
+.tick > input { width: 16px; height: 16px; margin: 1px 0 0; border: 1px solid var(--field); border-radius: 4px; appearance: none; background: var(--surf); cursor: inherit; }
+.tick > input:checked { border-color: var(--btn); background: var(--btn); }
+.tick > input[type='checkbox']:checked { position: relative; }
+.tick > input[type='checkbox']:checked::after { position: absolute; top: 2px; left: 5px; width: 5px; height: 9px; border: solid var(--btnink); border-width: 0 2px 2px 0; content: ''; transform: rotate(42deg); }
+.tick > input[type='radio'] { border-radius: 50%; }
+.tick > input[type='radio']:checked { border: 5px solid var(--ink); background: var(--surf); }
+.tick > input[type='radio']:checked + span { font-weight: 600; }
+.tick > .small { grid-column: 2; }
+.tick:has(:disabled) { color: var(--mut); cursor: default; }
+.ticks { display: grid; }
+.ticks.wide > .tick { min-height: 48px; }
+
+.seg { display: inline-flex; flex: none; height: 32px; padding: 2px; border: 1px solid var(--line); border-radius: 6px; background: var(--surf); }
+.seg > button { min-width: 80px; padding: 0 12px; border-radius: 4px; text-align: center; white-space: nowrap; }
+.seg > button.sign { display: inline-flex; align-items: center; justify-content: center; min-width: 34px; padding: 0; }
+.seg > button[aria-pressed='true'] { background: var(--cho); font-weight: 700; }
+
+.meter { height: 8px; overflow: hidden; border-radius: 4px; background: var(--cho); }
+.meter > span { display: block; height: 100%; min-width: 4px; border-radius: 4px; background: var(--s1); }
+.meter.big { height: 10px; }
+
+@media (forced-colors: active) {
+  .chosen, .on, [aria-pressed='true'], [aria-selected='true'] { outline: 2px solid Highlight; outline-offset: -2px; }
+}
