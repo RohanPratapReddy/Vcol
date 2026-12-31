@@ -113,7 +113,7 @@ static int is6(const uint8_t *b, uint64_t n) { return b[n - 68] == 6; }
 static void rehash(uint8_t *b, uint64_t n) {                            /* the record vcol.hashes; stops where a damaged image points outside of itself. After crcs, before reseal */
 #define INSIDE(at, l) ((at) <= n && (uint64_t)(l) <= n - (at))
     if (n < 552) return;
-    uint64_t md = g64(b + 256) + 72, m = g64(b + n - 32), x = 0;
+    uint64_t md = g64(b + vcol_hdr_at(b)) + 72, m = g64(b + n - 32), x = 0;
     if (!INSIDE(md, 16) || !INSIDE(m, 32)) return;
     for (uint32_t i = 0, k = b[md + 6]; i < k && INSIDE(md + 16 + 32ull * i, 32); i++) if (g32(b + md + 16 + 32 * i) == 6) x = md + g64(b + md + 16 + 32 * i + 8);
     if (!x || !INSIDE(x, 16)) return;
@@ -166,8 +166,9 @@ static void part_digest6(const uint8_t *b, uint64_t n, const uint8_t *rec, uint8
     tagged(1, all, 32 * (groups + 1), out); free(all);
 }
 static void reseal_as(uint8_t *b, uint64_t n, int tree) {
+    uint8_t *const at = b + vcol_hdr_at(b);                             /* the image header */
     if (n < 552) return;
-    uint64_t hlen = g64(b + 256), ds = g64(b + n - 48), mo = g64(b + n - 32), ml = g64(b + n - 24);
+    uint64_t hlen = g64(b + vcol_hdr_at(b)), ds = g64(b + n - 48), mo = g64(b + n - 32), ml = g64(b + n - 24);
     if (hlen > n || hlen < 480 || ds > n || ds < hlen + 72 || mo > n - 72 || mo < ds || ml > n - 72 - mo || ml < 36) return;
     uint8_t *m = b + mo, *md = b + hlen + 72;
     uint32_t np = g32(m + 4);
@@ -182,17 +183,17 @@ static void reseal_as(uint8_t *b, uint64_t n, int tree) {
         if (off <= n && len <= n - off) tagged(tree ? 0 : -1, b + off, len, r + 32);
     }
     if (pa <= n && pl <= n - pa) p32(m + 12, v5_crc(0, b + pa, pl));
-    v9_sha256(m, ml, b + 424);
+    v9_sha256(m, ml, at + 168);
     p32(b + n - 72 + 56, v5_crc(0, m, ml)); p32(b + n - 72 + 60, v5_crc(0, b + n - 72, 60));
     memcpy(b + hlen, b + n - 72, 72);
-    if (!tree) v9_sha256(b + ds, n - 72 - ds, b + 272);
-    else if (pa <= n && pl <= n - pa) { uint8_t two[64]; tagged(0, b + pa, pl, two); memcpy(two + 32, b + 424, 32); tagged(2, two, 64, b + 272); }
+    if (!tree) v9_sha256(b + ds, n - 72 - ds, at + 16);
+    else if (pa <= n && pl <= n - pa) { uint8_t two[64]; tagged(0, b + pa, pl, two); memcpy(two + 32, at + 168, 32); tagged(2, two, 64, at + 16); }
     uint32_t k = md[6] | (uint32_t)md[7] << 8; uint64_t mn = ds - hlen - 72;
     if (16 + 32ull * k <= mn) {
         for (uint32_t i = 0; i < k; i++) { uint8_t *d = md + 16 + 32 * i; uint64_t o = g64(d + 8), l = g64(d + 16); if (o <= mn && l <= mn - o) p32(d + 24, v5_crc(0, md + o, l)); }
         p32(md + 8, v5_crc(v5_crc(0, md, 8), md + 16, 32ull * k));
     }
-    v9_sha256(md, mn, b + 392); memcpy(b + 144, b + 392, 32); memcpy(b + 176, b + 272, 32);
+    v9_sha256(md, mn, at + 136); memcpy(b + 144, at + 136, 32); memcpy(b + 176, at + 16, 32);
     uint8_t *h = (uint8_t *)malloc(hlen);                               /* the size, this digest and the places of the repair bytes count as zeros */
     memcpy(h, b, hlen); memset(h + 88, 0, 8); memset(h + 112, 0, 32); memset(h + 208, 0, 48);
     v9_sha256(h, hlen, b + 112); free(h);
@@ -200,7 +201,7 @@ static void reseal_as(uint8_t *b, uint64_t n, int tree) {
 static void reseal(uint8_t *b, uint64_t n) { if (n >= 552) reseal_as(b, n, is6(b, n)); }
 /* the same file as version 5 had it: other digests, no leaves in the records */
 static void as5(uint8_t *b, uint64_t n) {
-    uint64_t m = g64(b + n - 32), md = g64(b + 256) + 72;
+    uint64_t m = g64(b + n - 32), md = g64(b + vcol_hdr_at(b)) + 72;
     b[n - 68] = 5;
     for (uint32_t i = 0; i < g32(b + m + 4); i++) b[m + 32 + 80ull * i + 21] &= 7;
     for (uint32_t i = 0; i < b[md + 6]; i++) { uint8_t *d = b + md + 16 + 32 * i, *x = b + md + g64(d + 8); if (g32(d) == 6 && !memcmp(x + 27 + 24 * g32(x + 4), "HSH5", 4)) x[31 + 24 * g32(x + 4)] = 1; }
@@ -462,7 +463,7 @@ static void partition_records(const Tab *t) {
         if (old_) as5(b, n);
         both(h ? "good-partition-hashes" : "good-partition", b, n, 1, NULL);
         if (h) {                                                        /* the hashes count behind other records too */
-            uint8_t *md = b + g64(b + 256) + 72, *z = md + g64(md + 16 + 96 + 8), *g = z + 16 + 24 * g32(z + 4) + 11;
+            uint8_t *md = b + g64(b + vcol_hdr_at(b)) + 72, *z = md + g64(md + 16 + 96 + 8), *g = z + 16 + 24 * g32(z + 4) + 11;
             CHECK(!memcmp(g, "HSH5", 4), "no vcol.hashes");
             g[g32(z + 36) - 1] ^= 1; reseal(b, n); both("bad-4.1-partition", b, n, 0, "vcol.hashes");
         }
@@ -502,12 +503,12 @@ static void bad(void) {
     BYTES("bad-prefix-types", NULL, 1, memset(c + 56, 0, 32));
     BYTES("bad-prefix-rows", NULL, 1, c[96] ^= 1);
     BYTES("bad-prefix-columns", NULL, 1, c[104] ^= 1);
-    BYTES("bad-S4-footer", NULL, 0, c[g64(c + 256) + 6] = 1);
+    BYTES("bad-S4-footer", NULL, 0, c[g64(c + vcol_hdr_at(c)) + 6] = 1);
     BYTES("bad-S6-copy", NULL, 0, c[144] ^= 1);
     BYTES("bad-S6-data", NULL, 0, c[176] ^= 1);
-    BYTES("bad-S7-content", "S7", 1, c[322] = 1);
-    BYTES("bad-S11-special", "S11", 1, c[338] = 1);
-    BYTES("bad-S11-null", "S11", 1, c[342] = 1);
+    BYTES("bad-S7-content", "S7", 1, c[vcol_hdr_at(c) + 66] = 1);
+    BYTES("bad-S11-special", "S11", 1, c[vcol_hdr_at(c) + 82] = 1);
+    BYTES("bad-S11-null", "S11", 1, c[vcol_hdr_at(c) + 86] = 1);
     BYTES("bad-S16-block", NULL, 1, uint8_t *r = c + g64(c + n - 32) + 32; CHECK(c[g64(r) + g64(r + 8) - 1] == 0, "no padding"); c[g64(r) + g64(r + 8) - 1] = 1);
     BYTES("bad-S16-table", NULL, 1, uint8_t *r = c + g64(c + n - 32) + 32; c[g64(r) + g64(r + 40) - 1] = 1);
     BYTES("bad-S16-meta", NULL, 1, uint64_t q = g64(c + n - 48); if (c[q - 1] == 0) c[q - 1] = 1);
@@ -560,7 +561,7 @@ static void bad(void) {
         }
         free(a);
     }
-#define RECORD(name, ...) do { memcpy(c, b, n); uint8_t *md = c + g64(c + 256) + 72, *x = md + g64(md + 16 + 96 + 8), *r = x + 51; uint64_t len = g32(x + 36); (void)len; CHECK(!memcmp(r, "HSH5", 4), "no record"); \
+#define RECORD(name, ...) do { memcpy(c, b, n); uint8_t *md = c + g64(c + vcol_hdr_at(c)) + 72, *x = md + g64(md + 16 + 96 + 8), *r = x + 51; uint64_t len = g32(x + 36); (void)len; CHECK(!memcmp(r, "HSH5", 4), "no record"); \
         __VA_ARGS__; reseal(c, n); both("bad-4.1-" name, c, n, 0, "vcol.hashes"); } while (0)
     RECORD("magic", r[0] = 'X'); RECORD("version", r[4] ^= 3); RECORD("version3", r[4] = 3); RECORD("kind", r[5] = 2); RECORD("zero", r[7] = 1); RECORD("parts", r[8]++); RECORD("zero2", r[12] = 1);
     RECORD("programs", r[16] ^= 1); RECORD("first", r[48]++); RECORD("count", r[56]++); RECORD("shift", r[60]++); RECORD("shift17", r[60] = 17); RECORD("zero3", r[61] = 1);
@@ -568,8 +569,8 @@ static void bad(void) {
     free(c); free(b);
     /* S9: the descriptions of two time columns in the other order */
     Tab tt = {{tim.in[0], tim.in[0]}, 2}; tt.in[1].name = (const uint8_t *)"u";
-    b = image(tt.in, 2, 0, 0, &n); { uint8_t *md = b + g64(b + 256) + 72, *cm = md + g64(md + 16 + 32 + 8); uint32_t a1 = g32(cm + 32), a2 = g32(cm + 72); CHECK(a1 && a2, "no extras"); p32(cm + 32, a2); p32(cm + 72, a1); reseal(b, n); both("bad-S9-order", b, n, 0, "S9"); } free(b);
-    b = image(tt.in, 2, 0, 0, &n); { uint8_t *md = b + g64(b + 256) + 72, *cm = md + g64(md + 16 + 32 + 8); p32(cm + 72, g32(cm + 32)); reseal(b, n); both("bad-S9-shared", b, n, 0, "S9"); } free(b);
+    b = image(tt.in, 2, 0, 0, &n); { uint8_t *md = b + g64(b + vcol_hdr_at(b)) + 72, *cm = md + g64(md + 16 + 32 + 8); uint32_t a1 = g32(cm + 32), a2 = g32(cm + 72); CHECK(a1 && a2, "no extras"); p32(cm + 32, a2); p32(cm + 72, a1); reseal(b, n); both("bad-S9-order", b, n, 0, "S9"); } free(b);
+    b = image(tt.in, 2, 0, 0, &n); { uint8_t *md = b + g64(b + vcol_hdr_at(b)) + 72, *cm = md + g64(md + 16 + 32 + 8); p32(cm + 72, g32(cm + 32)); reseal(b, n); both("bad-S9-shared", b, n, 0, "S9"); } free(b);
     /* S14: two columns that are given each other's values */
     Tab sm = two; sm.in[0].rows = sm.in[1].rows = 50;
     b = image(sm.in, 2, 0, 0, &n); { uint8_t *g = b + g64(b + g64(b + n - 32) + 16) + 8; CHECK(g[1] == 2, "not in one partition"); p32(g + 8 + 12, 1); p32(g + 8 + 28, 0); reseal(b, n); both("bad-S14-swapped", b, n, 0, "S14"); } free(b);
@@ -836,7 +837,7 @@ static void damaged(int many) {
     hashes_ = 1; src[4] = image(t[1].in, t[1].n, 20, 64, &n[4]); hashes_ = 0;
     for (int i = 0; i < many; i++) {
         int k = (int)(rng() % 5); uint8_t *b = (uint8_t *)malloc(n[k]); memcpy(b, src[k], n[k]);
-        uint64_t hlen = g64(b + 256), ds = g64(b + n[k] - 48), mo = g64(b + n[k] - 32);
+        uint64_t hlen = g64(b + vcol_hdr_at(b)), ds = g64(b + n[k] - 48), mo = g64(b + n[k] - 32);
         for (int j = 1 + (int)(rng() % 3); j; j--) {
             uint64_t a = 0, z = n[k];
             switch (rng() % 5) { case 0: a = 0; z = hlen; break; case 1: a = hlen + 72; z = ds; break; case 2: a = g64(b + mo + 16); z = n[k]; break; case 3: a = ds; z = mo; break; default: break; }

@@ -26,7 +26,7 @@ enum { VSL_FOOT = 72, VSL_LEAST = VCOL_HDR_LEAST };                             
 enum { VSL_ST = 256, VSL_FIXED = 280, VSL_PAGE = 8, VSL_ENT = 64, VSL_PW_HEAD = 40, VSL_PW_SLOT = 88, VSL_WRAP = 48, VSL_X_HEAD = 88, VSL_X_AT = VCOL_HDR_PREFIX_LEN, VSL_X_MOST = 16384 };
 enum { VSL_K_PAGE = 0, VSL_K_BYTES = 2, VSL_K_HIDDEN = 4 };          /* 1 and 3 were in an earlier draft */
 enum { VSL_F_HIDDEN = 1, VSL_F_SET = 2 };                             /* byte 17 of a statement */
-enum { VSL_HID_HEAD = 56, VSL_HID_ONE = 32, VSL_HID_LAST = VCOL_HDR_PREFIX_LEN + 16, VSL_LIST = 40 };
+enum { VSL_HID_HEAD = 56, VSL_HID_ONE = 32, VSL_HID_TAG = 16, VSL_LIST = 40 };
 enum { VSL_P_HMAC = 1, VSL_P_DSA65 = 2, VSL_P_DSA87 = 3 };
 static const uint8_t vsl_start[16] = "vcol-seal-v1";                  /* and four zero bytes */
 static const uint8_t vsl_none[32];
@@ -992,7 +992,7 @@ typedef struct {
     uint8_t *sig; uint64_t nsig;                                      /* that one, for a file of a set, whose row in the lookup file counts it. NULL: it is not shown */
     VslEnt *e; uint64_t n;                                            /* the pieces that cover it */
     uint8_t *hid; uint64_t nr;                                        /* HID5, or NULL: nothing is hidden */
-    uint8_t *key, first[32], own[VCOL_HDR_PREFIX_LEN];                /* what opens the hidden regions; hidden: the first bytes as they were before, but for the size */
+    uint8_t *key, first[32], own[VCOL_HDR_BLOCK]; uint32_t nown;      /* what opens the hidden regions; hidden: the first bytes as they were before, but for the size */
     pthread_mutex_t mu, xmu;                                          /* the pieces that are held; x has memory for one frame */
     struct { uint64_t at, len, used; uint8_t *b; } held[VSL_HELD]; uint64_t clock;      /* pieces that were compared; len 0: none */
 } VslView;
@@ -1018,10 +1018,12 @@ static int vsl_hid_region(int enc, const uint8_t key[32], uint64_t k, uint64_t o
     memcpy(more, &k, 8); memcpy(more + 8, &off, 8); memcpy(more + 16, &len, 8); memcpy(more + 24, first, 32);
     return len > VSL_PIECE ? -1 : vsl_aead(enc, key, nonce, more, sizeof more, in, (size_t)len, out, tag);
 }
+/* form 1: the prefix of the file stands behind the list; form 2: its prefix and its identity, for those outside have a uid of their own */
+static uint32_t vsl_hid_own(const uint8_t *b) { return b[4] == 2 ? VCOL_HDR_BLOCK : VCOL_HDR_PREFIX_LEN; }
 static int vsl_hid_ok(const uint8_t *b, uint64_t n, uint64_t end) {   /* 1: its form is right for a content of end bytes */
     const uint64_t count = n >= VSL_HID_HEAD ? v5f_r32(b + 8) : 0;
-    if (n < VSL_HID_HEAD || memcmp(b, "HID5\1\0\0\0", 8) || v5f_r32(b + 12) || r64(b + 16) || !count || n != VSL_HID_HEAD + VSL_HID_ONE * count + VSL_HID_LAST) return 0;
-    uint64_t at = VCOL_HDR_PREFIX_LEN;
+    if (n < VSL_HID_HEAD || (memcmp(b, "HID5\1\0\0\0", 8) && memcmp(b, "HID5\2\0\0\0", 8)) || v5f_r32(b + 12) || r64(b + 16) || !count || n != VSL_HID_HEAD + VSL_HID_ONE * count + vsl_hid_own(b) + VSL_HID_TAG) return 0;
+    uint64_t at = vsl_hid_own(b);
     for (uint64_t k = 0; k < count; k++) {
         const uint8_t *x = b + VSL_HID_HEAD + VSL_HID_ONE * k;
         const uint64_t off = r64(x), len = r64(x + 8);
@@ -1049,7 +1051,7 @@ static int vsl_view_load(VslView *v, uint64_t k, uint8_t *b) {
     }
     if (first) {                                                      /* as it was, but with the size of what is seen here, and without the way to repair bytes */
         memcpy(b, was, sizeof was);
-        if (v->hid) memcpy(b, v->own, sizeof v->own);
+        if (v->hid) memcpy(b, v->own, v->nown);
         vsl_bare(b, e->len, v->end + v->nsig);
     }
     if (!v->hid) return 0;
@@ -1103,13 +1105,14 @@ static int64_t vsl_view_pread(void *ctx, void *out, size_t n, uint64_t off) {   
 }
 /* what the regions are bound to, and the first bytes as they were */
 static int vsl_hid_prefix(VslView *v, char *err, size_t errlen) {
-    uint8_t h[VCOL_HDR_FIRST], tag[16];
+    uint8_t h[VCOL_HDR_BLOCK], tag[16];
+    v->nown = vsl_hid_own(v->hid);
     const uint8_t *x = v->hid + VSL_HID_HEAD + VSL_HID_ONE * v->nr;
     if (vsl_read(&v->s, 0, sizeof h, h)) return vu_fail(err, errlen, VU_E_IO, "seal: the content cannot be read");
     if (!vcol_hdr_prefix_ok(h) || hdr_enc(h) != VCOL_F_ENC_PLAN) return vsl_changed("the first bytes were", err, errlen);
     hdr_digest(h, vcol_hdr_at(h), v->first);
-    memcpy(tag, x + sizeof v->own, 16);
-    if (vsl_hid_region(0, v->key, v->nr, 0, sizeof v->own, v->first, x, v->own, tag) || !vcol_hdr_prefix_ok(v->own) || vcol_hdr_more(v->own) != vcol_hdr_more(h)) return vsl_changed("the first bytes were", err, errlen);
+    memcpy(tag, x + v->nown, 16);
+    if (vcol_hdr_ident(h) != (v->nown == VCOL_HDR_BLOCK) || vsl_hid_region(0, v->key, v->nr, 0, v->nown, v->first, x, v->own, tag) || !vcol_hdr_prefix_ok(v->own) || vcol_hdr_more(v->own) != vcol_hdr_more(h)) return vsl_changed("the first bytes were", err, errlen);
     return VU_OK;
 }
 /* the view of a content whose seal vsl_judge has found right. s and x go over to it, also when it fails. S: opens the hidden structure */
@@ -1685,7 +1688,8 @@ static int vsl_spans(const char *path, const VslSrc *s, const VslWhat *w, VslSpa
  * its salt and its partition id readable (bytes 256 .. 320): they say to which set it belongs and which number it has, and nothing else. w: becomes what stands on
  * the disk; area: as in vsl_area */
 static int vsl_hide(const char *path, VslWhat *w, VslMake *m, const uint8_t S[32], const VslSeal *o, WJBuf *area, uint32_t *kib, char *err, size_t errlen) {
-    uint8_t salt[32], first[32], own[VCOL_HDR_PREFIX_LEN], *key = (uint8_t *)vsl_secret(32), *b = NULL, *out = NULL;
+    uint32_t nown = VCOL_HDR_PREFIX_LEN;
+    uint8_t salt[32], first[32], own[VCOL_HDR_BLOCK], *key = (uint8_t *)vsl_secret(32), *b = NULL, *out = NULL;
     uint64_t n = 0, nr = 0, span = 0, at = 0;
     VslEnt *e = NULL;
     uint8_t *same = NULL;
@@ -1718,10 +1722,12 @@ static int vsl_hide(const char *path, VslWhat *w, VslMake *m, const uint8_t S[32
         if (vsl_read(&s, off, e[k].len, b)) { rc = vu_fail(err, errlen, VU_E_IO, "seal: the content cannot be read: %s", vfi_why()); break; }
         if (!k) {                                                     /* the prefix that everybody can read says less from now on; the old one goes to the list of the hidden pieces */
             at = vcol_hdr_at(b);
-            memcpy(own, b, sizeof own);
+            if (vcol_hdr_ident(b)) nown = VCOL_HDR_BLOCK;
+            memcpy(own, b, nown);
             memset(own + VCOL_OFF_SIZE, 0, 8); memset(own + VCOL_OFF_HDR_ECC, 0, 48);
             b[VCOL_OFF_FLAGS] = (uint8_t)((b[VCOL_OFF_FLAGS] & ~VCOL_F_ENC) | VCOL_F_ENC_PLAN);
             memset(b + VCOL_OFF_TYPES, 0, VCOL_HDR_PREFIX_LEN - VCOL_OFF_TYPES);
+            if (vcol_hdr_ident(b)) { memset(b + VCOL_OFF_UID, 0, VCOL_UID_LEN); if (hdr_uid_make(b, at)) { rc = vu_fail(err, errlen, VU_E_IO, "no random bytes"); break; } }      /* the first hash of a file tells something about what was in it: outside stands another uid */
             hdr_digest(b, at, first);
             memcpy(b + VCOL_OFF_HDR_SHA, first, sizeof first);
             if (wall(fd, b, at, 0)) { rc = VU_SYS(path); break; }
@@ -1743,9 +1749,10 @@ static int vsl_hide(const char *path, VslWhat *w, VslMake *m, const uint8_t S[32
     }
     if (rc) goto out;
     {
-        uint8_t x[VSL_HID_LAST];
-        if (vsl_hid_region(1, key, nr, 0, sizeof own, first, own, x, x + sizeof own)) { rc = vu_fail(err, errlen, VU_E_OTHER, "it cannot be encrypted"); goto out; }
-        wjb_put(&hid, x, sizeof x);
+        uint8_t x[VCOL_HDR_BLOCK + VSL_HID_TAG];
+        if (nown == VCOL_HDR_BLOCK) hid.p[4] = 2;
+        if (vsl_hid_region(1, key, nr, 0, nown, first, own, x, x + nown)) { rc = vu_fail(err, errlen, VU_E_OTHER, "it cannot be encrypted"); goto out; }
+        wjb_put(&hid, x, nown + VSL_HID_TAG);
     }
     wn(hid.p + 8, nr, 4);
     if (vsl_read(&s, w->last - 72, 72, w->tail)) { rc = vu_fail(err, errlen, VU_E_IO, "seal: the content cannot be read"); goto out; }
@@ -1820,7 +1827,7 @@ static int vsl_hide_put(const char *path, VslWhat *w, VslMake *m, const uint8_t 
 }
 /* the other way: the file as it was before it was hidden, in its place, under a journal. v: its view, freed here. known: what the change knows of it, or NULL */
 static int vsl_reveal(const char *path, VslView *v, uint64_t end, VslKeep *known, char *err, size_t errlen) {
-    uint8_t *b = (uint8_t *)edit_xmalloc(VSL_PIECE + 32), own[VCOL_HDR_PREFIX_LEN];
+    uint8_t *b = (uint8_t *)edit_xmalloc(VSL_PIECE + 32), own[VCOL_HDR_BLOCK]; const uint32_t nown = v->nown;
     int rc = VU_OK, fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
     if (fd < 0) rc = VU_SYS(path);
     memcpy(own, v->own, sizeof own);
@@ -1833,7 +1840,7 @@ static int vsl_reveal(const char *path, VslView *v, uint64_t end, VslKeep *known
         if (wall(fd, b + (off - v->e[k].off), len, off)) rc = VU_SYS(path);
     }
     vsl_view_free(v);
-    if (!rc && (wall(fd, own, sizeof own, 0) || v9_ftruncate(fd, end) || hdr_fit(fd) || v9_fsync(fd))) rc = VU_SYS(path);      /* the salt behind the prefix is that of now */
+    if (!rc && (wall(fd, own, nown, 0) || v9_ftruncate(fd, end) || hdr_fit(fd) || v9_fsync(fd))) rc = VU_SYS(path);      /* the salt behind the prefix is that of now */
     if (fd >= 0) v9_close_fd(fd);
     OPENSSL_cleanse(b, VSL_PIECE + 32);
     free(b);

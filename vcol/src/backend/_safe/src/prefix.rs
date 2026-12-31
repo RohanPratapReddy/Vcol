@@ -38,6 +38,7 @@ const ALWAYS: u8 = 1;
 const GROWS: u8 = 2;
 const VERSION: u8 = 4;
 const DIFF: u8 = 8;
+const IDENT: u8 = 32;
 
 /// Its form, and that its bits go together.
 pub(crate) fn check(h: &[u8]) -> Result<()> {
@@ -46,7 +47,7 @@ pub(crate) fn check(h: &[u8]) -> Result<()> {
     need!(&p[34..50] == HDR_VERSION, Error::BadVersion { found: printable(&String::from_utf8_lossy(&p[34..50])) });
     let (f, s) = (p[KIND], p[STATE]);
     need!(s != 0, unsupported("written before the 256-byte header: export it with the program that wrote it"));
-    need!(s & ALWAYS != 0 && s < 32, bad("header", "byte 51"));
+    need!(s & ALWAYS != 0 && s < 64, bad("header", "byte 51"));
     need!(p[SORT] != PROGRAMS, unsupported("a file of programs and rights (.qvcol), not one of data"));
     need!(p[SORT] != DATASET, unsupported("a file of summaries and pages (.dvcol), not one of data"));
     need!(p[SORT] != 4, unsupported("a file of settings (Config.vcol), not one of data"));
@@ -56,7 +57,7 @@ pub(crate) fn check(h: &[u8]) -> Result<()> {
         return history(p);
     }
     zero(&p[53..56], "S16: header")?;
-    need!(f & ENCRYPTED != 2, unsupported("the file is of a kind that this release does not know"));
+    need!(f & ENCRYPTED != 2 && (s & IDENT == 0 || (f & PARTITION == 0 && s & VERSION == 0)), unsupported("the file is of a kind that this release does not know"));
     let odd = (f & (ARCHIVE | FILES) != 0 && f & DATABASE == 0) || f & (ARCHIVE | FILES) == ARCHIVE | FILES || (s & DIFF != 0 && s & VERSION == 0) || (f & PARTITION != 0 && s & VERSION != 0) || (f & LOG != 0 && f & (DATABASE | PARTITION) != 0);
     need!(!odd, bad("header", "bits that do not go together"));
     Ok(())
@@ -90,9 +91,12 @@ pub(crate) fn objects(h: &[u8], sort: u8) -> Result<()> {
 pub(crate) fn is(h: &[u8]) -> bool {
     check(h).is_ok()
 }
-/// `h` is a prefix: 64 when salt and id stand behind it, else 0.
+/// `h` is a prefix: 128 when an identity stands behind it, 64 when salt and id do, else 0.
 pub(crate) fn more(h: &[u8]) -> usize {
-    if h[KIND] & PARTITION != 0 || h[STATE] & VERSION != 0 { STAMP_LEN } else { 0 }
+    if h[STATE] & IDENT != 0 { IDENT_LEN } else if stamped(h) { STAMP_LEN } else { 0 }
+}
+fn stamped(h: &[u8]) -> bool {
+    h[STATE] & IDENT == 0 && (h[KIND] & PARTITION != 0 || h[STATE] & VERSION != 0)
 }
 pub(crate) fn grows(h: &[u8]) -> bool {
     h[STATE] & GROWS != 0
@@ -107,7 +111,7 @@ pub(crate) fn blank(h: &mut [u8]) {
     if !data && objects(h, PROGRAMS).is_err() && objects(h, DATASET).is_err() {
         return;
     }
-    let salt = if data && more(h) > 0 { LEN..LEN + 32 } else { 0..0 };
+    let salt = if data && stamped(h) { LEN..LEN + 32 } else { 0..0 };
     for r in [SIZE..SIZE + 8, DIGEST..DIGEST + 32, PLACES..PLACES + 48, salt] {
         if let Some(x) = h.get_mut(r) {
             x.fill(0);
@@ -133,9 +137,7 @@ pub(crate) fn database(h: &[u8]) -> Result<usize> {
     let n = alone(h)?;
     need!(h[KIND] & DATABASE != 0 && grows(h) && encrypted(h) == 0, bad("header", "it does not say that this is a database file"));
     vague(h)?;
-    if n > LEN {
-        stamp(h, 2)?;
-    }
+    behind(h, 2)?;
     Ok(n)
 }
 fn vague(h: &[u8]) -> Result<()> {
@@ -144,6 +146,15 @@ fn vague(h: &[u8]) -> Result<()> {
     }
     zero(&h[SIZE..DIGEST], "S3: a file that grows gives no size")?;
     zero(&h[DIGEST + 32..LEN], "S3: a file that grows gives no size")
+}
+/// What stands between the prefix and the rest: nothing, salt and id of a file of the kind `kind`, or an identity, whose uid is never all zeros.
+fn behind(h: &[u8], kind: u8) -> Result<()> {
+    if h[STATE] & IDENT != 0 {
+        let b = slice(h, LEN as u64, IDENT_LEN as u64)?;
+        need!(!is_zero(&b[..64]), bad("header", "a file with an identity that has no uid"));
+        return zero(&b[64..], "S16: header");
+    }
+    if stamped(h) { stamp(h, kind) } else { Ok(()) }
 }
 /// The id behind a prefix that has one.
 fn stamp(h: &[u8], kind: u8) -> Result<()> {
@@ -158,9 +169,7 @@ pub(crate) fn image(h: &[u8]) -> Result<usize> {
     need!(encrypted(h) == 0, unsupported("the file is encrypted"));
     need!(h[KIND] & (DATABASE | LOG) == 0, bad("header", "a database file or a log has no image at its start"));
     let n = more(h);
-    if n > 0 {
-        stamp(h, 1)?;
-    }
+    behind(h, 1)?;
     need!(digest(h)[..] == h[DIGEST..DIGEST + 32], Error::DigestMismatch { region: "S5: header" });
     Ok(LEN + n)
 }
@@ -290,7 +299,7 @@ pub(crate) fn places(h: &[u8], all: u64, block: Option<u64>) -> Result<()> {
 /// Salt and id of a partition file or a version, `None`: it is neither.
 #[cfg(feature = "aead")]
 pub(crate) fn id(h: &[u8]) -> Option<&[u8]> {
-    if is(h) && more(h) > 0 { h.get(LEN + 32..LEN + STAMP_LEN) } else { None }
+    if is(h) && stamped(h) { h.get(LEN + 32..LEN + STAMP_LEN) } else { None }
 }
 
 /// The first `size` bytes of a file, as if nothing stood behind them.

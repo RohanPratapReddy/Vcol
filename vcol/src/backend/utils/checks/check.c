@@ -72,9 +72,9 @@ static void v5c_close_fd(int fd) { close(fd); }
 /* Independent of vcol.c: the prefix of 256 bytes (SPEC.md 19.2):
  *   0..33 "volumetric columnar storage format" | 34..49 vDDDD.DDDD.DDDDD | 50 kind | 51 state | 52 permissions | 53..55 zero | 56..87 types | 88 size | 96 rows | 104 columns
  *   112..143 digest of prefix and header | 144..175 of the metadata | 176..207 of the data | 208 start and size of the repair bytes of header, metadata and data
- * A partition file and a version have 64 bytes more behind it, a salt (32) and an id (32). Then the header of the image begins, at B. */
+ * A partition file and a version have 64 bytes more behind it, a salt (32) and an id (32); a file with an identity (byte 51, bit 5) 128 bytes, a uid (64, never zeros) and zeros. Then the header of the image begins, at B. */
 #define V5C_PREFIX 256
-#define V5C_HEAD_READ 336
+#define V5C_HEAD_READ 400
 static int v5c_hdr_prefix_ok(const uint8_t *p) {
     static const uint8_t magic[34] = {
         0x76, 0x6F, 0x6C, 0x75, 0x6D, 0x65, 0x74, 0x72, 0x69, 0x63, 0x20,
@@ -85,15 +85,19 @@ static int v5c_hdr_prefix_ok(const uint8_t *p) {
     if (memcmp(p, magic, 34) != 0) return 0;
     if (memcmp(p + 34, "v0000.0000.00000", 16) != 0) return 0;
     const int enc = p[50] & 3, part = p[50] >> 2 & 1, arch = p[50] >> 3 & 1, db = p[50] >> 5 & 1, log = p[50] >> 6 & 1, ver = p[51] >> 2 & 1, diff = p[51] >> 3 & 1;
-    if (!(p[51] & 1) || p[51] > 31 || p[53] || p[54] || p[55] || enc == 2 || (p[50] & 16)) return 0;
-    return !(arch && !db) && !(diff && !ver) && !(part && ver) && !(log && (db || part));
+    if (!(p[51] & 1) || p[51] > 63 || (p[51] & 32 && (part || ver)) || p[53] || p[54] || p[55] || enc == 2) return 0;
+    const int fs = p[50] >> 4 & 1;                                   /* a file system is a database, too, and no archive */
+    return !(arch && !db) && !(fs && (!db || arch)) && !(diff && !ver) && !(part && ver) && !(log && (db || part));
 }
-static uint32_t v5c_hdr_at(const uint8_t *p) { return V5C_PREFIX + ((p[50] & 4) || (p[51] & 4) ? 64u : 0u); }
+static uint32_t v5c_hdr_at(const uint8_t *p) { return V5C_PREFIX + (p[51] & 32 ? 128u : (p[50] & 4) || (p[51] & 4) ? 64u : 0u); }
+int v5c_zero(const uint8_t *p, uint64_t n);
+/* 1: no identity, or one that can be right */
+static int v5c_ident_ok(const uint8_t *p) { return !(p[51] & 32) || (!v5c_zero(p + 256, 64) && v5c_zero(p + 320, 64)); }
 static int v5c_grows(const uint8_t *p) { return p[51] >> 1 & 1; }
 /* what the digest, a signature and a seal see as zero: size, digest, places of the repair bytes, salt. n: how much of it there is */
 static void v5c_hdr_blank(uint8_t *p, uint64_t n) {
     static const uint16_t range[4][2] = {{88, 96}, {112, 144}, {208, 256}, {256, 288}};
-    const int k = v5c_hdr_at(p) > V5C_PREFIX ? 4 : 3;
+    const int k = v5c_hdr_at(p) == V5C_PREFIX + 64 ? 4 : 3;
     for (int r = 0; r < k; r++) for (uint64_t z = range[r][0]; z < range[r][1] && z < n; z++) p[z] = 0;
 }
 
@@ -723,9 +727,10 @@ static void open_file(V5cCtx *c, V5cFile *f) {
     NEED(c, !(pre[50] & 3), "the file is encrypted");
     NEED(c, !(pre[50] & (32 | 64)), "bad header: a database file or a log has no image at its start");
     const uint32_t B = v5c_hdr_at(pre);
-    if (B > V5C_PREFIX) {                                            /* a partition file or a version */
+    NEED(c, B == V5C_PREFIX || (!f->base && hlen >= B + 224), "bad header");
+    NEED(c, v5c_ident_ok(pre), "bad header: a uid of zeros, or something behind it");
+    if (B == V5C_PREFIX + 64) {                                      /* a partition file or a version */
         const uint8_t *id = pre + 288;
-        NEED(c, !f->base && hlen >= B + 224, "bad header");
         NEED(c, id[24] == 1 && id[25] == 1 && (V5C_NOSUMS || v5c_crc32(0, id, 28) == v5c_le(id + 28, 4)), "damaged partition id");
     }
     NEED(c, v5c_le(pre + B, 8) == whole && v5c_le(pre + B + 8, 8) == size, "bad header");
@@ -1031,7 +1036,8 @@ static int v5c_many_ok(int fd) {
     uint8_t h[V5C_HEAD_READ], *b = NULL;
     if (v5c_pread(fd, h, sizeof h, 0) != (int64_t)sizeof h || !v5c_hdr_prefix_ok(h) || !(h[50] & 32) || (h[50] & 3) || !v5c_grows(h) || !v5c_zero(h + 88, 24) || !v5c_zero(h + 144, 112)) return 0;
     const uint32_t B = v5c_hdr_at(h);
-    if (B > V5C_PREFIX && (h[288 + 24] != 2 || h[288 + 25] != 1 || (!V5C_NOSUMS && v5c_crc32(0, h + 288, 28) != v5c_le(h + 288 + 28, 4)))) return 0;
+    if (!v5c_ident_ok(h)) return 0;
+    if (B == V5C_PREFIX + 64 && (h[288 + 24] != 2 || h[288 + 25] != 1 || (!V5C_NOSUMS && v5c_crc32(0, h + 288, 28) != v5c_le(h + 288 + 28, 4)))) return 0;
     if (!(b = (uint8_t *)malloc(B))) return 0;
     memcpy(b, h, B);
     v5c_hdr_blank(b, B);
@@ -1078,17 +1084,16 @@ static int v5c_seal_page(V5cSeal *s, const uint8_t *p, uint64_t n, int level, co
     }
     return 0;
 }
-/* the list of hidden regions: they rise, and each lies in one piece. Behind it stands the prefix as it was, encrypted: 256 bytes and a tag */
-#define V5C_HID_LAST 272
+/* the list of hidden regions: they rise, and each lies in one piece. Behind it stands the prefix as it was, encrypted: 256 bytes and a tag; in form 2 with the identity, 384 bytes */
 static int v5c_seal_hidden(V5cSeal *s) {
     const uint64_t n = s->tail_len;
-    if (n < 56 + 32 + V5C_HID_LAST || n > (1u << 30)) return v5c_seal_no(s, "length of the hidden list");
+    if (n < 56 + 32 + 272 || n > (1u << 30)) return v5c_seal_no(s, "length of the hidden list");
     uint8_t *b = (uint8_t *)malloc((size_t)n);
-    int rc = 0;
+    int rc = 0; uint64_t own = V5C_PREFIX;
     if (!b || v5c_pread(s->fd, b, (size_t)n, s->tail_off) != (int64_t)n) rc = v5c_seal_no(s, "reading");
     else if (!v5c_same(b, n, s->tail_hash)) rc = v5c_seal_no(s, "digest of the hidden list");
-    else if (memcmp(b, "HID5\1\0\0\0", 8) || v5c_le(b + 12, 4) || v5c_le(b + 16, 8) || n != 56 + 32 * v5c_le(b + 8, 4) + V5C_HID_LAST) rc = v5c_seal_no(s, "form of the hidden list");
-    for (uint64_t k = 56, at = V5C_PREFIX; !rc && k < n - V5C_HID_LAST; k += 32) {
+    else if ((own = b[4] == 2 ? 384 : 256), (memcmp(b, "HID5\1\0\0\0", 8) && memcmp(b, "HID5\2\0\0\0", 8)) || v5c_le(b + 12, 4) || v5c_le(b + 16, 8) || n != 56 + 32 * v5c_le(b + 8, 4) + own + 16) rc = v5c_seal_no(s, "form of the hidden list");
+    for (uint64_t k = 56, at = own; !rc && k < n - own - 16; k += 32) {
         const uint64_t off = v5c_le(b + k, 8), len = v5c_le(b + k + 8, 8);
         if (off < at || off >= s->last || !len || len > s->last - off || off / V5C_PIECE != (off + len - 1) / V5C_PIECE) rc = v5c_seal_no(s, "hidden regions");
         at = off + len;

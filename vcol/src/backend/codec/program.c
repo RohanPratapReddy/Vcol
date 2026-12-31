@@ -1540,7 +1540,8 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
     if (all[VCOL_OFF_FLAGS] & (VCOL_F_DB | VCOL_F_LOG)) FAIL("bad header: a database file or a log has no image at its start");
     const uint32_t more = vcol_hdr_more(all);
     if (more && (f->base || hlen < VCOL_HDR_LEAST + more)) FAIL("bad header");      /* only the image at the start of a file is that of a partition file or of a version */
-    if (more && !hdr_id_ok(all + VCOL_OFF_PART_ID, VCOL_KIND_IMAGE)) FAIL("damaged partition id or version id");
+    { const char *no = hdr_ident_wrong(all); if (no) FAIL("%s", no); }
+    if (vcol_hdr_stamped(all) && !hdr_id_ok(all + VCOL_OFF_PART_ID, VCOL_KIND_IMAGE)) FAIL("damaged partition id or version id");
     f->fixed = all + vcol_hdr_at(all);
     if (r64(f->fixed + VCOL_B_LEN) != len || r64(f->fixed + VCOL_B_HLEN) != hlen) FAIL("bad header");
     const uint32_t before = vcol_hdr_at(all) - (192 - VCOL_B_BODY);
@@ -2156,7 +2157,7 @@ static int fec_add_kept(const char *path, uint8_t fec_pct, const FecKept *q, uin
     if (fec_read_all(fd, hdr + 32, hlen, 0) || fec_read_all(fd, hdr + 96, flen, data_end - flen)) {
         v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "read error"); return -1;
     }
-    const int salted = data_end >= VCOL_HDR_FIRST && hlen >= 56 && vcol_hdr_prefix_ok(hdr + 32) && vcol_hdr_more(hdr + 32);
+    const int salted = data_end >= VCOL_HDR_FIRST && hlen >= 56 && vcol_hdr_prefix_ok(hdr + 32) && vcol_hdr_stamped(hdr + 32);
     if (salted) { hdr[5] = FEC5_NO_SALT; fec_no_salt(hdr + 32, hlen); }
     if (q && (q->k != k_max || q->m != m_per || q->shard != shard_size || q->salted != salted)) q = NULL;      /* other sizes: other stripes */
     if (q && same > q->end) same = q->end;
@@ -2464,6 +2465,7 @@ static const char *hdr_many_wrong(int fd, int db) {
         if (!no && hdr_enc(h)) no = "the file is encrypted";
         if (!no && !(h[VCOL_OFF_FLAGS] & VCOL_F_DB) != !db) no = db ? "bad header: it does not say that this is a database file" : "bad header: a database file without a database";
         if (!no && vcol_hdr_history(h)) no = hdr_history_wrong(h);
+        if (!no) no = hdr_ident_wrong(h);
         if (!no && (!hdr_grows(h) || hdr_size_wrong(h, 0))) no = "bad header: it does not say that the file grows";
         if (!no && !SUMS_OFF && (hdr_sum(fd, h, sum) || memcmp(sum, h + VCOL_OFF_HDR_SHA, 32))) no = "header digest mismatch";
         if (!no || k == 20) return no;
@@ -2475,12 +2477,15 @@ static int hdr_guess(const uint8_t h[HDR_READ], uint64_t size, VHead *k) {
     *k = hdr_plain;
     if (vcol_hdr_magic_ok(h)) k->may = h[VCOL_OFF_MAY];
     if (vcol_hdr_prefix_ok(h)) { if (hdr_enc(h)) return -1; k->flags = h[VCOL_OFF_FLAGS]; k->state = h[VCOL_OFF_STATE]; }
-    for (int turn = 0; turn < 2; turn++) {
-        k->stamped = vcol_hdr_prefix_ok(h) ? (vcol_hdr_more(h) != 0) ^ turn : turn;
-        const uint32_t at = VCOL_HDR_PREFIX_LEN + (k->stamped ? VCOL_STAMP_LEN : 0);
+    const uint32_t says = vcol_hdr_prefix_ok(h) ? vcol_hdr_more(h) : 0;      /* what it says itself first */
+    for (int turn = -1; turn < 3; turn++) {
+        static const uint32_t could[3] = {0, VCOL_STAMP_LEN, VCOL_IDENT_LEN};
+        if (turn >= 0 && could[turn] == says) continue;
+        const uint32_t more = turn < 0 ? says : could[turn], at = VCOL_HDR_PREFIX_LEN + more;
+        k->stamped = more == VCOL_STAMP_LEN; k->ident = more == VCOL_IDENT_LEN;
         const uint64_t n = hdr_g64(h + at + VCOL_B_HLEN), len = hdr_g64(h + at + VCOL_B_LEN);
         if (n % 8 || n < VCOL_HDR_LEAST || n > HDR_MOST || len > size || len < n + FOOT) continue;
-        if (!k->stamped) { k->flags &= (uint8_t)~VCOL_F_PARTITION; k->state &= (uint8_t)~(VCOL_S_VERSION | VCOL_S_DIFF); return 0; }
+        if (!k->stamped) { k->flags &= (uint8_t)~VCOL_F_PARTITION; k->state &= (uint8_t)~(VCOL_S_VERSION | VCOL_S_DIFF); if (k->ident) memcpy(k->uid, h + VCOL_OFF_UID, VCOL_UID_LEN); return 0; }
         if (!(k->flags & VCOL_F_PARTITION) && !(k->state & VCOL_S_VERSION)) return -1;      /* one or the other: nobody can say which */
         memcpy(k->stamp, h + VCOL_OFF_SALT, VCOL_STAMP_LEN);
         return 0;

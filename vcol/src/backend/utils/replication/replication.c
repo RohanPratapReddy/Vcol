@@ -407,7 +407,7 @@ static int rp_companion(Vrep *v, RpPeer *p, RpLink *l, const VrepPos *pos, int k
     return rc;
 }
 /* the first bytes of the file, when they changed. A new type is told before the state that has it: one too many is allowed, one too few is not. 1, 0, < 0 */
-static int rp_first_bytes(Vrep *v, RpPeer *p, RpLink *l, int fd, const VrepPos *pos, uint8_t last[VCOL_HDR_FIRST], char *err, size_t errlen) {
+static int rp_first_bytes(Vrep *v, RpPeer *p, RpLink *l, int fd, const VrepPos *pos, uint8_t last[VCOL_HDR_BLOCK], char *err, size_t errlen) {
     uint8_t h[HDR_READ], sum[32];
     const int is = hdr_get(fd, h);
     if (is < 0) return VU_SYS(v->file);
@@ -416,11 +416,11 @@ static int rp_first_bytes(Vrep *v, RpPeer *p, RpLink *l, int fd, const VrepPos *
     if (!memcmp(h, last, n)) return 1;
     int rc = rp_send(l, RP_PREFIX, pos, RP_LAST, 0, h, n, NULL, 0, err, errlen);
     if (!rc) rc = rp_answer(v, p, l, RP_ALIVE, NULL, RP_STEP_MS, err, errlen);
-    if (rc > 0) { memset(last, 0, VCOL_HDR_FIRST); memcpy(last, h, n); }
+    if (rc > 0) { memset(last, 0, VCOL_HDR_BLOCK); memcpy(last, h, n); }
     return rc;
 }
 /* one look at the file, and one step when there is something to send. 1: sent, 2: nothing to do, 0: it went away, < 0 */
-static int rp_turn(Vrep *v, RpPeer *p, RpLink *l, RpSeen *s, RpHave *h, int *first, char comp[3][80], uint8_t head[VCOL_HDR_FIRST], char *err, size_t errlen) {
+static int rp_turn(Vrep *v, RpPeer *p, RpLink *l, RpSeen *s, RpHave *h, int *first, char comp[3][80], uint8_t head[VCOL_HDR_BLOCK], char *err, size_t errlen) {
     int rfd = vt_readers(v->file);                                   /* for the whole step: nothing that this state names is overwritten meanwhile */
     RpProbe probe = {h->wal_end, h->wal_crc, 0};
     int rc = rp_look(v->file, s, *first && h->ok ? &probe : NULL, err, errlen);
@@ -441,7 +441,7 @@ static int rp_turn(Vrep *v, RpPeer *p, RpLink *l, RpSeen *s, RpHave *h, int *fir
         rc = rp_companion(v, p, l, &h->pos, RP_COMPANION, comp[0], err, errlen);
         if (rc > 0) rc = rp_companion(v, p, l, &h->pos, RP_PROGRAMS, comp[1], err, errlen);
         if (rc > 0 && h->pages) rc = rp_companion(v, p, l, &h->pos, RP_PAGES, comp[2], err, errlen);
-        if (copy) memset(head, 0, VCOL_HDR_FIRST);                   /* the copy has them */
+        if (copy) memset(head, 0, VCOL_HDR_BLOCK);                   /* the copy has them */
         else if (rc > 0) rc = rp_first_bytes(v, p, l, s->fd, &h->pos, head, err, errlen);
         /* a replica never gets what this machine could still lose: then the two would differ after a power cut */
         if (rc > 0 && (copy || s->end > h->end)) {
@@ -475,7 +475,7 @@ static int rp_serve(Vrep *v, RpLink *l, char *err, size_t errlen) {
     RpMsg m;
     RpState its; RpHave have; RpSeen s;
     char comp[3][80] = {"", "", ""};
-    uint8_t head[VCOL_HDR_FIRST] = {0};
+    uint8_t head[VCOL_HDR_BLOCK] = {0};
     int first = 1, rc = rp_recv(l, &m, RP_HELLO_MS, err, errlen);
     if (rc <= 0) return rc;
     if (m.kind != RP_HELLO || rp_parse(m.p, m.n, &its, &have, NULL)) return vu_fail(err, errlen, VU_E_CORRUPT, "this is not the hello of a replica");
@@ -818,7 +818,7 @@ static int rp_take_copy(RpFollow *f, const RpMsg *m, char *err, size_t errlen) {
 /* the first bytes as the primary has them */
 static int rp_take_prefix(RpFollow *f, const RpMsg *m, char *err, size_t errlen) {
     uint8_t h[HDR_READ] = {0}, now[HDR_READ], sum[32];
-    if (f->what || m->n < VCOL_HDR_PREFIX_LEN || m->n > VCOL_HDR_FIRST) return vu_fail(err, errlen, VU_E_CORRUPT, "the first bytes of a file came at the wrong moment, or are too few or too many");
+    if (f->what || m->n < VCOL_HDR_PREFIX_LEN || m->n > VCOL_HDR_BLOCK) return vu_fail(err, errlen, VU_E_CORRUPT, "the first bytes of a file came at the wrong moment, or are too few or too many");
     memcpy(h, m->p, (size_t)m->n);
     if (!vcol_hdr_prefix_ok(h) || vcol_hdr_at(h) != m->n || !(h[VCOL_OFF_FLAGS] & VCOL_F_DB) || hdr_enc(h) || !hdr_grows(h) || hdr_size_wrong(h, 0)) return vu_fail(err, errlen, VU_E_CORRUPT, "the first bytes that were received are not those of a database file");
     hdr_digest(h, m->n, sum);

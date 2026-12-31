@@ -215,7 +215,7 @@ static int pt_anew(VTx *x, char *err, size_t errlen) {
         uint32_t z = 0;
         while (z < nm && mv[z].was != s.off) z++;
         if (z < nm) { s.off = mv[z].now; memset(&s.page, 0, sizeof s.page); seg[n++] = s; continue; }
-        const int strange = head.stamped && !pos && s.off;            /* the 64 bytes of a partition or a version stand in the first image, and this one was not the first */
+        const int strange = (head.stamped || head.ident) && !pos != !s.off;      /* the block of a partition, a version or an identity stands in the first image, and in no other */
         const int whole = strange ? 0 : pt_whole(x, &s, err, errlen);
         if (whole < 0) { rc = VU_E_CORRUPT; break; }
         if (whole) {
@@ -225,7 +225,7 @@ static int pt_anew(VTx *x, char *err, size_t errlen) {
         } else {
             box_Map m;
             const VHead *was = w5_head;
-            if (head.stamped && !pos) w5_head = &head;
+            if ((head.stamped || head.ident) && !pos) w5_head = &head;
             const int bad = pt_apart(x, t, &s, part, err, errlen);
             w5_head = was;
             if (bad || map_file(part, &m, err, errlen)) rc = vu_classify(0, err);
@@ -366,7 +366,7 @@ static int pt_to_db(const char *path, VReg *r, VrDb *d, char **tmp, char *err, s
             const V5Table *list;
             V5File *f = v5_open_part(x.r->fd, NULL, s.off + s.len, s.off, s.len, 2 | V5_KNOWS, err, errlen);
             if (!f) { rc = VU_E_CORRUPT; break; }
-            const int alone = !v5_tables(f, &list);
+            const int alone = !v5_tables(f, &list) && !image_ident(x.r->fd, s.off);
             v5_close(f);
             if (alone) { if (vt_copy(x.r->fd, s.off, s.len, r->fd, &pos, &s.off)) rc = VU_SYS(*tmp); }
             else {

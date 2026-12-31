@@ -738,17 +738,32 @@ static int write_whole(const char *path, const WrTabs *a, const W5Write *w, char
     if (a->n != 1 || a->next || !parts_may(a->t[0].in, a->t[0].n, w, parts_unit(w))) return write_tabs(path, a, w, err, errlen);
     return parts_new(path, a->t[0].in, a->t[0].n, w, NULL, 0, NULL, err, errlen);
 }
+/* tmp will take the place of path: a file with one table, which gets a uid, or keeps the one that path has. A table inside of another file has none */
+static int whole_new(const char *tmp, const char *path, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen) {
+    const VHead *was = w5_head;
+    VHead whole = hdr_whole, old;
+    if (!vt_is(path) && hdr_head(path, &old) > 0 && old.ident) memcpy(whole.uid, old.uid, VCOL_UID_LEN);
+    if (!was && !vt_is(path)) w5_head = &whole;
+    const int rc = parts_new(tmp, in, n, w, NULL, 0, NULL, err, errlen);
+    w5_head = was;
+    return rc;
+}
 static int write_file(const char *path, const WrTabs *a, const W5Write *w, char *err, size_t errlen) {
     V9Stat st;
     if (vcol_name_free(path, err, errlen)) return -1;
     if (vr_is(path)) return edit_fail(err, errlen, "%s: this is a database file: name a table, or remove the file first", path);
-    if (v9_stat(path, &st)) return write_whole(path, a, w, err, errlen);
+    const VHead *const was = w5_head;
+    VHead whole = hdr_whole, old;
+    if (v9_stat(path, &st)) { if (!was) w5_head = &whole; const int bad = write_whole(path, a, w, err, errlen); w5_head = was; return bad; }
     W5Write own = *w;
     if (in_place_of(path, &own, err, errlen)) return -1;
+    if (hdr_head(path, &old) > 0 && old.ident) memcpy(whole.uid, old.uid, VCOL_UID_LEN);      /* other rows, the same file: what belongs to it still does */
     char *tmp = tmp_name(path, "whole");
     W5Lock l;
     if (!tmp) return edit_fail(err, errlen, "no random bytes");
+    if (!was) w5_head = &whole;
     int rc = write_whole(tmp, a, &own, err, errlen);
+    w5_head = was;
     if (!rc && !(rc = lock_name(path, &l, err, errlen))) { if (may_go(path, VCOL_MAY_WRITE | VCOL_MAY_APPEND | VCOL_MAY_DELETE, err, errlen)) rc = -1; else if (v9_rename_replace(tmp, path)) rc = edit_fail(err, errlen, "%s: %s", path, strerror(errno)); else { char no[300]; vck_done(path, no, sizeof no); } w5box_unlock(&l); }      /* the checkpoint spoke of the file before */
     if (rc) v9_unlink(tmp);
     free(tmp);

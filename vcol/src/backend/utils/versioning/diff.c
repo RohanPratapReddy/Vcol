@@ -1509,7 +1509,7 @@ static int vvd_flatten_as(int kind, const VvdState *st, VvdOpen open, void *ctx,
     VdbOpt o = {0};
     if (!st->ndb) return VVD_BAD("a version without a database");
     VHead was; const int is = hdr_head(of, &was); if (is < 0) return VU_SYS(of);
-    const VHead what = {.flags = is ? was.flags & (VCOL_F_ARCHIVE | VCOL_F_FS) : 0, .may = VCOL_MAY_ALL};
+    const VHead what = {.flags = is ? was.flags & (VCOL_F_ARCHIVE | VCOL_F_FS) : 0, .may = VCOL_MAY_ALL, .ident = 1};
     if ((rc = vdb_init_head(path, st->db[0], &what, err, errlen)) || (rc = vdb_open(path, &o, &d, err, errlen))) return rc;
     for (uint32_t k = 1; k < st->ndb && !rc; k++) rc = vdb_db_create(d, st->db[k], NULL, err, errlen);
     uint8_t *late = (uint8_t *)box_xcalloc((size_t)st->n + 1);

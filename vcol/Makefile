@@ -121,7 +121,7 @@ $(B)/test: $(TOP)/src/tests/test.c $(B)/vcol.o
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/test.c $(B)/vcol.o -o $@ $(LIBS)
 
 # processes and threads against each other; log, audit trail, crash reports, replication. Not on Windows (fork). cli.py runs the program vcol as a user would
-$(B)/locks $(B)/beside $(B)/sys $(B)/apart $(B)/cluster $(B)/programs: $(B)/%: $(TOP)/src/tests/%.c $(B)/vcol.o $(RUST)
+$(B)/locks $(B)/beside $(B)/sys $(B)/apart $(B)/cluster $(B)/programs $(B)/uid: $(B)/%: $(TOP)/src/tests/%.c $(B)/vcol.o $(RUST)
 	$(CC) $(CFLAGS) -D_GNU_SOURCE $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o -o $@ $(LIBS)
 check-system: $(B)/locks $(B)/beside $(B)/sys $(B)/apart $(B)/cluster $(B)/programs $(B)/vcol $(B)/vcol-query
 	cd $(REPO) && $(B)/sys
@@ -221,7 +221,7 @@ spirv:
 	sh $(TOP)/src/backend/kernels/gpu/spirv.sh
 
 # trees, graphs and state machines: both readers on files made by hand (SPEC 19.16 to 19.18); files: from and to other programs (19.22); code: words that nothing runs (19.23)
-$(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/parts $(B)/names $(B)/blocks $(B)/excel $(B)/history $(B)/desk $(B)/dataset $(B)/config $(B)/late: $(B)/%: $(TOP)/src/tests/%.c $(TOP)/src/tests/trees.c $(TOP)/src/tests/graphs.c $(TOP)/src/tests/machines.c $(TOP)/src/tests/changes.c $(B)/vcol.o $(B)/check.o $(RUST)
+$(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/parts $(B)/ident $(B)/names $(B)/blocks $(B)/excel $(B)/history $(B)/desk $(B)/dataset $(B)/config $(B)/late: $(B)/%: $(TOP)/src/tests/%.c $(TOP)/src/tests/trees.c $(TOP)/src/tests/graphs.c $(TOP)/src/tests/machines.c $(TOP)/src/tests/changes.c $(B)/vcol.o $(B)/check.o $(RUST)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
 
 vectors: $(B)/make_vectors
@@ -229,8 +229,8 @@ vectors: $(B)/make_vectors
 	cd $(REPO) && rm -f .dmp/conformance/*.vcol .dmp/conformance/*.json && $(B)/make_vectors .dmp/conformance
 
 # these three let processes work against each other and kill them: not on Windows (fork)
-FORKS = $(if $(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)),,$(B)/dataset $(B)/config $(B)/late)
-check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/parts $(B)/names $(B)/blocks $(B)/excel $(B)/kernels $(B)/card $(B)/workers $(B)/partset $(B)/first $(B)/tables $(B)/history $(FORKS) $(B)/seal_libs $(B)/commands $(B)/threads $(B)/make_vectors
+FORKS = $(if $(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)),,$(B)/dataset $(B)/config $(B)/late $(B)/uid)
+check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/parts $(B)/ident $(B)/names $(B)/blocks $(B)/excel $(B)/kernels $(B)/card $(B)/workers $(B)/partset $(B)/first $(B)/tables $(B)/history $(FORKS) $(B)/seal_libs $(B)/commands $(B)/threads $(B)/make_vectors
 	if [ ! -f $(REPO)/.dmp/conformance/numeric.vcol ]; then mkdir -p $(REPO)/.dmp/conformance && cd $(REPO) && $(B)/make_vectors .dmp/conformance; fi
 	cd $(REPO) && $(B)/test
 	$(B)/kernels
@@ -240,7 +240,7 @@ check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)
 	cd $(B) && TMPDIR=$(B) $(B)/first
 	cd $(B) && TMPDIR=$(B) $(B)/history
 	cd $(B) && TMPDIR=$(B) $(B)/desk
-	if [ -n "$(FORKS)" ]; then set -e; cd $(B); export TMPDIR=$(B); rm -rf late.tmp; mkdir -p dataset.tmp config.tmp late.tmp; ./dataset $(B)/dataset.tmp; ./config $(B)/config.tmp; ./late $(B)/late.tmp all 3; fi
+	if [ -n "$(FORKS)" ]; then set -e; cd $(B); export TMPDIR=$(B); rm -rf late.tmp; mkdir -p dataset.tmp config.tmp late.tmp; ./dataset $(B)/dataset.tmp; ./config $(B)/config.tmp; ./late $(B)/late.tmp all 3; mkdir -p uid.tmp; ./uid $(B)/uid.tmp; fi
 	cd $(B) && TMPDIR=$(B) $(B)/tables $(REPO)/.dmp/conformance/*.vcol
 	mkdir -p $(B)/commands.tmp && $(B)/commands $(B)/commands.tmp
 	$(B)/threads $(B)/commands.tmp
@@ -256,6 +256,7 @@ check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)
 	cd $(B) && $(B)/excel .
 	cd $(B) && TMPDIR=$(B) $(B)/lists
 	cd $(B) && TMPDIR=$(B) $(B)/parts
+	mkdir -p $(B)/ident.tmp && $(B)/ident $(B)/ident.tmp
 	cd $(B) && TMPDIR=$(B) $(B)/names
 	cd $(B) && TMPDIR=$(B) $(B)/ids
 	cd $(B) && TMPDIR=$(B) $(B)/files

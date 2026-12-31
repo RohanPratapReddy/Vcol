@@ -193,7 +193,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const W5TableOut *tabs, ui
         else { num(&ptab, p->ncols, IW); for (uint32_t k = 0; k < p->ncols; k++) num(&ptab, p->cols[k], IW); }
     }
     w5buf_put(&ptab, "ptb5", 4);
-    uint8_t front[VCOL_HDR_FIRST];
+    uint8_t front[VCOL_HDR_BLOCK];
     const uint32_t hat = hdr_new(front, w5_sink ? NULL : w5_head);    /* an image in memory is a part of something else */
     uint64_t hlen = up8(hat + VCOL_B_TABLES + list.n + ctab.n + nc + ptab.n);
 
@@ -429,6 +429,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const W5TableOut *tabs, ui
     num(&hd, hlen, 8); num(&hd, total, 8);
     w5buf_put(&hd, data_dg, 32);
     w5buf_put(&hd, body.p, body.n);
+    if (hdr_uid_make(hd.p, hd.n)) { bad = 1; errno = EIO; }
     hdr_digest(hd.p, hd.n, hd.p + VCOL_OFF_HDR_SHA);
     bad |= put_all(fd, 0, hd.p, hd.n);
     int saved = 0;
@@ -490,8 +491,8 @@ static int write_in_go(const char *path, const WrTabs *a, const W5Write *w, char
 }
 static int write_tabs(const char *path, const WrTabs *a, const W5Write *w, char *err, size_t errlen) {
     const VHead *was = w5_head;
-    VHead own = hdr_plain;
-    if (w->permissions && !was && !w5_sink) {                        /* a file that keeps what it was brings its own */
+    VHead own = was ? *was : hdr_plain;
+    if (w->permissions && !w5_sink && (!was || was->fresh)) {                        /* a file that keeps what it was brings its own */
         own.may = (uint8_t)w->permissions;
         if (w->permissions & 512) own.state = VCOL_S_NO_INNER;
         w5_head = &own;

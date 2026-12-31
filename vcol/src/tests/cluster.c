@@ -170,7 +170,7 @@ static void killed(int times) {
 int main(int argc, char **argv) {
     static char full[4096]; if (!realpath(argc > 1 ? argv[1] : ".", full) || strlen(full) > 900) { printf("no such folder, or its path is too long\n"); return 2; }
     dir = full;                                                      /* the settings folder has to be a full path, or it is not taken */
-    char c[1000]; snprintf(c, sizeof c, "%s/cl_conf", dir); setenv("VCOL_CONFIG_DIR", c, 1);
+    char c[sizeof full + 16]; snprintf(c, sizeof c, "%s/cl_conf", dir); setenv("VCOL_CONFIG_DIR", c, 1);
     const int seconds = argc > 2 ? atoi(argv[2]) : 5, times = argc > 3 ? atoi(argv[3]) : 20;
     simple(); names(); if (times) killed(times); holding(); rights(); if (seconds) together(seconds);      /* killed: before there are threads */
     snprintf(c, sizeof c, "%s/cl_conf/approved", dir); unlink(c); strcat(c, ".lock"); unlink(c); snprintf(c, sizeof c, "%s/cl_conf", dir); rmdir(c);

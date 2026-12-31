@@ -97,7 +97,7 @@ static void t_header(void) {
     fresh(a, 1000, NULL, 0);
     uint8_t *b = t_get(a, &n);
     OK(good(a) && checker(a), "a normal file");
-    OK(!b[50] && b[51] == VCOL_S_NEW && r64(b + VCOL_OFF_SIZE) == n && r64(b + VCOL_HDR_PREFIX_LEN + VCOL_B_LEN) == n, "the prefix of a normal file");
+    OK(!b[50] && b[51] == (VCOL_S_NEW | VCOL_S_IDENT) && r64(b + VCOL_OFF_SIZE) == n && r64(b + VCOL_HDR_BLOCK + VCOL_B_LEN) == n, "the prefix of a normal file");
     free(b);
     fresh(p, 1000, &s, 0);
     b = t_get(p, &n);

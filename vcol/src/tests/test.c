@@ -1087,7 +1087,7 @@ static void test_header_magic(void) {
     };
     CHECK(!memcmp(hdr, want, 34), "magic bytecode matches");
     CHECK(!memcmp(hdr + 34, VCOL_HDR_VERSION, VCOL_HDR_VERSION_LEN), "version matches");
-    CHECK(!hdr[VCOL_OFF_FLAGS] && hdr[VCOL_OFF_STATE] == VCOL_S_NEW && hdr[VCOL_OFF_MAY] == VCOL_MAY_ALL, "kind, state and permissions of a new file");
+    CHECK(!hdr[VCOL_OFF_FLAGS] && hdr[VCOL_OFF_STATE] == (VCOL_S_NEW | VCOL_S_IDENT) && hdr[VCOL_OFF_MAY] == VCOL_MAY_ALL, "kind, state and permissions of a new file");
     for (int i = 53; i < 56; i++) CHECK(hdr[i] == 0, "prefix pad zero");
     CHECK(hdr[VCOL_OFF_TYPES] == 1 << VCOL_T_INT && !hdr[VCOL_OFF_TYPES + 1], "the one type that is in it");
     CHECK(rd64(hdr + VCOL_OFF_ROWS) == 4 && rd64(hdr + VCOL_OFF_COLS) == 1, "rows and columns");
@@ -1108,7 +1108,7 @@ static void test_header_magic(void) {
     CHECK(ig.data_ecc_start == (uint64_t)sb.st_size && rd64(hdr + VCOL_OFF_SIZE) == (uint64_t)sb.st_size, "start and size give the end of the file");
     uint64_t v_hlen = 0;
     fp = fopen(p, "rb");
-    CHECK(fp && fseek(fp, VCOL_HDR_PREFIX_LEN + VCOL_B_HLEN, SEEK_SET) == 0 && fread(&v_hlen, 8, 1, fp) == 1, "read hlen");
+    CHECK(fp && fseek(fp, VCOL_HDR_BLOCK + VCOL_B_HLEN, SEEK_SET) == 0 && fread(&v_hlen, 8, 1, fp) == 1, "read hlen");
     uint8_t lft[72] = {0}, tft[72] = {0};
     CHECK(fp && fseek(fp, (long)v_hlen, SEEK_SET) == 0 && fread(lft, 1, 72, fp) == 72, "read leading footer");
     CHECK(fp && fseek(fp, (long)(sb.st_size - 72), SEEK_SET) == 0 && fread(tft, 1, 72, fp) == 72, "read trailing footer");
@@ -2668,6 +2668,12 @@ static void test_read_ahead(void) {
     free(x); free(te); free(tb); free(ok);
 }
 /* a new table in many batches, written behind: the same bytes as with one thread; what is wrong is said by the end, and an end before the end leaves nothing */
+/* two files made of the same data: everything is the same but the counter in the uid and the digest over it */
+static int twin_files(uint8_t *f, uint8_t *g, size_t n) {
+    if (n < VCOL_HDR_BLOCK || !memcmp(f + VCOL_OFF_UID + 32, g + VCOL_OFF_UID + 32, 32)) return 0;
+    memcpy(g + VCOL_OFF_UID + 32, f + VCOL_OFF_UID + 32, 32); memcpy(g + VCOL_OFF_HDR_SHA, f + VCOL_OFF_HDR_SHA, 32);
+    return !memcmp(f, g, n);
+}
 static uint8_t *whole_file(const char *p, size_t *n) { FILE *f = fopen(p, "rb"); *n = 0; if (!f) return NULL; fseek(f, 0, SEEK_END); *n = (size_t)ftell(f); rewind(f); uint8_t *b = (uint8_t *)malloc(*n + 1); if (fread(b, 1, *n, f) != *n) *n = 0; fclose(f); return b; }
 static void test_write_behind(void) {
     enum { N = 600000, M = 7000 };
@@ -2688,7 +2694,7 @@ static void test_write_behind(void) {
             }
             CHECKF(w5sw_finish(sw, &total[z], e, sizeof e) == 0 && total[z] == sum, "finish: %s", e);
         }
-        size_t a, b; uint8_t *f = whole_file(p[0], &a), *g = whole_file(p[1], &b); CHECKF(a > 100000 && a == b && !memcmp(f, g, a), "round %d: %d and %d bytes, not the same", k, (int)a, (int)b); free(f); free(g);
+        size_t a, b; uint8_t *f = whole_file(p[0], &a), *g = whole_file(p[1], &b); CHECKF(a > 100000 && a == b && twin_files(f, g, a), "round %d: %d and %d bytes, not the same", k, (int)a, (int)b); free(f); free(g);
     }
     for (int k = 0; k < 3; k++) {                                    /* a code without a name: found when the batch is written */
         snprintf(p[0], 512, "%s/never%d.vcol", g_dir, k); W5Write w; w5_write_defaults(&w); w.threads = 4; W5StreamOpt so = {.batch_rows = 200000}; W5StreamWriter *sw = w5sw_open_opt(p[0], &w, &so, e, sizeof e); int bad = 0;
@@ -2719,7 +2725,7 @@ static void test_many_texts(void) {
         W5In in = {.name = (const uint8_t *)"t", .name_len = 1, .kind = W5I_TEXT, .bytes = tb, .ends = te, .rows = N, .valid = kind == 6 ? ok : NULL};
         size_t a, b;
         for (int z = 0; z < 2; z++) { snprintf(p[z], 512, "%s/texts%d.vcol", g_dir, z); remove(p[z]); W5Write w; w5_write_defaults(&w); w.threads = z ? 3 + kind : 1; CHECKF(w5_write(p[z], &in, 1, &w, e, sizeof e) == 0, "%s", e); }
-        uint8_t *f = whole_file(p[0], &a), *g = whole_file(p[1], &b); CHECKF(a > 100 && a == b && !memcmp(f, g, a), "kind %d: %d and %d bytes, not the same", kind, (int)a, (int)b); free(f); free(g);
+        uint8_t *f = whole_file(p[0], &a), *g = whole_file(p[1], &b); CHECKF(a > 100 && a == b && twin_files(f, g, a), "kind %d: %d and %d bytes, not the same", kind, (int)a, (int)b); free(f); free(g);
         W5Many *m = w5set_open(p[1], 2, e, sizeof e); W5Val v; memset(&v, 0, sizeof v); CHECKF(m && w5set_read_columns(m, &c0, 1, 0, N, 4, &v, e, sizeof e) == 0 && v.rows == N, "%s", e);
         for (int i = 0; i < N; i++) {
             const uint64_t x = i ? te[i - 1] : 0, y = i ? v.ends[i - 1] : 0, l = ok[i] ? te[i] - x : 0;

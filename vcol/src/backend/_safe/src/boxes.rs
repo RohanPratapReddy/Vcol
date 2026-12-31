@@ -5,7 +5,7 @@
 //! Not taken: old versions (their images hold differences that somebody would have to work out), a database whose log still has commits, and everything compressed, which archives always are.
 //! What no list names any more (older generations, dead ranges) is not looked at, for no reader looks at it.
 use crate::error::{bad, extent, need, printable, unsupported, Error, Result};
-use crate::format::{slice, u16_at, u32_at, u64_at, zero, CONTAINER_TAIL, FOOTER_LEN, MIN_HLEN, NONE, STAMP_LEN};
+use crate::format::{slice, u16_at, u32_at, u64_at, zero, CONTAINER_TAIL, FOOTER_LEN, MIN_HLEN, NONE, IDENT_LEN};
 use crate::integrity::{crc32, hash, Hash, Sha256Fn};
 use crate::json::Json;
 use crate::limits::Limits;
@@ -318,7 +318,7 @@ impl Many<'_> {
             self.spans.push((s.off, s.off + s.len));
             need!(crc32(0, &image[image.len() - FOOTER_LEN as usize..]) == s.crc, odd("the image is another one"));
             let named = |e: Error| Error::MalformedStructure { section: "an image", detail: format!("number {k}: {e}") };
-            need!(s.off == 0 || (prefix::is(image) && prefix::more(image) == 0), odd("an image with an id inside of a file"));
+            need!(s.off == 0 || (prefix::is(image) && prefix::more(image) == 0), odd("an image with an id or a uid inside of a file"));
             let f = SafeFile::segment(image, &self.options, s.change).map_err(named)?;
             need!(f.rows() == s.rows, odd("another number of rows"));
             if s.change {
@@ -361,7 +361,7 @@ impl Many<'_> {
     /// `t`: the trailer.
     fn database(&mut self, t: &[u8]) -> Result<Vec<SafeTable>> {
         let odd = |d: &str| bad("registry", d);
-        let first = prefix::database(&self.b.get(0, self.b.size.min((prefix::LEN + STAMP_LEN) as u64))?)? as u64;
+        let first = prefix::database(&self.b.get(0, self.b.size.min((prefix::LEN + IDENT_LEN) as u64))?)? as u64;
         self.spans.push((0, first));
         let (count, pages, dead) = (u64::from(u32_at(t, 40)?), u64::from(u32_at(t, 44)?), u64::from(u32_at(t, 48)?));
         need!(u32_at(t, 52)? == 0 && count > 0 && count <= pages * PAGE_ENTRIES, odd("a trailer that makes no sense"));

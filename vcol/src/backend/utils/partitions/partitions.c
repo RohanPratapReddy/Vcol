@@ -187,7 +187,7 @@ static int vpt_head_hash(int fd, const char *path, const uint8_t *salt, uint8_t 
     uint8_t h[HDR_READ];
     if (vpt_rd(fd, h, sizeof h, 0)) return VU_SYS(path);
     if (!vcol_hdr_prefix_ok(h)) return vu_fail(err, errlen, VU_E_CORRUPT, "%s: no Vcol file", path);
-    const int more = vcol_hdr_more(h) != 0;
+    const int more = vcol_hdr_stamped(h);
     if (id) { if (more) memcpy(id, h + VCOL_OFF_PART_ID, 32); else memset(id, 0, 32); }
     if (h[VCOL_OFF_FLAGS] & VCOL_F_DB) {                              /* a database file: its first bytes and the id of its root (section 2) */
         VReg *r = vr_look(path, err, errlen);

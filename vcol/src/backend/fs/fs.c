@@ -227,7 +227,7 @@ int vfs_make(const char *file, int mode, uint64_t perm, char *err, size_t errlen
     VdbOpt o;
     memset(&o, 0, sizeof o);
     o.idle_ms = UINT32_MAX;
-    const VHead what = {.flags = VCOL_F_FS, .may = VCOL_MAY_ALL};
+    const VHead what = {.flags = VCOL_F_FS, .may = VCOL_MAY_ALL, .ident = 1};
     int rc = vdb_init_head(file, FST_DB, &what, err, errlen);
     if (rc) return rc;
     if (!(rc = vdb_open(file, &o, &d, err, errlen))) rc = fst_make(d, mode, perm, err, errlen);

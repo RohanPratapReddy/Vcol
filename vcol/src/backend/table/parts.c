@@ -440,6 +440,7 @@ static int parts_fold(const char *path, W5Many **sp, const W5Write *given, uint3
         a = b;
     }
     if (!np || (view[n] && p[0].file < 0 && !vt_is(path) && p[0].s.off)) { rc = 1; goto out; }
+    for (uint32_t k = 1; head->ident && k < np; k++) if (p[k].file < 0 && !p[k].s.off) { rc = 1; goto out; }      /* the image with the uid is always the first one */
     if (!(tmp = tmp_name(path, "new"))) { edit_fail(err, errlen, "no random bytes"); goto out; }
     if (tail) {
         const uint32_t had = f.n;

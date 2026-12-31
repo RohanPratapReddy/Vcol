@@ -267,7 +267,8 @@ static void small_rows(const char *p) {
         }
         close(pp[1]); int64_t told = 0; char b[4096]; ssize_t g = read(pp[0], b, 1); told += g > 0;      /* a slow computer: from its first row on */
         usleep(20000 + (useconds_t)(rng() % 200000)); kill(c, SIGKILL); waitpid(c, NULL, 0);
-        while ((g = read(pp[0], b, sizeof b)) > 0) told += g; close(pp[0]);
+        while ((g = read(pp[0], b, sizeof b)) > 0) told += g;
+        close(pp[0]);
         if (!(d = small_open(p, 0))) { CHECK(0, "open after a kill"); return; }
         const int64_t now = ask(d, "SELECT COUNT(*) FROM a");
         CHECK(now == rows[0] + told || now == rows[0] + told + 1, "killed: %lld rows, promised %lld", (long long)now, (long long)(rows[0] + told));

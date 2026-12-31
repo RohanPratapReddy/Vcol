@@ -48,6 +48,12 @@
 #define VCOL_PART_ID_LEN   32
 #define VCOL_STAMP_LEN     (VCOL_SALT_LEN + VCOL_PART_ID_LEN)
 #define VCOL_HDR_FIRST     (VCOL_HDR_PREFIX_LEN + VCOL_STAMP_LEN)      /* one read of so many bytes has the prefix and the block behind it */
+/* A file with an identity (byte 51, bit 5) has 128 bytes there instead: a uid that it keeps for ever (utils/os/uid.c), then its place in a set or family (none yet: zeros), then zeros. */
+#define VCOL_OFF_UID       256
+#define VCOL_UID_LEN       64
+#define VCOL_OFF_PLACE     320
+#define VCOL_IDENT_LEN     128
+#define VCOL_HDR_BLOCK     (VCOL_HDR_PREFIX_LEN + VCOL_IDENT_LEN)      /* the prefix of a file of data and the longest block behind it */
 #define VCOL_KIND_IMAGE    1
 #define VCOL_KIND_DB       2
 #define VCOL_KIND_SET      3                /* only of a version */
@@ -67,6 +73,7 @@
 #define VCOL_S_VERSION     4
 #define VCOL_S_DIFF        8                /* only with VCOL_S_VERSION */
 #define VCOL_S_NO_INNER    16               /* no versions inside the file */
+#define VCOL_S_IDENT       32               /* it has an identity */
 /* byte 52: 1 = allowed. a, c, d and u count only together with w */
 #define VCOL_MAY_READ      1
 #define VCOL_MAY_WRITE     2
@@ -152,8 +159,8 @@ static inline const char *vcol_hdr_wrong(const uint8_t *p) {
     if (p[VCOL_OFF_SORT] == VCOL_SORT_PACKAGE) return "this is a package (.pkg.vcol): vcol pkg list shows what is in it";
     if (p[VCOL_OFF_SORT] == VCOL_SORT_PART) return "this is a part of a package: vcol pkg list shows what is in it, when all parts are in one folder";
     if (vcol_hdr_history(p)) return f == VCOL_F_DB && s == (VCOL_S_NEW | VCOL_S_GROWS) && (p[54] == 1 || p[54] == 2 || p[54] == 4 || p[54] == 8) && p[55] <= 5 ? NULL : "bad header of a history";
-    if (!(s & VCOL_S_NEW) || s >> 5 || p[53] || p[54] || p[55]) return "bad header";
-    if ((f & VCOL_F_ENC) == 2) return "the file is of a kind that this release does not know";
+    if (!(s & VCOL_S_NEW) || s >> 6 || p[53] || p[54] || p[55]) return "bad header";
+    if ((f & VCOL_F_ENC) == 2 || (s & VCOL_S_IDENT && (f & VCOL_F_PARTITION || s & VCOL_S_VERSION))) return "the file is of a kind that this release does not know";
     if ((f & (VCOL_F_ARCHIVE | VCOL_F_FS) && !(f & VCOL_F_DB)) || (f & VCOL_F_ARCHIVE && f & VCOL_F_FS) || (s & VCOL_S_DIFF && !(s & VCOL_S_VERSION)) || (f & VCOL_F_PARTITION && s & VCOL_S_VERSION) || (f & VCOL_F_LOG && f & (VCOL_F_DB | VCOL_F_PARTITION))) return "bad header: flags that do not go together";
     return NULL;
 }
@@ -165,8 +172,11 @@ static inline int vcol_hdr_objects(const uint8_t *p, int sort) {
 static inline int vcol_hdr_programs(const uint8_t *p) { return vcol_hdr_objects(p, VCOL_SORT_PROGRAMS); }
 static inline int vcol_hdr_packed(const uint8_t *p) { return vcol_hdr_objects(p, VCOL_SORT_PACKAGE) || vcol_hdr_objects(p, VCOL_SORT_PART); }      /* a package, or a part of one */
 static inline int vcol_hdr_listed(const uint8_t *p) { return vcol_hdr_programs(p) || vcol_hdr_objects(p, VCOL_SORT_DATASET) || vcol_hdr_packed(p); }
-/* p: a prefix that is right. 64 when salt and id stand behind it, else 0 */
-static inline uint32_t vcol_hdr_more(const uint8_t *p) { return p[VCOL_OFF_FLAGS] & VCOL_F_PARTITION || p[VCOL_OFF_STATE] & VCOL_S_VERSION ? VCOL_STAMP_LEN : 0; }
+/* p: a prefix that is right. Do salt and id stand behind it, or an identity? */
+static inline int vcol_hdr_ident(const uint8_t *p) { return (p[VCOL_OFF_STATE] & VCOL_S_IDENT) != 0; }
+static inline int vcol_hdr_stamped(const uint8_t *p) { return !vcol_hdr_ident(p) && (p[VCOL_OFF_FLAGS] & VCOL_F_PARTITION || p[VCOL_OFF_STATE] & VCOL_S_VERSION); }
+/* bytes between the prefix and what follows */
+static inline uint32_t vcol_hdr_more(const uint8_t *p) { return vcol_hdr_ident(p) ? VCOL_IDENT_LEN : vcol_hdr_stamped(p) ? VCOL_STAMP_LEN : 0; }
 /* where the header of the image begins: B */
 static inline uint32_t vcol_hdr_at(const uint8_t *p) { return VCOL_HDR_PREFIX_LEN + vcol_hdr_more(p); }
 

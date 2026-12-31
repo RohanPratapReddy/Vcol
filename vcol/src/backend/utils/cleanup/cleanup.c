@@ -533,7 +533,7 @@ static int cln_apart(const char *file, uint32_t wait, int (*gate)(void *ctx, int
                 if (waits && !(rc = cln_room(file, err, errlen))) {
                     old = tmp_name(file, "tx"); next = tmp_name(file, "next");
                     if (!old || !next) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
-                    if (!rc) rc = vd_plain(g, t, old, err, errlen);
+                    if (!rc) rc = vd_plain(g, t, old, 0, err, errlen);
                     if (!rc) rc = cln_make(old, next, &w, err, errlen);
                     if (rc == VU_E_CONFLICT) cln_say(VCOL_LVL_ERROR, file, "old values were not removed", err);
                     if (old) v9_unlink(old);                         /* its bytes are not needed under the lock */

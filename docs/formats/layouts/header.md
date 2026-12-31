@@ -24,14 +24,14 @@ byte 0     34               50 51 52 53  56       88     96        112      144 
 
 Files with the older header (byte 51 = 0) are refused by name.
 
-A file begins with a **prefix** of 256 bytes, which speaks about the file. Behind it stands the header of the image, at `B`: 256, or 320 when 64 bytes with salt and id stand between them.
+A file begins with a **prefix** of 256 bytes, which speaks about the file. Behind it stands the header of the image, at `B`: 384 when 128 bytes with an identity stand between them, 320 with 64 bytes of salt and id, else 256.
 
 | offset | size | field |
 |---|---|---|
 | 0 | 34 | `volumetric columnar storage format` |
 | 34 | 16 | version `vDDDD.DDDD.DDDDD`: byte 0 is `v`, bytes 5 and 10 are `.`, every other byte is an ASCII digit. This version writes `v0000.0000.00000` |
 | 50 | 1 | kind. Bits 0-1: encrypted, 0 no, 1 structure only, 3 everything, 2 refused. Bit 2 partition file, 3 archive (only with 5), 4 file system (only with 5, never with 3), 5 database, 6 log, 7 checkpoint |
-| 51 | 1 | state. Bit 0 always 1; 1 the file grows; 2 external version; 3 diff (only with 2); 4 it keeps no versions inside; the others 0 |
+| 51 | 1 | state. Bit 0 always 1; 1 the file grows; 2 external version; 3 diff (only with 2); 4 it keeps no versions inside; 5 it has an identity (not with 2, nor with bit 2 of byte 50); the others 0 |
 | 52 | 1 | permissions, a bit each: 0 read, 1 write, 2 append, 3 create, 4 delete, 5 update, 6 version, 7 partitions |
 | 53 | 1 | 0. 1: a file of programs, `.qvcol` ([`.qvcol`](qvcol.md)); a reader of data refuses it |
 | | | 2: a history ([History](history.md)). 3 `.dvcol` ([`.dvcol`](dvcol.md)), 4 `Config.vcol`, 5 package, 6 part of a package ([`Config.vcol` and packages](config-and-packages.md)) |
@@ -43,6 +43,7 @@ A file begins with a **prefix** of 256 bytes, which speaks about the file. Behin
 | 144 | 32 | SHA-256 of the metadata |
 | 176 | 32 | digest of all data ([Digests of the data](#digests-of-the-data)) |
 | 208 | 3 x (8+8) | repair bytes ([Repair bytes](partitions.md#repair-bytes)) of header, metadata and data: start and size of each |
+| 256 | 64+64 | only with bit 5 of byte 51: uid, zeros (*Identity*, below) |
 | 256 | 32+32 | only in a partition file and in an external version: salt and id |
 
 *Header of the image,* from `B`:
@@ -63,7 +64,7 @@ A file begins with a **prefix** of 256 bytes, which speaks about the file. Behin
 | 168 | 32 | SHA-256 of the master table |
 | 200 | | column table, stage flags (1 byte per column), partition table, padding to `H` |
 
-*SHA-256 of the header:* bytes 0 .. `H`, with 88 .. 95 (size), 112 .. 143 (itself), 208 .. 255 (repair bytes) and the salt as zero. In a database file, a log and an encrypted file: bytes 0 .. 256, or 0 .. 320 with salt and id.
+*SHA-256 of the header:* bytes 0 .. `H`, with 88 .. 95 (size), 112 .. 143 (itself), 208 .. 255 (repair bytes) and the salt as zero. In a database file, a log and an encrypted file: bytes 0 .. 256, 0 .. 320 with salt and id, 0 .. 384 with an identity.
 
 *Size and repair bytes.* Always: start + size of the third part = size of the file. Without `FEC5`: `0, 0, 0, 0, size, 0`. With it the parts touch: start + size of one is the start of the next. A size that is not the real one means that the file was cut off, or that something was put behind it. In a small file one stripe of repair bytes covers several parts; then an earlier part has size 0 or reaches up to the next one.
 
@@ -75,6 +76,16 @@ A file begins with a **prefix** of 256 bytes, which speaks about the file. Behin
 
 *Encrypted files:* types, rows, columns and the digests of metadata and data are 0; permissions, size, repair bytes, salt and id can be read.
 
+*Identity* (bit 5 of byte 51). 128 bytes stand between the prefix and what follows, so `B` = 384. New files with data have it; partition files and external versions do not yet, and keep salt and id.
+
+| offset | size | field |
+|---|---|---|
+| 256 | 32 | uid, upper half: the *first hash*, the SHA-256 of the header as it was first written, with the uid as zeros |
+| 288 | 32 | uid, lower half: a counter of the computer that made the file, little-endian. It begins at a random number and is never given twice |
+| 320 | 64 | 0; anything else is refused |
+
+The uid says which file this is. It stays the same whatever is changed in the file: changes, folds, joins, vacuum, other rows written over it. It MUST NOT be all zeros. The digest of the header covers it, and so do signatures. An image or a table inside of another file has none (bit 5 is 0 there): whoever puts a file into another one takes the 128 bytes out, and corrects every place that counts from the start of the image. A copy made byte by byte has the same uid. Programs from before 2026-12-31 refuse files with bit 5.
+
 *Partition files and external versions.* The id, 32 bytes at 288:
 
 | offset | size | partition file (bit 2 of byte 50) | external version (bit 2 of byte 51) |
@@ -83,7 +94,7 @@ A file begins with a **prefix** of 256 bytes, which speaks about the file. Behin
 | 312 | 1+1+2 | 1 one image or container, 2 database file; form 1; flags | 1 table, 2 database, 3 set of partition files; form 1; 0 |
 | 316 | 4 | CRC-32 of bytes 288 .. 315 | the same |
 
-A file is never both. The salt is random and can be changed without touching the data: digests, signatures, seals and repair bytes take it as zero. Changes, folds, joins and vacuum keep salt and id. In a `FEC5` block of such a file flag 1 is set (byte 5 of its header): the salt counts as zero in shards, parity and the copy of the header, and a repair leaves the salt of the file alone. A database file has no image at byte 0: its first block may begin at 256, or 320.
+A file is never both. The salt is random and can be changed without touching the data: digests, signatures, seals and repair bytes take it as zero. Changes, folds, joins and vacuum keep salt and id. In a `FEC5` block of such a file flag 1 is set (byte 5 of its header): the salt counts as zero in shards, parity and the copy of the header, and a repair leaves the salt of the file alone. A database file has no image at byte 0: its first block may begin at `B`.
 
 *Column table:* `CTB5`, per column (number, name length, dtype), `ctb5`. Dtype codes and their widening to 2 or 4 bytes are those of [Type codes](metadata.md#type-codes).
 

@@ -210,7 +210,7 @@ static int pk_data(PkPack *k, PkOwns *o, const char *path, const char *in, int b
     if (!rc && !is) rc = vu_fail(err, errlen, VU_E_ARG, "%s: this is no Vcol file", path);
     if (rc) { free(name); free(dir); return rc; }
     PkItem *i = pk_item(k, name, h[VCOL_OFF_STATE] & VCOL_S_DIFF ? PK_DIFF : PK_DATA); i->src = v9_strdup(path); free(name);
-    char *log = lock_path(path, ".wal"); V9Stat ws; i->db = !vcol_hdr_more(h) || !v9_stat(log, &ws); free(log);      /* versions and files of a set are packed with the bytes that they have: others know their digest */
+    char *log = lock_path(path, ".wal"); V9Stat ws; i->db = !vcol_hdr_stamped(h) || !v9_stat(log, &ws); free(log);      /* versions and files of a set are packed with the bytes that they have: others know their digest */
     if (vfi_protected(path, NULL) == 1) { free(dir); return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: it is encrypted with the users file of this computer: nobody else could open it (vcol users unprotect)", path); }
     if (beside) {
         const size_t n = strlen(base), cut = n > 5 && !strcmp(base + n - 5, ".vcol") ? n - 5 : n; char *stem = vu_dup(base, cut); static const char *const ends[] = {".qvcol", ".dvcol", ".ver.lku", ".hist", ".sig", ".db", ".save"};
@@ -318,7 +318,7 @@ static void pk_facts(PkPack *k, const PkItem *i, const char *path) {
     }
     else if (i->kind == PK_DATA) { W5FileTables f; if (!w5file_tables(path, &f, no, sizeof no)) { uint64_t rows = 0; for (uint32_t z = 0; z < f.n; z++) rows += f.t[z].rows; vu_f(&k->state, ",\"tables\":%u,\"rows\":%llu", f.n, VU_U(rows)); w5file_tables_free(&f); } }
     uint8_t h[HDR_READ]; memset(h, 0, sizeof h); const int fd = v9_open(path, O_RDONLY | O_CLOEXEC | O_BINARY); const int64_t got = fd < 0 ? 0 : v9_pread(fd, h, sizeof h, 0); if (fd >= 0) v9_close_fd(fd);
-    if (got == HDR_READ && vcol_hdr_more(h)) { qv_hex(h + VCOL_OFF_PART_ID + 8, 16, hex); vu_f(&k->state, ",\"id\":\"%s\",\"%s\":%llu", hex, h[VCOL_OFF_STATE] & VCOL_S_VERSION ? "version" : "number", VU_U(vcf_g(h + VCOL_OFF_PART_ID))); }
+    if (got == HDR_READ && vcol_hdr_stamped(h)) { qv_hex(h + VCOL_OFF_PART_ID + 8, 16, hex); vu_f(&k->state, ",\"id\":\"%s\",\"%s\":%llu", hex, h[VCOL_OFF_STATE] & VCOL_S_VERSION ? "version" : "number", VU_U(vcf_g(h + VCOL_OFF_PART_ID))); }
     vt_code = 0; wj_free(&j); free(t.p); vu_s(&k->state, "}");
 }
 static int pk_write(PkPack *k, const char *to, uint64_t part, int pct, WJBuf *out) {

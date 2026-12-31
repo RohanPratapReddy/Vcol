@@ -1,6 +1,6 @@
 //! Reading a file through its seal: no byte of a piece of 1 MiB comes out before the whole piece was compared with the index, and what is hidden in it is decrypted after that, in memory.
 use crate::error::{need, unsupported, Error, Result};
-use crate::format::{is_zero, slice, u32_at, u64_at, STAMP_LEN};
+use crate::format::{is_zero, slice, u32_at, u64_at, IDENT_LEN};
 use crate::integrity::Hash;
 use crate::keys::{hkdf, no, Secret};
 use crate::reader::OpenOptions;
@@ -18,7 +18,8 @@ const HELD: usize = 32;
 const HID_HEAD: u64 = 56;
 const HID_ONE: u64 = 32;
 /// The first 256 bytes as they were, encrypted, and their tag.
-const HID_LAST: u64 = prefix::LEN as u64 + 16;
+/// The tag behind the first bytes of the file as they were.
+const HID_TAG: u64 = 16;
 
 /// What opens the hidden regions.
 struct Hidden {
@@ -33,10 +34,16 @@ struct Hidden {
 impl Hidden {
     fn new(list: Vec<u8>, secret: &Secret, shown: &[u8], last: u64) -> Result<Self> {
         let odd = || no("the list of hidden pieces makes no sense");
-        need!(slice(&list, 0, 8)? == b"HID5\x01\0\0\0" && is_zero(slice(&list, 12, 12)?), odd());
+        // form 2: the file has an identity, and outside stands another uid
+        let first = match slice(&list, 0, 8)? {
+            b"HID5\x01\0\0\0" => prefix::LEN as u64,
+            b"HID5\x02\0\0\0" => (prefix::LEN + IDENT_LEN) as u64,
+            _ => return Err(odd()),
+        };
+        need!(is_zero(slice(&list, 12, 12)?), odd());
         let n = u64::from(u32_at(&list, 8)?);
-        need!(n > 0 && list.len() as u64 == HID_HEAD + HID_ONE * n + HID_LAST, odd());
-        let (mut regions, mut at) = (Vec::with_capacity(n as usize), prefix::LEN as u64);
+        need!(n > 0 && list.len() as u64 == HID_HEAD + HID_ONE * n + first + HID_TAG, odd());
+        let (mut regions, mut at) = (Vec::with_capacity(n as usize), first);
         for k in 0..n {
             let x = HID_HEAD + HID_ONE * k;
             let (off, len) = (u64_at(&list, x)?, u64_at(&list, x + 8)?);
@@ -47,8 +54,8 @@ impl Hidden {
         let key = hkdf(slice(&list, 24, 32)?, secret, &[b"vcol-seal-v1 structure"])?;
         let mut h = Hidden { cipher: ChaCha20Poly1305::new(Key::from_slice(&key)), first: prefix::digest(slice(shown, 0, prefix::alone(shown)? as u64)?), own: Vec::new(), regions, list };
         need!(prefix::encrypted(shown) == 1, odd());
-        let own = h.region(n, 0, prefix::LEN as u64, slice(&h.list, HID_HEAD + HID_ONE * n, HID_LAST)?)?.to_vec();
-        need!(prefix::is(&own) && prefix::encrypted(&own) == 0 && prefix::more(&own) == prefix::more(shown), odd());
+        let own = h.region(n, 0, first, slice(&h.list, HID_HEAD + HID_ONE * n, first + HID_TAG)?)?.to_vec();
+        need!(prefix::is(&own) && prefix::encrypted(&own) == 0 && prefix::more(&own) == prefix::more(shown) && (first > prefix::LEN as u64) == (prefix::more(&own) == IDENT_LEN), odd());
         h.own = own;
         Ok(h)
     }
@@ -72,7 +79,7 @@ impl Hidden {
             place.copy_from_slice(&self.region(k as u64, off, len, &msg)?);
         }
         if at == 0 {
-            piece.get_mut(..prefix::LEN).ok_or_else(changed)?.copy_from_slice(&self.own);
+            piece.get_mut(..self.own.len()).ok_or_else(changed)?.copy_from_slice(&self.own);
         }
         Ok(())
     }
@@ -103,7 +110,7 @@ impl<R: Read + Seek> Checked<R> {
                     Some(s) => s.secret()?,
                     None => b.secret(&options.asked())?,
                 };
-                let first = bytes(&mut from, 0, p.last.min((prefix::LEN + STAMP_LEN) as u64))?;
+                let first = bytes(&mut from, 0, p.last.min((prefix::LEN + IDENT_LEN) as u64))?;
                 Some(Hidden::new(list, &secret, &first, p.last)?)
             }
         };

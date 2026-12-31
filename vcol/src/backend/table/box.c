@@ -555,10 +555,40 @@ static int box_list(int fd, uint64_t pos, W5Seg *segs, uint32_t ns, const PtList
     return 0;
 }
 static int append_to(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, const uint32_t *flags, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, const W5State *known, W5Trailer *after, char *err, size_t errlen);
+static int box_append_all(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, const uint32_t *flags, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen);
 int w5box_append_ex(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen) {
     return w5box_append_fl(path, files, row_start, nrows, groups, NULL, n, new_ngroups, rows, expect, gen, err, errlen);
 }
-int w5box_append_fl(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, const uint32_t *flags, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen) {
+static int image_ident(int fd, uint64_t off);                          /* table/join.c, as the next one */
+static int image_move(int from, uint64_t off, uint64_t len, int to, uint64_t at, const VHead *k, uint64_t *nlen, uint32_t *footer_crc);
+/* A finished file that has a uid cannot lie inside of another one as it is: a copy without it, beside path, goes in. *out: its name, NULL: the file goes in as it is */
+static int box_bare(const char *path, const char *file, char **out, char *err, size_t errlen) {
+    int rc = -1; *out = NULL;
+    const int fd = v9_open(file, (O_RDONLY | O_CLOEXEC) | O_BINARY); V9Stat st;
+    if (fd < 0) return box_fail(err, errlen, "%s: %s", file, strerror(errno));
+    const int is = v9_fstat(fd, &st) ? -1 : (uint64_t)st.st_size < HDR_READ ? 0 : image_ident(fd, 0);
+    if (is > 0) {
+        char *at = v9_strdup(path); at[strcspn(at, "\x1f\x1e")] = 0;
+        *out = tmp_name(at, "seg"); free(at);
+        const int to = *out ? v9_open(*out, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0600) : -1; uint64_t len; uint32_t crc;
+        const int no = to < 0 ? -1 : image_move(fd, 0, w5_fec_logical_end_fd(fd, (uint64_t)st.st_size), to, 0, NULL, &len, &crc);
+        const int e = errno; if (to >= 0) v9_close_fd(to);
+        rc = no ? box_fail(err, errlen, "%s: %s", file, no > 0 ? "this file cannot be added as it is" : strerror(e)) : 0;
+        if (no && *out) { if (to >= 0) v9_unlink(*out); free(*out); *out = NULL; }
+    } else rc = is ? box_fail(err, errlen, "%s: %s", file, strerror(errno)) : 0;
+    v9_close_fd(fd);
+    return rc;
+}
+int w5box_append_fl(const char *path, const char *const *from, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, const uint32_t *flags, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen) {
+    char **bare = (char **)box_xcalloc((n + 1ull) * sizeof *bare); const char **files = (const char **)box_xcalloc((n + 1ull) * sizeof *files); int rc = 0;
+    for (uint32_t k = 0; k < n; k++) files[k] = from[k];
+    for (uint32_t k = 0; k < n && !rc; k++) if (w5box_is(from[k]) != 1 && !(rc = box_bare(path, from[k], &bare[k], err, errlen)) && bare[k]) files[k] = bare[k];
+    if (!rc) rc = box_append_all(path, files, row_start, nrows, groups, flags, n, new_ngroups, rows, expect, gen, err, errlen);
+    for (uint32_t k = 0; k < n; k++) if (bare[k]) { v9_unlink(bare[k]); free(bare[k]); }
+    free(bare); free(files);
+    return rc;
+}
+static int box_append_all(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, const uint32_t *flags, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen) {
     const int mark = mark_begin(path);
     if (mark < 0) return box_fail(err, errlen, "%s: %s", path, strerror(errno));
     const int rc = append_to(path, files, row_start, nrows, groups, flags, n, new_ngroups, rows, expect, gen, NULL, NULL, err, errlen);

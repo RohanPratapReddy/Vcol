@@ -75,7 +75,7 @@ static int hdr_id_put(const char *path, const uint8_t id[VCOL_PART_ID_LEN], char
     const int fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
     if (fd < 0) return VU_SYS(path);
     const int is = hdr_get(fd, h);
-    int rc = is < 0 ? VU_SYS(path) : is && vcol_hdr_more(h) ? VU_OK : vu_fail(err, errlen, VU_E_CORRUPT, "%s: no version file", path);
+    int rc = is < 0 ? VU_SYS(path) : is && vcol_hdr_stamped(h) ? VU_OK : vu_fail(err, errlen, VU_E_CORRUPT, "%s: no version file", path);
     if (!rc) { memcpy(h + VCOL_OFF_PART_ID, id, VCOL_PART_ID_LEN); rc = prm_store(path, fd, h, 1, err, errlen); }
     v9_close_fd(fd);
     return rc;

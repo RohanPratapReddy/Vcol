@@ -1410,7 +1410,10 @@ def parted_versions(v):
     diffs = 0
     for n in (1, 2, 3, 4):
         v("ver", "b.vcol", "export", "@%d" % n, "e%d.vcol" % n)
-        assert open(v.path("e%d.vcol" % n), "rb").read(256)[50] & 0x38 == 0x28
+        head = open(v.path("e%d.vcol" % n), "rb").read(384)
+        assert head[50] & 0x38 == 0x28
+        if n == 4:
+            assert head[51] & 32 and any(head[256:320]) and not any(head[320:384])  # made again out of changes: a new file with an identity
         v("archive", "e%d.vcol" % n, "test")
         diffs += open(v.path("b.versions/%d.vcol" % n), "rb").read(256)[51] & 8 != 0
     assert diffs, "none of them was stored as a difference"

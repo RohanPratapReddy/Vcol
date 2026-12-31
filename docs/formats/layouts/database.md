@@ -18,7 +18,7 @@ A table is found from the end of the file:
 
 ## Structure
 
-The file begins with the prefix of [Header](header.md#header) (bit 5 of byte 50, bit 1 of byte 51), 256 bytes, or 320 with salt and id; its digest covers only these. The first block may begin there.
+The file begins with the prefix of [Header](header.md#header) (bit 5 of byte 50, bit 1 of byte 51), 256 bytes, 320 with salt and id, or 384 with an identity; its digest covers only these. The first block may begin there.
 
 ```
 trailer (72) -> file root -> database pages -> database root -> table pages -> head of a table (JSON, vcol.db block)

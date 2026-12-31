@@ -8,6 +8,8 @@ pub const FIXED_HEADER_LEN: u64 = 200;
 pub const MIN_HLEN: u64 = 480;
 /// A partition file and a version have a salt and an id behind the first 256 bytes, 32 bytes each.
 pub const STAMP_LEN: usize = 64;
+/// A file with an identity has 128 bytes there: its uid (64), then zeros.
+pub const IDENT_LEN: usize = 128;
 pub const FOOTER_LEN: u64 = 72;
 pub const FOOTER_TAIL: &[u8; 8] = b"FLCVFCLV";
 pub const CONTAINER_TAIL: &[u8; 8] = b"TRLCVCLV";

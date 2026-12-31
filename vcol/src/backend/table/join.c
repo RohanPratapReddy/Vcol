@@ -94,6 +94,50 @@ static int join_copy(int from, uint64_t off, uint64_t n, int to, uint64_t at) {
     free(b);
     return rc;
 }
+/* Image of len bytes at off in `from`, to `at` in `to`, as the start of a file with the identity k, or as an image inside of a file (k NULL). Only its first bytes, the places in its master table and both
+ * footers are written anew; the data go word for word. *nlen: its length there, footer_crc: that of its new footer. 0, 1: nothing done, it has another form than what is written today, -1: errno */
+static int image_move(int from, uint64_t off, uint64_t len, int to, uint64_t at, const VHead *k, uint64_t *nlen, uint32_t *footer_crc) {
+    uint8_t h[HDR_READ], ft[FOOT];
+    if (len < VCOL_HDR_LEAST + 2 * FOOT || len < HDR_READ) return 1;
+    if (fec_read_all(from, h, sizeof h, off) || fec_read_all(from, ft, FOOT, off + len - FOOT)) return -1;
+    if (!vcol_hdr_prefix_ok(h) || vcol_hdr_stamped(h) || hdr_short(h) || memcmp(ft, "VCLF\6\0", 6) || fec_r64(ft + 8) != len) return 1;
+    const uint32_t a = vcol_hdr_at(h), b = k ? VCOL_HDR_BLOCK : VCOL_HDR_PREFIX_LEN;
+    const uint64_t hlen = fec_r64(ft + 16), mo = fec_r64(ft + 32), mlen = fec_r64(ft + 48), more = (uint64_t)b - a;      /* modulo 2^64: it may become shorter */
+    if (hlen != hdr_span(h) || hlen > len || mo > len - FOOT || mlen != len - FOOT - mo || mlen < 40 || mlen > 1u << 30 || mo < hlen + FOOT) return 1;
+    uint8_t *m = (uint8_t *)edit_xmalloc((size_t)mlen), *n = (uint8_t *)edit_xcalloc((size_t)(hlen + VCOL_IDENT_LEN)), *p = NULL;
+    int rc = -1;
+    if (fec_read_all(from, m, mlen, off + mo) || fec_read_all(from, n + b, hlen - a, off + a)) goto out;
+    const uint64_t np = fec_r32(m + 4), nm = fec_r32(m + 8), pa = fec_r64(m + 16), pn = fec_r64(m + 24);
+    if (memcmp(m, "MST5", 4) || nm > 65536 || np > mlen / 80 || 36 + 80 * np + 64 * nm > mlen || pa > mo || pn != mo - pa) { rc = 1; goto out; }
+    p = (uint8_t *)edit_xmalloc((size_t)pn + 1);
+    if (fec_read_all(from, p, pn, off + pa)) goto out;
+    hdr_p64(m + 16, pa + more);
+    for (uint64_t q = 0; q < np; q++) hdr_p64(m + 32 + 80 * q, fec_r64(m + 32 + 80 * q) + more);
+    for (uint64_t q = 0; q < nm; q++) hdr_p64(m + 32 + 80 * np + 64 * q, fec_r64(m + 32 + 80 * np + 64 * q) + more);
+    uint8_t master[32], data[32];
+    v9_sha256(m, mlen, master); dig_data(p, pn, master, data);
+    hdr_p64(ft + 8, len + more); hdr_p64(ft + 16, hlen + more); hdr_p64(ft + 24, fec_r64(ft + 24) + more); hdr_p64(ft + 32, mo + more); hdr_p64(ft + 40, mo + more);
+    fec_w32(ft + 56, box_crc(m, mlen)); fec_w32(ft + 60, box_crc(ft, 60));
+    memcpy(n, h, VCOL_HDR_PREFIX_LEN);
+    n[VCOL_OFF_STATE] = (uint8_t)(n[VCOL_OFF_STATE] & ~VCOL_S_IDENT);
+    if (k) { n[VCOL_OFF_STATE] |= VCOL_S_IDENT; memcpy(n + VCOL_OFF_UID, k->uid, VCOL_UID_LEN); }
+    hdr_p64(n + b + VCOL_B_HLEN, hlen + more); hdr_p64(n + b + VCOL_B_LEN, len + more); memcpy(n + b + VCOL_B_DATA_SHA, data, 32);
+    hdr_p64(n + b + 120, hlen + more); memcpy(n + b + 168, master, 32);      /* the fixed body says both again */
+    if (!hdr_grows(n)) { memcpy(n + VCOL_OFF_DATA_SHA, data, 32); hdr_size_put(n, len + more); }
+    if (hdr_uid_make(n, hlen + more)) { errno = EIO; goto out; }
+    hdr_digest(n, hlen + more, n + VCOL_OFF_HDR_SHA);
+    if (wall(to, n, hlen + more, at) || wall(to, ft, FOOT, at + hlen + more) || join_copy(from, off + hlen + FOOT, mo - hlen - FOOT, to, at + hlen + more + FOOT) || wall(to, m, mlen, at + mo + more) || wall(to, ft, FOOT, at + mo + more + mlen)) goto out;
+    *nlen = len + more; *footer_crc = box_crc(ft, FOOT);
+    rc = 0;
+out:;
+    const int e = errno; free(m); free(n); free(p); errno = e;
+    return rc;
+}
+/* 1: the image at off is the start of a file with an identity, 0: it is not, -1: errno */
+static int image_ident(int fd, uint64_t off) {
+    uint8_t h[56];
+    return off ? 0 : fec_read_all(fd, h, sizeof h, off) ? -1 : vcol_hdr_prefix_ok(h) && vcol_hdr_ident(h);
+}
 /* a plain file with these segments: the first generation after its first segment. gone: what the new images replace; at: where in the list they stand */
 static int join_file(const char *path, const W5Trailer *t, const uint8_t *gone, const uint32_t *at, const Files *f, uint8_t pct, char *err, size_t errlen) {
     static const uint8_t zero[8] = {0};

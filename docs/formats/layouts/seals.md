@@ -173,18 +173,18 @@ Whoever opens a slot with a private key MUST be named in the attribute `to`; els
 
 | offset | size | field |
 |---|---|---|
-| 0 | 4+2+2 | `HID5`; version 1; 0 |
+| 0 | 4+2+2 | `HID5`; version 1, or 2 when the file has an identity; 0 |
 | 8 | 4+4+8 | number of regions; 0; 0 |
 | 24 | 32 | salt, new with every writing |
 | 56 | 32 each | offset u64, length u64, tag (16) |
 
     key   = HKDF-SHA256(S, salt, "vcol-seal-v1 structure")          ChaCha20-Poly1305
     nonce = number of the region u64, 4 zero bytes
-    extra = number u64, offset u64, length u64 of the region | SHA-256 of the header as the prefix has it, which covers 0 .. 256 or 320
+    extra = number u64, offset u64, length u64 of the region | SHA-256 of the header as the prefix has it, which covers 0 .. 256, 320 or 384
 
-Behind the list stand 272 bytes, encrypted as one more region: bytes 0 .. 256 of the prefix as they were, and the tag. Regions rise, do not overlap, begin at 256 or later (320 with salt and id), and each lies inside one piece of 1 MiB; a longer stretch is cut there. They keep their places and lengths. A reader compares the piece first and decrypts after that, in memory only.
+Behind the list stand 272 bytes, encrypted as one more region: bytes 0 .. 256 of the prefix as they were, and the tag. Version 2: 400 bytes, for bytes 0 .. 384; outside stands another uid, because the first hash says something about the content. Regions rise, do not overlap, begin at 256 or later (320 with salt and id, 384 with an identity), and each lies inside one piece of 1 MiB; a longer stretch is cut there. They keep their places and lengths. A reader compares the piece first and decrypts after that, in memory only.
 
-Hidden are header (from byte 256; with salt and id from 320), metadata, tables of the partitions, models, programs, footers, and in containers and databases every list, page and head. The chunks are **not** encrypted: raw text in them can be read.
+Hidden are header (from byte 256; with salt and id from 320, with an identity from 384), metadata, tables of the partitions, models, programs, footers, and in containers and databases every list, page and head. The chunks are **not** encrypted: raw text in them can be read.
 
 ### Encrypted files, version 2
 

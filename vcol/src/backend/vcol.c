@@ -63,6 +63,7 @@
 #include "codec/jpeg.c"
 #include "codec/text.c"
 #include "codec/card.h"
+#include "utils/os/uid.h"
 #include "codec/header.c"                          /* the first 256 bytes of a file */
 #include "codec/program.c"
 #include "codec/card.c"                              /* the last steps of a chunk on a graphics card */
@@ -97,6 +98,7 @@ static int nested_right(const uint8_t *p, uint64_t n, char *err, size_t errlen);
 #include "utils/package/package.h"
 #include "utils/nested/nested.h"
 #include "utils/os/os.c"
+#include "utils/os/uid.c"                            /* a uid for every new file: its first hash and a counter */
 #include "table/box.c"
 #include "table/edit.c"
 #include "table/versioning.c"

@@ -1831,6 +1831,12 @@ static int vt_put_file(VTx *x, VrDb *d, VrTab *t, const char *file, W5Seg s, int
     if (map_file(file, &m, err, errlen)) return VU_E_IO;
     uint64_t len = w5_content_end_buf(m.p, m.n);
     int rc = VU_OK;
+    if (len > HDR_READ && vcol_hdr_prefix_ok(m.p) && vcol_hdr_ident(m.p)) {      /* a whole file: its uid stays outside */
+        char *bare = NULL; unmap(&m);
+        rc = box_bare(x->file, file, &bare, err, errlen) || !bare ? VU_E_IO : vt_put_file(x, d, t, bare, s, wal, err, errlen);
+        if (bare) v9_unlink(bare);
+        free(bare); return rc;
+    }
     if (len < VCOL_HDR_LEAST + FOOT || !vcol_hdr_prefix_ok(m.p)) rc = VR_BAD("%s: this is no image", file);
     else if (hdr_grow(x->r->fd, m.p + VCOL_OFF_TYPES) < 0) rc = VU_SYS(x->file);      /* a new type in the file is said first: until the image counts, it is one too many, which is allowed */
     else {
@@ -1886,7 +1892,7 @@ static int vt_replace(const char *path, const char *tmp, char *err, size_t errle
     VTx *x = vt_tx;
     box_Map m;
     int rc = map_file(tmp, &m, err, errlen), mapped = !rc;
-    if (!rc && m.n < VCOL_HDR_LEAST) rc = VR_BAD("%s: this is no image", tmp);
+    if (!rc && (m.n < VCOL_HDR_LEAST || (vcol_hdr_prefix_ok(m.p) && vcol_hdr_ident(m.p)))) rc = VR_BAD("%s: this is no image", tmp);
     if (!rc && hdr_grow(x->r->fd, m.p + VCOL_OFF_TYPES) < 0) rc = VU_SYS(x->file);
     if (!rc) rc = vt_ready(x, err, errlen);
     if (!rc) {
@@ -3377,9 +3383,15 @@ static int vr_mend(const char *path, int fix, char *err, size_t errlen) {
     if (vcol_hdr_magic_ok(h)) k.may = h[VCOL_OFF_MAY];
     if (vcol_hdr_prefix_ok(h)) {
         if (hdr_enc(h)) goto out;
-        k.flags = h[VCOL_OFF_FLAGS]; k.state = h[VCOL_OFF_STATE]; k.stamped = vcol_hdr_more(h) != 0;
+        k.flags = h[VCOL_OFF_FLAGS]; k.state = h[VCOL_OFF_STATE]; k.stamped = vcol_hdr_stamped(h); k.ident = vcol_hdr_ident(h);
         memcpy(types, h + VCOL_OFF_TYPES, VCOL_TYPES_LEN);
-    } else k.stamped = hdr_id_ok(h + VCOL_OFF_PART_ID, VCOL_KIND_DB);
+    } else {
+        k.stamped = hdr_id_ok(h + VCOL_OFF_PART_ID, VCOL_KIND_DB);
+        uint8_t uid = 0, rest = 0;                                   /* without an identity a block or an image begins at 256 */
+        for (int q = 0; q < VCOL_UID_LEN; q++) { uid |= h[VCOL_OFF_UID + q]; rest |= h[VCOL_OFF_PLACE + q]; }
+        k.ident = !k.stamped && uid && !rest && !vcol_hdr_magic_ok(h + VCOL_OFF_UID);
+    }
+    if (k.ident) { memcpy(k.uid, h + VCOL_OFF_UID, VCOL_UID_LEN); if (hdr_ident_wrong(h) && vcol_hdr_prefix_ok(h)) goto out; }
     if (k.stamped) {
         if (!hdr_id_ok(h + VCOL_OFF_PART_ID, VCOL_KIND_DB) || !((k.flags & VCOL_F_PARTITION) || (k.state & VCOL_S_VERSION))) goto out;      /* a partition file or a version: nobody can say which */
         memcpy(k.stamp, h + VCOL_OFF_SALT, VCOL_STAMP_LEN);
@@ -3571,12 +3583,13 @@ static void vd_hex(const uint8_t *p, char out[33]) { for (int k = 0; k < 16; k++
 /* ---- a new file, and one made of another */
 /* the first bytes of a database file: it always grows, so nothing in them depends on its end. -> 0, -1: errno */
 static int vd_head(int fd, const VHead *k, const uint8_t types[VCOL_TYPES_LEN]) {
-    uint8_t h[VCOL_HDR_FIRST];
+    uint8_t h[VCOL_HDR_BLOCK];
     VHead db = *k;
     db.flags |= VCOL_F_DB;
     const uint32_t at = hdr_new(h, &db);
     h[VCOL_OFF_STATE] |= VCOL_S_GROWS;
     if (!k->history) memcpy(h + VCOL_OFF_TYPES, types, VCOL_TYPES_LEN);      /* that place means something else in a history */
+    if (hdr_uid_make(h, at)) { errno = EIO; return -1; }
     hdr_digest(h, at, h + VCOL_OFF_HDR_SHA);
     return wall(fd, h, at, 0);
 }
@@ -3585,6 +3598,16 @@ static int vd_types(int fd, uint64_t at, uint8_t bits[VCOL_TYPES_LEN]) {
     uint8_t t[VCOL_TYPES_LEN];
     if (fec_read_all(fd, t, sizeof t, at + VCOL_OFF_TYPES)) return -1;
     for (int k = 0; k < VCOL_TYPES_LEN; k++) bits[k] |= t[k];
+    return 0;
+}
+/* a segment to the end of a database file. The image with the uid of a plain file loses it: in here it is one of many */
+static int vt_copy_in(int from, W5Seg *s, int to, uint64_t *pos) {
+    const int is = image_ident(from, s->off);
+    if (is <= 0) return is ? -1 : vt_copy(from, s->off, s->len, to, pos, &s->off);
+    const uint64_t at = (*pos + 7) & ~7ull; uint64_t len = 0; uint32_t crc = 0;
+    const int rc = image_move(from, s->off, s->len, to, at, NULL, &len, &crc);
+    if (rc) { if (rc > 0) errno = EINVAL; return -1; }
+    s->off = at; s->len = len; s->footer_crc = crc; *pos = at + len;
     return 0;
 }
 /* the whole registry with all live segments into fd, one table after another. only: this database alone */
@@ -3610,7 +3633,7 @@ static int vr_rebuild(VReg *r, VrDb *only, int fd, uint64_t *pos, uint8_t types[
         for (uint32_t q = 0; q < d->nt; q++) {
             VrTab *t = &d->t[q];
             t->page = q / VR_PAGE; t->dirty = t->head_new = 1; t->nlist = 0;
-            for (uint32_t z = 0; z < t->nseg; z++) { const int from = t->seg[z].reserved ? r->walfd : r->fd; if (vd_types(from, t->seg[z].off, types) || vt_copy(from, t->seg[z].off, t->seg[z].len, fd, pos, &t->seg[z].off)) { rc = VU_SYS("copy"); v9_part_end(&tell); return rc; } t->seg[z].reserved = 0; v9_part_add(&tell, t->seg[z].len); memset(&t->seg[z].page, 0, sizeof t->seg[z].page); }
+            for (uint32_t z = 0; z < t->nseg; z++) { const int from = t->seg[z].reserved ? r->walfd : r->fd; if (vd_types(from, t->seg[z].off, types) || (t->live -= t->seg[z].len, vt_copy_in(from, &t->seg[z], fd, pos)) || (t->live += t->seg[z].len, 0)) { rc = VU_SYS("copy"); v9_part_end(&tell); return rc; } t->seg[z].reserved = 0; v9_part_add(&tell, t->seg[z].len); memset(&t->seg[z].page, 0, sizeof t->seg[z].page); }
         }
     }
     v9_part_end(&tell); r->ngone = 0; r->salt = 0;
@@ -3621,14 +3644,16 @@ static int vr_rebuild(VReg *r, VrDb *only, int fd, uint64_t *pos, uint8_t types[
 static int vr_build(VReg *r, VrDb *only, const char *tmp, char *err, size_t errlen) {
     VHead k = hdr_plain, was;
     uint8_t types[VCOL_TYPES_LEN] = {0};
+    k.ident = 1;
     if (r->own) k = *r->own;
     else if (r->fd >= 0) {
         const int is = hdr_head_fd(r->fd, &was);
         if (is <= 0) return is ? VU_SYS(tmp) : VR_BAD("%s: the file it is made of has a bad header", tmp);
-        if (!r->other) { k = was; k.flags &= VCOL_F_PARTITION | VCOL_F_ARCHIVE | VCOL_F_FS; }
+        if (!r->other) { k = was; k.flags &= VCOL_F_PARTITION | VCOL_F_ARCHIVE | VCOL_F_FS; if (!k.stamped && !k.history) k.ident = 1; }
         else if (!only) k.flags = was.flags & (VCOL_F_ARCHIVE | VCOL_F_FS);
     }
-    uint64_t pos = k.flags & VCOL_F_PARTITION || k.state & VCOL_S_VERSION ? VCOL_HDR_FIRST : VCOL_HDR_PREFIX_LEN;
+    uint8_t first[VCOL_HDR_BLOCK];
+    uint64_t pos = hdr_new(first, &k);
     int fd = v9_open(tmp, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
     if (fd < 0) return VU_SYS(tmp);
     int rc = r->ndb ? vr_rebuild(r, only, fd, &pos, types, err, errlen) : VU_OK;
@@ -4626,24 +4651,27 @@ int64_t vdb_rows(Vdb *d, const char *table, char *err, size_t errlen) {
     }
 }
 
-/* a table as a plain file: its images word for word */
-static int vd_plain(const VReg *r, VrTab *t, const char *dst, char *err, size_t errlen) {
+/* a table as a plain file: its images word for word. whole: a file that stays, with a uid; else one that is only on its way */
+static int vd_plain(const VReg *r, VrTab *t, const char *dst, int whole, char *err, size_t errlen) {
     int rc = vr_segs(r, t, err, errlen);
     if (rc) return rc;
     if (!t->nseg) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "table '%s' has no rows: a plain file needs one", t->name);
     Files f = {0};
+    uint64_t first = 0;
     uint32_t base = 0;
     while (base < t->nseg && (t->seg[base].flags || t->seg[base].group || t->seg[base].row_start)) base++;
     if (base == t->nseg) return VR_BAD("table '%s' has no first segment", t->name);
     for (uint32_t k = 0; k < t->nseg && !rc; k++) {
         const W5Seg *s = &t->seg[k];
         const char *to = k == base ? dst : files_new(&f, dst, "piece", s->flags, s->group, s->row_start, s->nrows);
-        uint64_t pos = 0, off;
+        uint64_t pos = 0, off, now = 0; uint32_t crc;
         int fd = to ? v9_open(to, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644) : -1;
-        if (fd < 0 || vt_copy(s->reserved ? r->walfd : r->fd, s->off, s->len, fd, &pos, &off) || (k == base && (hdr_fit(fd) || v9_fsync(fd)))) rc = VU_SYS(dst);      /* in the database nobody looks at the size in its prefix; a file of its own needs the right one */
+        const int moved = fd < 0 ? -1 : whole && k == base ? image_move(s->reserved ? r->walfd : r->fd, s->off, s->len, fd, 0, &hdr_whole, &now, &crc) : 1;      /* 1: an older form, which stays as it is */
+        if (k == base) first = moved ? s->len : now;
+        if (moved < 0 || (moved && vt_copy(s->reserved ? r->walfd : r->fd, s->off, s->len, fd, &pos, &off)) || (k == base && (hdr_fit(fd) || v9_fsync(fd)))) rc = VU_SYS(dst);      /* in the database nobody looks at the size in its prefix; a file of its own needs the right one */
         if (fd >= 0) v9_close_fd(fd);
     }
-    if (!rc && f.n && w5box_append_fl(dst, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, t->ngroups, t->rows, t->seg[base].len, NULL, err, errlen)) rc = vu_classify(0, err);
+    if (!rc && f.n && w5box_append_fl(dst, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, t->ngroups, t->rows, first, NULL, err, errlen)) rc = vu_classify(0, err);
     files_free(&f);
     return rc;
 }
@@ -4658,7 +4686,7 @@ static int vdb_to_plain_go(Vdb *d, const char *table, const char *path, char *er
     int rc = r ? vd_tab(d, r, table, &b, &t, err, errlen) : vu_classify(0, err);
     if (!rc && vt_has_parts(b, t)) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "table '%s' is partitioned: write its partitions out one by one", table);
     if (!rc && !(rc = vu_stage_open(path, &g, err, errlen))) {
-        rc = vd_plain(r, t, g.tmp, err, errlen);
+        rc = vd_plain(r, t, g.tmp, 1, err, errlen);
         if (rc) vu_stage_abort(&g); else rc = vu_stage_commit(&g, VU_CREATE, NULL, err, errlen);
     }
     vr_free(r);
@@ -4710,7 +4738,7 @@ W5Many *vdb_table(Vdb *d, const char *table, char *err, size_t errlen) {
             if (!m) {
                 d->tmp = (char **)conv_xrealloc(d->tmp, ((size_t)d->ntmp + 1) * sizeof *d->tmp);
                 d->tmp[d->ntmp++] = tmp;
-                if (there) rc = vd_plain(r, t, tmp, err, errlen);
+                if (there) rc = vd_plain(r, t, tmp, 0, err, errlen);
                 d->mine = (VMine *)conv_xrealloc(d->mine, ((size_t)d->nmine + 1) * sizeof *d->mine);
                 m = &d->mine[d->nmine++];
                 *m = (VMine){v9_strdup(d->use), v9_strdup(table), tmp, 0, there};

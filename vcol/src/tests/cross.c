@@ -163,7 +163,7 @@ static int every_byte(const char *path, const char *tmp) {
         V5File *f = v5_open(tmp, 0, 0, 2 | V5_KNOWS, e1, sizeof e1); V5cFile *g = v5c_open(tmp, 0, 0, 2 | V5C_KNOWS, e2, sizeof e2);
         int a = f && !v5_verify(f, e1, sizeof e1), c = g && !v5c_verify(g, e2, sizeof e2);
         v5_close(f); if (g) v5c_close(g);
-        int may = (uint64_t)i >= image || (vcol_hdr_more(b) && i >= 256 && i < 288);
+        int may = (uint64_t)i >= image || (vcol_hdr_stamped(b) && i >= 256 && i < 288);
         if (a != c || (a && !may)) { if (bad++ < 5) printf("%s: byte %ld changed: main %s, checker %s\n", path, i, a ? "accepts" : e1, c ? "accepts" : e2); }
         passed += a;
         b[i] = was;

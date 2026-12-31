@@ -206,7 +206,7 @@ static int hst_shut(Hst *h, int rc) { char e[300]; if (h->d) { if (h->d->in) vdb
 static uint64_t hst_gen(const char *hist) { char e[8]; VReg *r = vr_look(hist, e, sizeof e); const uint64_t g = r ? r->gen : 0; vr_free(r); return g; }
 static int hst_make(const char *path, const char *hist, uint64_t most, char *err, size_t errlen) {
     char *tmp = tmp_name(hist, "stage"); if (!tmp) return vu_fail(err, errlen, VU_E_IO, "no random bytes");
-    Hst h; memset(&h, 0, sizeof h); int rc = vdb_init(tmp, "main", err, errlen);
+    Hst h; memset(&h, 0, sizeof h); int rc = vdb_init_go(tmp, "main", &hdr_plain, err, errlen);      /* without an identity: its layout is one of its own */
     if (!rc) {
         uint8_t b[HDR_READ]; char e[300]; const int fd = v9_open(tmp, (O_RDWR | O_CLOEXEC) | O_BINARY);
         if (fd < 0 || hdr_get(fd, b) <= 0) rc = VU_SYS(tmp);

@@ -2907,7 +2907,7 @@ static int vak_make(const char *tmp, const char *dir, Vac *src, const VacPack *o
     int dropped = 0;
     memset(&j, 0, sizeof j); memset(&dopt, 0, sizeof dopt);
     dopt.idle_ms = UINT32_MAX;
-    const VHead what = {.flags = VCOL_F_ARCHIVE, .may = VCOL_MAY_ALL};
+    const VHead what = {.flags = VCOL_F_ARCHIVE, .may = VCOL_MAY_ALL, .ident = 1};
     int rc = vdb_init_head(tmp, VAX_DB, &what, err, errlen);
     if (!rc) rc = vdb_open(tmp, &dopt, &d, err, errlen);
     if (!rc) rc = vax_init(d, err, errlen);

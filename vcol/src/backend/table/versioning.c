@@ -1979,6 +1979,7 @@ static int fold_go(const char *path, W5Many **sp, const W5Write *given, uint64_t
     if (w5_name_from && tail) { edit_fail(err, errlen, "a table with versions or scopes keeps the names of its columns: drop them first"); goto out; }
     if (!scopes) sc.n = 0;                                           /* "{}" is not worth an image */
     if (!deep && (rc = parts_fold(path, sp, given, first, tail, &sc, &head, pct, err, errlen)) != 1) goto out;      /* only the pieces that have old values */
+    if (!vt_is(path) && !stamped) head.ident = 1;                    /* a file from before there were uids gets one when all of it is written anew */
     rc = -1;
     if (all_specs(s, &cols, &n, &keep, err, errlen) || edit_gather(s, &k, err, errlen)) goto out;
     for (uint32_t i = 0; w5_name_from && i < n; i++) if (cols[i].name_len == strlen(w5_name_from) && !memcmp(cols[i].name, w5_name_from, cols[i].name_len)) { cols[i].name = (const uint8_t *)w5_name_to; cols[i].name_len = (uint32_t)strlen(w5_name_to); break; }
