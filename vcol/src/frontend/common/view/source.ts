@@ -73,7 +73,8 @@ export class Source {
   readonly now = input(-1);
   readonly changed = input<ReadonlySet<number>>(new Set<number>());
   readonly marks = input<ReadonlySet<number>>(new Set<number>());
-  readonly change = output<{ readonly at: number; readonly n: number; readonly text: string; readonly now: string }>();
+  /** Not called `change`: the field inside sends an event of that name, too, when it is left. */
+  readonly edited = output<{ readonly at: number; readonly n: number; readonly text: string; readonly now: string }>();
   readonly undo = output<boolean>();
   /** [line, column] of the cursor, both as they are shown. */
   readonly place = output<readonly [number, number]>();
@@ -144,7 +145,7 @@ export class Source {
     const d = difference(this.last, a.value);
     if (!d) return;
     this.last = a.value;
-    this.change.emit({ ...d, now: a.value });
+    this.edited.emit({ ...d, now: a.value });
     this.moved(a);
   }
   protected moved(a: HTMLTextAreaElement): void {

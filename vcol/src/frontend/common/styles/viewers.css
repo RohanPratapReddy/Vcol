@@ -12,7 +12,7 @@
 .source.wraps .source-in { width: 100%; }
 .source-lines, .source textarea { grid-area: 1 / 1; min-width: 0; font: 600 12.5px/22px var(--mono); font-variant-ligatures: none; tab-size: 4; }
 .source.sans .source-lines, .source.sans textarea { font: 500 13px/24px var(--sans); }
-.source textarea { overflow: hidden; margin: 0; padding: 0 12px 0 56px; border: 0; background: none; color: transparent; caret-color: var(--ink); outline: none; resize: none; white-space: pre; }
+.source textarea { position: relative; z-index: 1; overflow: hidden; margin: 0; padding: 0 12px 0 56px; border: 0; background: none; color: transparent; caret-color: var(--ink); outline: none; resize: none; white-space: pre; }
 .source.wraps textarea { white-space: pre-wrap; overflow-wrap: anywhere; }
 .source textarea::selection { background: color-mix(in srgb, var(--blu) 28%, transparent); }
 .source-line { position: relative; min-height: 22px; padding: 0 12px 0 56px; content-visibility: auto; contain-intrinsic-height: auto 22px; white-space: pre; }
@@ -71,11 +71,11 @@
 .bytes .lead { background: var(--ambbg); }
 .bytes .cur { box-shadow: inset 0 -2.5px var(--blu); }
 .numbers { width: 100%; border-collapse: collapse; }
-.numbers th { padding: 3px 14px; background: var(--bar); font-weight: 600; text-align: right; }
+.numbers th { padding: 3px 10px; background: var(--bar); font-weight: 600; text-align: right; }
 .numbers th.small { padding-top: 0; font-weight: 500; }
 .numbers td { height: 30px; padding: 0 4px; border-bottom: 1px solid var(--line); text-align: right; }
 .numbers td:first-child { padding-left: 14px; font-weight: 600; text-align: left; }
-.numbers td > button { padding: 4px 10px; border-radius: 4px; color: var(--num); font: 600 11.5px/16px var(--mono); }
+.numbers td > button { padding: 4px 6px; border-radius: 4px; color: var(--num); font: 600 11.5px/16px var(--mono); }
 .numbers td > button:hover, .numbers td > .on { background: var(--cho); }
 .numbers .cutline { border-right: 1px solid var(--line); }
 .bits { display: grid; grid-template-columns: repeat(8, 1fr); gap: 4px; margin-bottom: 8px; }
@@ -93,7 +93,7 @@
 .thumbs .leaf { display: block; overflow: hidden; width: 60px; min-height: 80px; border: 1px solid var(--field); background: #fff; }
 .thumbs [aria-current='true'] .leaf { outline: 2px solid var(--blu); }
 .sheets { flex: 1; min-width: 0; padding: 12px; }
-.paper { position: relative; margin: 0 auto 14px; border: 1px solid var(--field); background: #fff; color: #1f2328; }
+.paper { position: relative; display: block; margin: 0 auto 14px; border: 1px solid var(--field); background: #fff; color: #1f2328; }
 .paper svg { display: block; width: 100%; height: 100%; }
 .paper .words { position: absolute; inset: 0; overflow: hidden; }
 .paper .words > span { position: absolute; color: transparent; white-space: pre; transform-origin: 0 100%; user-select: text; }
@@ -164,3 +164,7 @@
 .chip { display: inline-flex; flex: none; align-items: center; gap: 4px; height: 22px; margin-right: 8px; padding: 0 9px 0 6px; border: 1px solid var(--line); border-radius: 5px; background: var(--bar); font-size: 12px; font-weight: 600; }
 .bubble { margin-bottom: 10px; padding: 11px 16px 13px; border: 1px solid var(--line); border-radius: 8px; }
 .bubble > p { margin: 4px 0 0 22px; line-height: 20px; white-space: pre-wrap; }
+.tight .kv > dt, .tight .kv > dd, .tight.kv > dt, .tight.kv > dd { height: 22px; padding-left: 0; font-size: 12.5px; }
+.tight .kv > dd, .tight.kv > dd { padding-left: 8px; }
+.numbers td { white-space: nowrap; }
+.view-bar > span { white-space: nowrap; }

@@ -48,7 +48,7 @@ import { Viewed } from './viewed';
           @if (m().made().at(-1); as c) {
             <button type="button" class="box now" [style]="'display: block; width: 100%; text-align: left'" (click)="m().go(c.at)">
               <div class="mono">{{ ad(c.at) }}</div>
-              <div class="mono">{{ sp(c.was) || 'nothing' }} <span class="mut">becomes</span> <span class="amb">{{ sp(c.now) || 'nothing' }}</span></div>
+              <div class="mono">{{ sp(c.was) || 'nothing' }} <span class="mut">becomes</span>&ngsp;<span class="amb">{{ sp(c.now) || 'nothing' }}</span></div>
             </button>
             <button type="button" class="link" (click)="back()">Take it back</button>
           } @else {
@@ -106,9 +106,9 @@ import { Viewed } from './viewed';
               }
             </div>
           </section>
-          <section class="part"><h3>Characters</h3><v-kv [of]="signs()" /></section>
-          <section class="part"><h3>Numbers with a point</h3><v-kv [of]="points()" /></section>
-          <section class="part"><h3>Times, all in UTC</h3><v-kv [of]="when()" /></section>
+          <section class="part"><h3>Characters</h3><v-kv class="tight" [of]="signs()" /></section>
+          <section class="part"><h3>Numbers with a point</h3><v-kv class="tight" [of]="points()" /></section>
+          <section class="part"><h3>Times, all in UTC</h3><v-kv class="tight" [of]="when()" /></section>
         }
         <section class="part">
           <h3>The chosen number as an address</h3>
@@ -159,7 +159,7 @@ export class HexSide {
   });
   protected readonly when = computed(() => {
     const names: Readonly<Record<string, string>> = { unix32: 'Unix, seconds', unix64: 'Unix, 64 bits, s', unixms: 'Unix, 64 bits, ms', filetime: 'Windows, FILETIME', ole: 'Office, days', dos: 'DOS, no zone' };
-    return (this.m().seen()?.times ?? []).filter((t) => t.type in names).map((t) => [names[t.type]!, (this.m().big() ? t.be : t.le) ?? 'out of range'] as const);
+    return (this.m().seen()?.times ?? []).filter((t) => t.type in names).map((t) => [names[t.type]!, ((this.m().big() ? t.be : t.le) ?? 'out of range').replace(/^ERR: /, '').replace(/^([\d-]+ \d\d:\d\d:\d\d).*$/, '$1')] as const);
   });
   /** Where the chosen number leads, counted from the place in the field. */
   protected readonly to = computed(() => {

@@ -29,7 +29,7 @@ function flat(items: readonly MenuItem[]): Found[] {
       }
     </div>
     @if (shell.joined(); as j) {
-      <button type="button" class="search all" (click)="j.find()"><v-icon name="search" /><span>Find anything, in all files</span><span class="end small">Alt K</span></button>
+      <button type="button" class="search all" aria-label="Find anything, in all files" (click)="j.find()"><v-icon name="search" /><span>Find anything, in all files</span><span class="end small">Alt K</span></button>
     }
     <div class="search" role="search" [hidden]="!!shell.joined()">
       <v-icon name="search" />

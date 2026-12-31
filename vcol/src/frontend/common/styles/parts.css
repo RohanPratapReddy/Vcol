@@ -8,10 +8,11 @@
 .block { margin-bottom: 28px; }
 .block > h2 { margin-bottom: 10px; }
 .line { display: flex; align-items: center; gap: 12px; }
+.line > v-tick > .tick { min-height: 20px; }
 .line + .line { margin-top: 10px; }
 .gap { margin-top: 14px; }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
-.three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; }
+.three { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; }
 .foot { display: flex; flex: none; align-items: center; gap: 10px; height: 48px; padding: 0 16px; border-top: 1px solid var(--line); background: var(--bar); }
 .foot > .said { flex: 1; min-width: 0; overflow: hidden; color: var(--mut); text-overflow: ellipsis; white-space: nowrap; }
 .box { border: 1px solid var(--line); border-radius: 8px; background: var(--surf); }
@@ -22,6 +23,8 @@
 .note { padding: 10px 16px; border-radius: 6px; background: var(--ambbg); color: var(--amb); }
 .note > b { display: block; font-weight: 600; }
 .note > span { display: block; margin-top: 4px; line-height: 22px; white-space: pre-line; }
+.note:has(> .icon) { position: relative; padding-left: 42px; }
+.note > .icon { position: absolute; top: 13px; left: 16px; }
 .note.plain { background: var(--bar); color: var(--ink); }
 .note + *, * + .note { margin-top: 24px; }
 
@@ -58,13 +61,15 @@ button.row:not(:disabled):hover, label.row:hover { background: var(--bar); }
 /* lists with columns */
 .list { display: flex; flex-direction: column; min-height: 0; outline: none; }
 .list-head { display: flex; flex: none; align-items: center; height: 34px; background: var(--bar); font-weight: 600; }
+.list-body:focus-visible, .list:focus-visible > .list-body { outline: 2px solid var(--blu) !important; outline-offset: -2px; }
 .list-body { position: relative; flex: 1; min-height: 0; overflow: auto; outline: none; }
 .list.whole .list-body { flex: none; overflow: visible; }
 .list-row { display: flex; align-items: center; width: 100%; border-bottom: 1px solid var(--line); }
 .list-row:hover { background: var(--bar); }
 .list-row[aria-selected='true'] { background: var(--cho); }
 .list-row.at { box-shadow: inset 2px 0 var(--blu); }
-.list .c { flex: 1 1 0; min-width: 0; overflow: hidden; padding: 0 10px; text-overflow: ellipsis; white-space: nowrap; }
+.list .c { flex: 1 1 0; min-width: 56px; overflow: hidden; padding: 0 10px; text-overflow: ellipsis; white-space: nowrap; }
+.list .c.grows { min-width: 110px; }
 .list .c.right { text-align: right; }
 .list .c.first { font-weight: 600; }
 .list-head .c.first { font-weight: 600; }
@@ -105,9 +110,11 @@ table.plain td.cut { max-width: 0; }
 
 /* ---- the search over everything */
 .shade { position: fixed; z-index: 25; inset: 48px 0 0; background: light-dark(rgb(238 240 242 / 88%), rgb(11 13 15 / 88%)); }
-.find { position: absolute; top: 36px; bottom: 64px; left: 50%; display: flex; flex-direction: column; width: 780px; max-width: calc(100vw - 40px); border: 2px solid var(--field); border-radius: 10px; background: var(--surf); transform: translateX(-50%); }
-.find > .line { padding: 20px 20px 14px; }
-.find .field { flex: 1; height: 40px; border-color: var(--blu); font-size: 15px; font-weight: 600; }
+.find { position: absolute; z-index: 26; top: 36px; bottom: 64px; left: 50%; display: flex; flex-direction: column; width: 780px; max-width: calc(100vw - 40px); border: 2px solid var(--field); border-radius: 10px; background: var(--surf); transform: translateX(-50%); }
+.find-box { display: flex; flex: none; align-items: center; gap: 12px; height: 40px; margin: 20px 20px 14px; padding: 0 12px; border: 1px solid var(--blu); border-radius: 6px; }
+.find-box > input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; font-size: 15px; font-weight: 600; }
+.find > v-seg { flex: none; margin: 0 20px 6px; }
+.find > .line { flex: none; padding: 12px 20px 16px; }
 .find-list { flex: 1; min-height: 0; overflow: auto; padding: 0 20px 10px; }
 .find-list > h3 { padding: 10px 6px 6px; color: var(--mut); }
 .find-row { display: grid; grid-template-columns: 26px 222px minmax(0, 1fr) auto; align-items: center; width: 100%; height: 30px; padding: 0 12px; border-radius: 5px; }

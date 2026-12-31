@@ -147,7 +147,7 @@ export interface Say {
 }
 
 /** The fields of `Ask`. */
-export const ASK = { HELLO: 2, LIST: 3, OPEN: 4, CLOSE: 5, QUERY: 6, PAGE: 7, DROP: 8, CANCEL: 9, DO: 10, LOOK: 11, LOGIN: 12, PASSWORD: 13, LOGOUT: 14, OAUTH_START: 15, OAUTH_WAIT: 16, USERS: 17, USER_SET: 18, USER_REMOVE: 19, TAKE: 20, PART: 21, WORK: 22, JOBS: 23, FOLLOW: 24, SERVERS: 25, SERVER: 26, HISTORY: 29, NODE: 31, LAST: 32, VIEW: 33, LINK: 34, EXTERN: 35, USE: 36, TERM: 37 } as const;
+export const ASK = { AUTOSAVE: 32, HELLO: 2, LIST: 3, OPEN: 4, CLOSE: 5, QUERY: 6, PAGE: 7, DROP: 8, CANCEL: 9, DO: 10, LOOK: 11, LOGIN: 12, PASSWORD: 13, LOGOUT: 14, OAUTH_START: 15, OAUTH_WAIT: 16, USERS: 17, USER_SET: 18, USER_REMOVE: 19, TAKE: 20, PART: 21, WORK: 22, JOBS: 23, FOLLOW: 24, SERVERS: 25, SERVER: 26, HISTORY: 29, NODE: 31, LAST: 39, VIEW: 33, LINK: 34, EXTERN: 35, USE: 36, TERM: 37 } as const;
 export type AskKind = (typeof ASK)[keyof typeof ASK];
 
 /** What a cluster of files is told about another file (app.proto, Node). */

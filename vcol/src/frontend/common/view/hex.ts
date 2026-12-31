@@ -1,4 +1,4 @@
-import { Component, computed, effect, inject, input, resource, signal, untracked } from '@angular/core';
+import { Component, ElementRef, computed, effect, inject, input, resource, signal, untracked, viewChild } from '@angular/core';
 import { copyText, count, plural } from '../data';
 import { Shell } from '../frame/shell';
 import { Icon } from '../ui/icon';
@@ -196,7 +196,7 @@ export class Hex {
   protected readonly sp = spaced;
   protected readonly count = count;
   protected readonly pl = plural;
-  protected readonly never = computed(() => this.v().keeper.why() ?? (this.v().hex.state()?.own ? 'A file of Vcol is not changed as bytes' : this.v().hex.state()?.change === false ? 'It can only be looked at' : null));
+  protected readonly never = computed(() => this.v().keeper.why() ?? (this.v().hex.state()?.own ? 'A file of Vcol is not changed as bytes' : null));
   /** So far one goes on: the length of the chosen number. */
   protected readonly wide = computed(() => this.m().number()?.n ?? 1);
 
@@ -289,7 +289,7 @@ export class Hex {
         value: 'Not taken over yet',
         save: 'Nothing is written yet',
       };
-      v.status.set(said[m.mode()] ?? '');
+      v.tell(said[m.mode()] ?? '', 'hex');
       v.change.set(m.mode() === 'change' || m.mode() === 'value' || m.mode() === 'save');
     });
   }
@@ -327,10 +327,13 @@ export class Hex {
     this.m().type.set(type);
     if (!own) this.m().big.set(big);
   }
-  protected write(): void {
+  protected async write(): Promise<void> {
+    if (!(await this.v().write(this.v().hex, 'hex'))) return;
     this.m().from.set(null);
     this.m().mode.set('change');
+    this.grid()?.nativeElement.focus();
   }
+  private readonly grid = viewChild<unknown, ElementRef<HTMLElement>>(Bytes, { read: ElementRef });
   protected async typed(e: { readonly at: number; readonly hex: string }): Promise<void> {
     const m = this.m();
     const size = this.v().hex.state()?.size ?? 0;

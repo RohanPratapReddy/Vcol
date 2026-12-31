@@ -61,8 +61,13 @@ export class Shell {
   readonly pages = signal<readonly Page[]>([]);
   readonly now = signal<Page | null>(null);
   readonly theme = signal<'light' | 'dark'>(this.look.theme ?? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
-  readonly left = signal(this.look.left ?? true);
-  readonly right = signal(this.look.right ?? true);
+  /** Too narrow for three parts side by side: the list and the details lie over the page, one at a time, and only when they are asked for. */
+  private readonly slim = matchMedia('(max-width: 900px)');
+  readonly narrow = signal(this.slim.matches);
+  /** How the two parts are when there is room. */
+  private wide = { left: this.look.left ?? true, right: this.look.right ?? true };
+  readonly left = signal(!this.slim.matches && this.wide.left);
+  readonly right = signal(!this.slim.matches && this.wide.right);
   readonly below = signal(false);
   readonly over = signal<readonly Over[]>([]);
   readonly menuAt = signal<{ readonly x: number; readonly y: number; readonly items: readonly MenuItem[] } | null>(null);
@@ -75,11 +80,17 @@ export class Shell {
 
   constructor() {
     this.show();
+    this.slim.addEventListener('change', (e) => {
+      this.narrow.set(e.matches);
+      this.left.set(!e.matches && this.wide.left);
+      this.right.set(!e.matches && this.wide.right);
+    });
   }
 
   private show(): void {
     document.documentElement.dataset['theme'] = this.theme();
-    const v: Look = { theme: this.theme(), left: this.left(), right: this.right() };
+    if (!this.narrow()) this.wide = { left: this.left(), right: this.right() };
+    const v: Look = { theme: this.theme(), ...this.wide };
     document.cookie = `${LOOK}=${encodeURIComponent(JSON.stringify(v))}; path=/; max-age=31536000; samesite=strict`;
   }
   turnTheme(): void {
@@ -88,13 +99,14 @@ export class Shell {
   }
   turn(what: 'left' | 'right' | 'below'): void {
     this[what].update((v) => !v);
+    if (this.narrow() && what !== 'below' && this[what]()) this[what === 'left' ? 'right' : 'left'].set(false);
     this.show();
   }
   /** Only the page, or everything again. */
   turnAll(): void {
     const any = this.left() || this.right() || this.below();
     this.left.set(!any);
-    this.right.set(!any);
+    this.right.set(!any && !this.narrow());
     this.below.set(false);
     this.show();
   }
@@ -107,8 +119,22 @@ export class Shell {
     this.go(page);
     return page;
   }
-  go(p: Page): void {
+  /** Each page keeps its own words for the last line of the window. */
+  private front(p: Page | null): void {
+    const old = this.now();
+    if (p === old) return;
+    if (old) old.said = old.use.status();
     this.now.set(p);
+    const said = p?.said ?? p?.use.usual();
+    if (p && said != null) p.use.status.set(said);
+    // its first page looks by itself; whoever comes in through another one needs the list, too
+    if (p && !p.use.begun) {
+      p.use.begun = true;
+      if (!['start', 'all'].includes(p.key)) void p.use.look();
+    }
+  }
+  go(p: Page): void {
+    this.front(p);
     this.use.set(p.use);
   }
   async close(p: Page, anyway = false): Promise<boolean> {
@@ -120,7 +146,7 @@ export class Shell {
     this.pages.set(left);
     if (this.now() === p) {
       const next = left[at] ?? left[at - 1] ?? null;
-      this.now.set(next);
+      this.front(next);
       if (next) this.use.set(next.use);
       else p.use.home();
     }
@@ -130,13 +156,13 @@ export class Shell {
   async closeAll(u: Use): Promise<boolean> {
     for (const p of this.pages().filter((x) => x.use === u)) if (p.leaving && !(await p.leaving())) return false;
     this.pages.update((all) => all.filter((x) => x.use !== u));
-    if (this.now()?.use === u) this.now.set(this.pages()[0] ?? null);
+    if (this.now()?.use === u) this.front(this.pages()[0] ?? null);
     return true;
   }
   choose(u: Use): void {
     this.use.set(u);
     const last = [...this.pages()].reverse().find((p) => p.use === u);
-    if (last) this.now.set(last);
+    if (last) this.front(last);
     else u.home();
   }
 

@@ -391,7 +391,7 @@ export class SmallLeaf {
           <button type="button" class="btn main" [disabled]="!v().pdf.state()?.changed" (click)="v().save(v().pdf)">{{ v().pdf.state()?.signed ? 'Save ..' : 'Save' }}</button>
         } @else {
           <button type="button" class="btn" (click)="v().openIn.set(true)">Open in ..</button>
-          <button type="button" class="btn main" [disabled]="v().keeper.why() !== null || v().pdf.state()?.change === false" (click)="v().change.set(true)">Write</button>
+          <button type="button" class="btn main" [disabled]="v().keeper.why() !== null" (click)="v().write(v().pdf, 'pdf')">Write</button>
         }
       </div>
     }
@@ -439,8 +439,8 @@ export class Pdf {
       const m = this.m();
       const s = v.pdf.state();
       const word = this.slides() ? 'slide' : 'page';
-      if (this.locked()) v.status.set(`${v.name} needs a password`);
-      else if (s) v.status.set(s.changed ? (m.fields().length ? `${m.fields().filter((f) => f.value).length} of ${m.fields().length} fields filled` : `${plural(m.notes().filter((n) => n.mine).length, 'mark')}, not saved`) : this.slides() ? `${v.name}: ${word} ${m.page()} of ${m.sizes().length}` : `${v.name}: ${plural(m.sizes().length, word)}, only looked at`);
+      if (this.locked()) v.tell(`${v.name} needs a password`);
+      else if (s) v.tell(s.changed ? (m.fields().length ? `${m.fields().filter((f) => f.value).length} of ${m.fields().length} fields filled` : `${((n) => (n ? plural(n, 'mark') : 'Changed'))(m.notes().filter((n) => n.mine).length)}, not saved`) : this.slides() ? `${v.name}: ${word} ${m.page()} of ${m.sizes().length}` : `${v.name}: ${plural(m.sizes().length, word)}, only looked at`);
     });
     effect(() => {
       const w = this.m().want();
@@ -503,7 +503,7 @@ export class Pdf {
     if (!n) return this.shell.say('It is on no page');
     m.hit.set((m.hit() + 1) % n);
     this.to(m.hits()[m.hit()]!.page);
-    this.v().status.set(`"${text}" ${m.hit() + 1} of ${n}`);
+    this.v().tell(`"${text}" ${m.hit() + 1} of ${n}`);
   }
   protected change(q: { readonly do: string } & Readonly<Record<string, unknown>>): void {
     void this.shell.try(() => this.m().change(this.v(), q));

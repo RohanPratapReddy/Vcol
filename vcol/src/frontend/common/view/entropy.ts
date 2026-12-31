@@ -78,7 +78,7 @@ const H = 172;
           <div class="box line" [style]="'min-height: 64px'"><v-icon name="tick" class="grn" /><div><div class="half">No warning{{ e.is ? ': its first bytes say that it is ' + e.is : '' }}</div><div class="mut">{{ e.note ?? 'The bytes are used as unevenly as in readable files.' }}</div></div></div>
         }
         <div class="line" [style]="'align-items: flex-start; gap: 40px; margin-top: 20px'">
-          <div [style]="'width: 316px'"><h3>{{ e.ready ? 'Entropy of the whole file' : 'Entropy so far' }}</h3><span class="bignum">{{ e.entropy.toFixed(4) }}</span> <span class="mut">of 8 bits per byte</span></div>
+          <div [style]="'width: 316px'"><h3>{{ e.ready ? 'Entropy of the whole file' : 'Entropy so far' }}</h3><span class="bignum">{{ e.entropy.toFixed(4) }}</span>&ngsp;<span class="mut">of 8 bits per byte</span></div>
           <div [style]="'flex: 1; padding-top: 34px'">
             <v-meter name="Entropy" [big]="true" [part]="e.entropy" [all]="8" />
             <div class="small" [style]="'display: flex; justify-content: space-between'"><span>0: always the same byte</span><span>8: like random bytes</span></div>
@@ -105,7 +105,7 @@ const H = 172;
               <path [attr.d]="line(e)" fill="none" stroke="var(--blu)" stroke-width="2" vector-effect="non-scaling-stroke" />
             </svg>
             @if (near(); as n) {
-              <div class="box" [style]="'position: absolute; top: 8px; padding: 4px 10px; pointer-events: none; white-space: nowrap'" [style.left.%]="n.k < all(e) / 2 ? (100 * (n.k + 2)) / all(e) : null" [style.right.%]="n.k < all(e) / 2 ? null : 100 - (100 * (n.k - 1)) / all(e)"><b>{{ n.value.toFixed(2) }}</b> <span class="mono small">{{ ad(n.k * e.each) }}</span></div>
+              <div class="box" [style]="'position: absolute; top: 8px; padding: 4px 10px; pointer-events: none; white-space: nowrap'" [style.left.%]="n.k < all(e) / 2 ? (100 * (n.k + 2)) / all(e) : null" [style.right.%]="n.k < all(e) / 2 ? null : 100 - (100 * (n.k - 1)) / all(e)"><b>{{ n.value.toFixed(2) }}</b>&ngsp;<span class="mono small">{{ ad(n.k * e.each) }}</span></div>
             }
             <div class="mono mut" [style]="'display: flex; justify-content: space-between; font-size: 11.5px'"><span>0x00000000</span><span>{{ ad(e.n - 1) }}</span></div>
           </div>
@@ -143,7 +143,7 @@ export class Entropy {
     });
     effect(() => {
       const e = this.m().now();
-      if (e) this.v().status.set(!e.ready ? `Reading, ${Math.floor((100 * e.done) / Math.max(1, e.n))} %` : e.warning ? 'This file might be encrypted' : `Entropy ${e.entropy.toFixed(4)} of 8`);
+      if (e) this.v().tell(!e.ready ? `Reading, ${Math.floor((100 * e.done) / Math.max(1, e.n))} %` : e.warning ? 'This file might be encrypted' : `Entropy ${e.entropy.toFixed(4)} of 8`, 'entropy');
     });
   }
   protected over(ev: PointerEvent, e: Even): void {

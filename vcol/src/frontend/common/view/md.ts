@@ -69,7 +69,7 @@ const TOOLS: readonly (readonly [IconName | null, string, string, string, boolea
           <p class="wait">{{ problem() }}</p>
         }
         @if (v().way() !== 'read') {
-          <v-source [name]="v().name" [text]="m().text()" [markdown]="true" [writes]="writes()" [wraps]="true" [changed]="m().changed()" (change)="typed($event)" (undo)="undo($event)" (place)="line.set($event[0])" />
+          <v-source [name]="v().name" [text]="m().text()" [markdown]="true" [writes]="writes()" [wraps]="true" [changed]="m().changed()" (edited)="typed($event)" (undo)="undo($event)" (place)="line.set($event[0])" />
         }
         @if (v().way() !== 'source') {
           <div class="doc text">
@@ -88,7 +88,7 @@ const TOOLS: readonly (readonly [IconName | null, string, string, string, boolea
           <button type="button" class="btn main" [disabled]="!v().notes.state()?.changed" (click)="v().save(v().notes)">Save</button>
         } @else {
           <button type="button" class="btn" (click)="copy()">Copy ..</button>
-          <button type="button" class="btn main" [disabled]="v().keeper.why() !== null || v().notes.state()?.change === false" (click)="write()">Write</button>
+          <button type="button" class="btn main" [disabled]="v().keeper.why() !== null" (click)="write()">Write</button>
         }
       </div>
     }
@@ -113,7 +113,7 @@ export class Md {
       const v = this.v();
       const s = v.notes.state();
       const n = this.m().changed().size;
-      if (s) v.status.set(s.changed ? `${plural(n || 1, 'line')} changed, not saved` : `${v.name}: ${plural(s.lines, 'line')}, ${v.change() ? 'being written' : 'only looked at'}`);
+      if (s) v.tell(s.changed ? `${plural(n || 1, 'line')} changed, not saved` : `${v.name}: ${plural(s.lines, 'line')}, ${v.change() ? 'being written' : 'only looked at'}`);
     });
     effect(() => {
       const v = this.v();
@@ -161,8 +161,8 @@ export class Md {
     this.m().changed.set(newLines(this.m().first, t.text));
     await this.redraw();
   }
-  protected write(): void {
-    this.v().change.set(true);
+  protected async write(): Promise<void> {
+    if (!(await this.v().write(this.v().notes, 'markdown'))) return;
     if (this.v().way() === 'read') this.v().way.set('both');
   }
   protected async away(): Promise<void> {

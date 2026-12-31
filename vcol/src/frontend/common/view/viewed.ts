@@ -1,4 +1,4 @@
-import { computed, signal } from '@angular/core';
+import { computed, signal, untracked } from '@angular/core';
 import { Kind, ending, kindOf } from '../data';
 import type { Shell } from '../frame/shell';
 import { ask, askText } from '../ui/ask';
@@ -118,7 +118,15 @@ export class Viewed {
   /** The same for saving it as another kind. */
   readonly saveAs = signal(false);
   readonly unsaved = computed(() => [this.text, this.hex, this.paper, this.pdf, this.notes].some((s) => s.state()?.changed));
-  readonly status = signal('');
+  /** What each way of looking says at the bottom; the one that is shown counts. */
+  private readonly says = signal<{ readonly hex?: string; readonly entropy?: string; readonly rest?: string }>({});
+  readonly status = computed(() => {
+    const w = this.way();
+    return this.says()[w === 'hex' || w === 'entropy' ? w : 'rest'] ?? '';
+  });
+  tell(text: string, of: 'hex' | 'entropy' | 'rest' = 'rest'): void {
+    if (untracked(this.says)[of] !== text) this.says.update((s) => ({ ...s, [of]: text }));
+  }
   /** The program of somebody else that this file needs. */
   readonly other = signal<(Outside & { readonly of: Program; readonly took?: number }) | null>(null);
 
@@ -179,6 +187,17 @@ export class Viewed {
     return p;
   }
 
+  /** Begins to write. What was opened only to look at is opened once more, for changes. */
+  async write(s: Session, kind: ViewKind): Promise<boolean> {
+    if (s.state()?.change === false && this.keeper.why() === null && !(await this.shell.try(() => this.throwAway(s, kind).then(() => true)))) return false;
+    if (s.state()?.change === false) {
+      this.shell.say(`${this.name} can only be looked at`);
+      return false;
+    }
+    this.change.set(true);
+    return true;
+  }
+
   sessionOf(way: Way): Session | null {
     const k = this.kind();
     if (way === 'hex') return this.hex;
@@ -190,6 +209,11 @@ export class Viewed {
 
   /** true: it is saved, or there was nothing. */
   async save(s: Session, more: Readonly<Record<string, unknown>> = {}): Promise<boolean> {
+    const no = this.keeper.why();
+    if (no !== null) {
+      this.shell.say(no);
+      return false;
+    }
     try {
       await s.do({ do: 'save', ...more });
     } catch (e) {

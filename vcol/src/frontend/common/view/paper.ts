@@ -77,6 +77,12 @@ export class PaperModel {
   readonly at = signal<{ readonly block: number; readonly from: number; readonly to: number } | null>(null);
   readonly changed = signal<ReadonlySet<number>>(new Set());
   readonly heads = computed(() => (this.tree()?.blocks ?? []).filter((b) => b.p && b.level !== undefined && b.level > 0).map((b) => ({ block: b.block, level: b.level!, text: textOf(b) })));
+  /** How many pages it makes here, and its words: files of other programs do not always say it. */
+  readonly pages = signal(0);
+  readonly words = computed(() => {
+    const of = (l: readonly Piece[]): number => l.reduce((n, b) => n + (b.p ? textOf(b).split(/[\s\ufffc]+/).filter(Boolean).length : 0) + (b.table?.reduce((m, r) => m + r.cells.reduce((k, c) => k + of(c.blocks), 0), 0) ?? 0), 0);
+    return of(this.tree()?.blocks ?? []);
+  });
   readonly block = computed(() => {
     const at = this.at()?.block;
     const look = (all: readonly Piece[]): Piece | null => {
@@ -257,7 +263,7 @@ export class Pieces {
           <button type="button" class="btn main" [disabled]="!v().paper.state()?.changed" (click)="v().save(v().paper)">Save</button>
         } @else {
           <button type="button" class="btn" (click)="v().openIn.set(true)">Open in ..</button>
-          <button type="button" class="btn main" [disabled]="v().keeper.why() !== null || v().paper.state()?.change === false" (click)="v().change.set(true)">Write</button>
+          <button type="button" class="btn main" [disabled]="v().keeper.why() !== null" (click)="v().write(v().paper, 'docx')">Write</button>
         }
       </div>
     }
@@ -291,7 +297,7 @@ export class Paper {
     effect(() => {
       const v = this.v();
       const s = v.paper.state();
-      if (s) v.status.set(s.changed ? `${plural(this.m().changed().size || 1, 'paragraph')} changed, not saved` : `${v.name}: ${plural(this.starts().length, 'page')}, only looked at`);
+      if (s) v.tell(s.changed ? `${plural(this.m().changed().size || 1, 'paragraph')} changed, not saved` : `${v.name}: ${plural(this.starts().length, 'page')}, only looked at`);
     });
     // where a page would end, as far as the letters of this computer say it
     effect(() => {
@@ -358,6 +364,7 @@ export class Paper {
     const same = news.size === this.news().size && [...news.keys()].every((k) => this.news().has(k));
     if (!same) this.news.set(news);
     this.starts.set(starts);
+    this.m().pages.set(starts.length);
   }
   private element(block: number): HTMLElement | null {
     return this.sheet()?.nativeElement.querySelector(`[data-block="${block}"]`) ?? null;
@@ -393,7 +400,7 @@ export class Paper {
     this.hit = (this.hit + 1) % this.hits.length;
     const h = this.hits[this.hit]!;
     this.setCaret({ block: h.block, from: h.at, to: h.at + h.n });
-    this.v().status.set(`"${text}" ${this.hit + 1} of ${this.hits.length}`);
+    this.v().tell(`"${text}" ${this.hit + 1} of ${this.hits.length}`);
   }
 
   // ---- the cursor: places count as the engine does, a picture or a formula is one
@@ -605,7 +612,7 @@ export class Paper {
       }
       @if (v().paper.state(); as s) {
         <section class="part">
-          <dl class="kv"><dt>Pages</dt><dd>{{ s.pages || '-' }}</dd><dt>Words</dt><dd>{{ s.words || '-' }}</dd><dt>Author</dt><dd>{{ s.author || '-' }}</dd><dt>Signed</dt><dd>{{ s.signed ? 'yes' : 'no' }}</dd><dt>Macros</dt><dd [class.amb]="s.macros">{{ s.macros ? 'yes, not run' : 'none' }}</dd></dl>
+          <dl class="kv"><dt>Pages</dt><dd>{{ m().pages() || s.pages || '-' }}</dd><dt>Words</dt><dd>{{ s.words || m().words() || '-' }}</dd><dt>Author</dt><dd>{{ s.author || '-' }}</dd><dt>Signed</dt><dd>{{ s.signed ? 'yes' : 'no' }}</dd><dt>Macros</dt><dd [class.amb]="s.macros">{{ s.macros ? 'yes, not run' : 'none' }}</dd></dl>
         </section>
         <section class="part"><h3>Macros</h3><p class="small">If a file has macros, this is said here. They are never run.</p></section>
       }

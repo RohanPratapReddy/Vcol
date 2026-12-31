@@ -1,0 +1,24 @@
+/* narrow windows: the list and the details lie over the page */
+@media (max-width: 900px) {
+  .tools { overflow: auto hidden; scrollbar-width: none; }
+  .middle { position: relative; grid-template-columns: minmax(0, 1fr); }
+  .middle > .left { position: absolute; z-index: 12; inset: 0 auto 0 0; width: min(280px, 86vw); background: var(--surf); }
+  .middle > .work { position: relative; }
+  .work > .right { position: absolute; z-index: 12; inset: 0 0 0 auto; width: min(300px, 86vw); background: var(--surf); }
+  .filename { max-width: 200px; }
+  .page .body { padding-right: 16px; padding-left: 16px; }
+  .page .foot { overflow: auto hidden; }
+  .page .foot > .btn { flex: none; }
+  .page .seg { max-width: 100%; overflow: auto hidden; scrollbar-width: none; }
+  .page .list { overflow-x: auto; }
+  .page .list > .list-head, .page .list > .list-body { min-width: 560px; }
+  .page .head { flex-wrap: wrap; }
+  .three, .two, .choices3 { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 620px) {
+  .top .search.all > span { display: none; }
+  .page .blocks > * { grid-column: 1 / -1 !important; }
+  .top .search { flex: 0 1 34px; min-width: 0; }
+  .toggles > button:nth-of-type(4), .toggles > i { display: none; }
+  .state > :not(:last-child):not(:first-child) { display: none; }
+}

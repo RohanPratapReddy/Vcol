@@ -127,7 +127,7 @@ export class Office {
       const s = await v.program('office');
       this.state.set(s);
       v.other.set({ ...s, of: 'office' });
-      if (!s.on) return v.status.set(`${s.name} is not switched on`);
+      if (!s.on) return v.tell(`${s.name} is not switched on`);
       this.stop = new AbortController();
       const began = Date.now();
       const c = await this.link.outside<{ copy: string }>('office', 'look', { at: v.place, stop: this.stop.signal });
@@ -306,7 +306,7 @@ export class OpenIn {
   protected async open(): Promise<void> {
     const v = this.v();
     await this.shell.try(() => this.link.link('open', { at: v.place, inside: v.inside || undefined, app: this.app(), name: this.name().trim() || undefined, edit: this.edit() }));
-    v.status.set(this.edit() ? `${v.name} is open in another program` : `A copy of ${v.name} is open in another program`);
+    v.tell(this.edit() ? `${v.name} is open in another program` : `A copy of ${v.name} is open in another program`);
     await this.look();
   }
   protected async back(c: Copy): Promise<void> {

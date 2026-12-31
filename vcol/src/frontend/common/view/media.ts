@@ -83,9 +83,9 @@ const MOST = 1 << 29;
     } @else {
       <div #stage class="view-main">
         @if (v().kind() === 'film') {
-          <div class="film"><video #play [src]="url() || null" playsinline (loadedmetadata)="ready($event)" (timeupdate)="m().at.set(1000 * $any($event.target).currentTime)" (play)="runs.set(true)" (pause)="runs.set(false)" (click)="turn()" (error)="cannot()"></video></div>
+          <div class="film"><video #play [attr.src]="url() || null" playsinline (loadedmetadata)="ready($event)" (timeupdate)="m().at.set(1000 * $any($event.target).currentTime)" (play)="runs.set(true)" (pause)="runs.set(false)" (click)="turn()" (error)="cannot()"></video></div>
         } @else {
-          <audio #play [src]="url() || null" (loadedmetadata)="ready($event)" (timeupdate)="m().at.set(1000 * $any($event.target).currentTime)" (play)="runs.set(true)" (pause)="runs.set(false)" (error)="cannot()"></audio>
+          <audio #play [attr.src]="url() || null" (loadedmetadata)="ready($event)" (timeupdate)="m().at.set(1000 * $any($event.target).currentTime)" (play)="runs.set(true)" (pause)="runs.set(false)" (error)="cannot()"></audio>
           <div class="desk" [style]="'flex: none; height: 250px; padding: 16px 20px; overflow: hidden; cursor: pointer'" (click)="press($event)">
             <svg viewBox="0 -1 1000 2" preserveAspectRatio="none" [style]="'width: 100%; height: 100%'" role="img" aria-label="How loud it is">
               <path [attr.d]="heard()" stroke="var(--blu)" vector-effect="non-scaling-stroke" /><path [attr.d]="rest()" stroke="var(--icon)" vector-effect="non-scaling-stroke" />
@@ -166,9 +166,9 @@ export class Media {
     effect(() => {
       const v = this.v();
       const m = this.m();
-      if (this.making()) v.status.set(`Copy for the browser: ${this.part() || 'it is being made'}`);
-      else if (v.kind() === 'picture') v.status.set(m.wide() ? `${v.name}: ${count(m.wide())} x ${count(m.high())}` : v.name);
-      else v.status.set(`${v.name}${this.runs() ? ' plays' : ''}`);
+      if (this.making()) v.tell(`Copy for the browser: ${this.part() || 'it is being made'}`);
+      else if (v.kind() === 'picture') v.tell(m.wide() ? `${v.name}: ${count(m.wide())} x ${count(m.high())}` : v.name);
+      else v.tell(`${v.name}${this.runs() ? ' plays' : ''}`);
     });
   }
   private async load(v: Viewed): Promise<void> {
@@ -219,7 +219,7 @@ export class Media {
     this.need.set(s);
     v.other.set({ ...s, of: 'ffmpeg' });
     if (s.on) await this.copy();
-    else v.status.set('ffmpeg is not switched on');
+    else v.tell('ffmpeg is not switched on');
   }
   protected async copy(): Promise<void> {
     const v = this.v();

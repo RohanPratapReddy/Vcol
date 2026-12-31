@@ -89,7 +89,7 @@ export class TxtModel {
         @if (problem()) {
           <p class="wait">{{ problem() }}</p>
         } @else if (m().whole()) {
-          <v-source [name]="v().name" [sans]="true" [text]="m().text()" [writes]="writes()" [wraps]="m().wraps()" [numbers]="m().numbers()" [signs]="m().signs()" [hits]="hits()" [now]="at()" [changed]="changed()" (change)="typed($event)" (undo)="undo($event)" (place)="spot.set($event)" />
+          <v-source [name]="v().name" [sans]="true" [text]="m().text()" [writes]="writes()" [wraps]="m().wraps()" [numbers]="m().numbers()" [signs]="m().signs()" [hits]="hits()" [now]="at()" [changed]="changed()" (edited)="typed($event)" (undo)="undo($event)" (place)="spot.set($event)" />
         } @else {
           <div #box class="source sans" [style]="'overflow: auto'" tabindex="0" aria-label="Text" (scroll)="scrolled()">
             <div [style]="'position: relative'" [style.height.px]="tall()">
@@ -109,7 +109,7 @@ export class TxtModel {
           <button type="button" class="btn main" [disabled]="!v().text.state()?.changed" (click)="save()">Save</button>
         } @else {
           <button type="button" class="btn" (click)="copy()">Copy ..</button>
-          <button type="button" class="btn main" [disabled]="v().keeper.why() !== null || v().text.state()?.change === false" (click)="v().change.set(true)">Write</button>
+          <button type="button" class="btn main" [disabled]="v().keeper.why() !== null" (click)="v().write(v().text, 'text')">Write</button>
         }
       </div>
     }
@@ -149,10 +149,10 @@ export class Txt {
     effect(() => {
       const v = this.v();
       const s = v.text.state();
-      if (this.letters()) v.status.set('These letters are not UTF-8');
-      else if (s?.changed) v.status.set(`${plural(this.changed().size || 1, 'line')} changed, not saved`);
-      else if (this.hits().length) v.status.set(`"${this.m().find()}" ${this.at() + 1} of ${this.hits().length}, line ${this.hits()[this.at()]?.line ?? ''}`);
-      else if (s) v.status.set(`${v.name}: ${this.lines()}`);
+      if (this.letters()) v.tell('These letters are not UTF-8');
+      else if (s?.changed) v.tell(`${plural(this.changed().size || 1, 'line')} changed, not saved`);
+      else if (this.hits().length) v.tell(`"${this.m().find()}" ${this.at() + 1} of ${this.hits().length}, line ${this.hits()[this.at()]?.line ?? ''}`);
+      else if (s) v.tell(`${v.name}: ${this.lines()}`);
     });
     effect(() => {
       const line = this.m().goto();
@@ -178,7 +178,8 @@ export class Txt {
     try {
       await v.session('text');
       let s = v.text.state()!;
-      if (!s.sure && !this.as) return await this.offer(s);
+      // plain letters of ASCII are the same in UTF-8: nothing to ask
+      if (!s.sure && !this.as && !/^(utf-8|us-ascii|ascii)$/i.test(s.as)) return await this.offer(s);
       for (let k = 0; !s.all && k < 4; k++) s = (await v.text.do<TextState>({ do: 'count' }), v.text.state()!);
       await this.fill();
       void this.counting();

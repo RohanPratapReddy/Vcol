@@ -1,17 +1,19 @@
-import { NgComponentOutlet } from '@angular/common';
-import { Component, HostListener, booleanAttribute, inject, input, viewChild } from '@angular/core';
+import { NgComponentOutlet, NgTemplateOutlet } from '@angular/common';
+import { Component, ElementRef, HostListener, afterRenderEffect, booleanAttribute, computed, inject, input, viewChild } from '@angular/core';
 import { clock, plural } from '../data';
 import { Icon } from '../ui/icon';
 import { Menu } from '../ui/menu';
 import { Link } from '../wire/link';
 import { Left } from './left';
+import { PageBox } from './page-box';
 import { Shell } from './shell';
+import type { Lent, Side } from './use';
 import { Top } from './top';
 
 /** The window of every app: with one use as an app by itself, with several and the bar at the left as the hub. */
 @Component({
   selector: 'v-frame',
-  imports: [NgComponentOutlet, Icon, Menu, Left, Top],
+  imports: [NgComponentOutlet, NgTemplateOutlet, Icon, Menu, Left, PageBox, Top],
   host: { class: 'app', '[class.beside]': 'bar()' },
   template: `
     @if (bar()) {
@@ -31,20 +33,22 @@ import { Top } from './top';
           }
         }
         @if (u.mode; as m) {
-          <div class="seg end" role="group" aria-label="Look or change">
-            @for (w of m.words; track w) {
-              <button type="button" [attr.aria-pressed]="m.change() === ($index === 1)" (click)="m.turn($index === 1)">{{ w }}</button>
-            }
-          </div>
+          @if (m.shown?.() ?? true) {
+            <div class="seg end" role="group" aria-label="Look or change">
+              @for (w of m.words; track w) {
+                <button type="button" [attr.aria-pressed]="m.change() === ($index === 1)" (click)="m.turn($index === 1)">{{ w }}</button>
+              }
+            </div>
+          }
         }
       }
     </section>
     <div class="middle" [class.no-left]="!shell.left()">
       @if (shell.left()) {
-        <v-left />
+        <v-left (click)="leave($event)" />
       }
       <div class="work">
-        <div class="tabs" role="tablist" aria-label="Pages">
+        <div #tabs class="tabs" role="tablist" aria-label="Pages" (wheel)="tabs.scrollLeft = tabs.scrollLeft + $event.deltaY">
           @for (p of shell.pages(); track p.no) {
             <div class="tab" [class.chosen]="p === shell.now()" (auxclick)="$event.button === 1 && shell.close(p)">
               @if (shell.joined(); as j) {
@@ -66,7 +70,7 @@ import { Top } from './top';
             <div class="note" role="alert" [style]="'flex: none; border-radius: 0'">No connection to the service. Trying again. What you see may be out of date.</div>
           }
           @for (p of shell.pages(); track p.no) {
-            <div class="page-in" [hidden]="p !== shell.now()"><ng-container *ngComponentOutlet="p.view; inputs: $any(p.inputs); injector: p.use.injector" /></div>
+            <v-page-box class="page-in" [hidden]="p !== shell.now()" [page]="p" [shown]="p === shell.now()" />
           }
           @if (shell.joined()?.beside(); as b) {
             <div class="page-in other"><ng-container *ngComponentOutlet="b.view; inputs: $any(b.inputs)" /></div>
@@ -79,7 +83,7 @@ import { Top } from './top';
               @if (sides().length > 1) {
                 <div class="tabset" role="tablist">
                   @for (x of sides(); track $index) {
-                    <button type="button" role="tab" [attr.aria-selected]="x === s" (click)="shell.use()!.sideAt.set($index)">{{ x.title }}</button>
+                    <button type="button" role="tab" [title]="x.title" [attr.aria-selected]="x === s" (click)="shell.use()!.sideAt.set($index)">{{ x.title }}</button>
                   }
                 </div>
               } @else {
@@ -87,7 +91,12 @@ import { Top } from './top';
               }
               <button type="button" class="sq" aria-label="Hide the details" (click)="shell.turn('right')"><v-icon name="hide-details" /></button>
             </div>
-            <div class="right-body"><ng-container *ngComponentOutlet="s.view; inputs: $any(s.inputs ?? {}); injector: shell.use()!.injector" />
+            <div class="right-body">
+              @if (s.template) {
+                <ng-container *ngTemplateOutlet="s.template" />
+              } @else if (s.view) {
+                <ng-container *ngComponentOutlet="s.view; inputs: $any(s.inputs ?? {}); injector: shell.use()!.injector" />
+              }
               @if (shell.joined(); as j) {
                 <ng-container *ngComponentOutlet="j.ways" />
               }
@@ -157,11 +166,30 @@ export class Frame {
   protected readonly words = { runs: 'running', done: 'done', stopped: 'stopped', failed: 'did not work:' } as const;
   protected readonly time = clock;
   protected readonly jobs = (n: number): string => `${plural(n, 'job')} running`;
-  protected readonly sides = () => this.shell.use()?.side() ?? [];
+  protected readonly sides = computed<readonly (Partial<Side> & { readonly title: string; readonly template?: Lent['template'] })[]>(() => {
+    const lent = this.shell.now()?.lent() ?? [];
+    return lent.length ? lent.map((l) => ({ title: l.title(), template: l.template })).filter((l) => l.title) : (this.shell.use()?.side() ?? []);
+  });
+  private readonly tabs = viewChild<ElementRef<HTMLElement>>('tabs');
+  constructor() {
+    // the tab of the page that is shown is always in sight
+    afterRenderEffect(() => {
+      if (this.shell.now()) this.tabs()?.nativeElement.querySelector('.chosen')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+  }
+  /** Over the page the list goes away once something was chosen in it. */
+  protected leave(e: Event): void {
+    const t = e.target as Element;
+    if (this.shell.narrow() && t.closest('.left-row') && !t.closest('.fold')) this.shell.left.set(false);
+  }
   protected problems(): void {
     const j = this.shell.joined();
     if (j) j.jobs();
     else this.shell.turn('below');
+  }
+  @HostListener('window:resize')
+  protected again(): void {
+    this.tabs()?.nativeElement.querySelector('.chosen')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
   @HostListener('document:keydown', ['$event'])
   protected key(e: KeyboardEvent): void {

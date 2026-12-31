@@ -95,6 +95,8 @@ export class ListSide {
       <section class="part">
         @for (k of folders.value() ?? []; track k[0]) {
           <div [style]="'display: grid; grid-template-columns: 100px 1fr 40px; gap: 8px; align-items: center; min-height: 32px'"><span class="cut">{{ k[0] || 'first folder' }}</span><v-meter [name]="k[0]" [part]="k[1]" [all]="top()" /><span class="num" [style]="'text-align: right'">{{ count(k[1]) }}</span></div>
+        } @empty {
+          <p class="mut">{{ folders.isLoading() ? 'Counting ..' : 'Nothing is different.' }}</p>
         }
       </section>
     } @else {

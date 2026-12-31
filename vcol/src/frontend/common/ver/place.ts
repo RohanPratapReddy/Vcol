@@ -29,6 +29,8 @@ export class VersionsPlace extends Family {
   readonly shell: Shell;
   readonly chosen = signal<Version | null>(null);
   readonly trial = signal('');
+  /** What a comparison shows: numbers about it, or the rows. */
+  readonly look = signal<'numbers' | 'rows'>('numbers');
   readonly page = computed(() => (this.shell.now()?.inputs['f'] === this ? sheetOf(this.shell.now()!) : null));
 
   constructor(
@@ -56,6 +58,7 @@ export class VersionsPlace extends Family {
     this.show('list', this.use.id === 'versions' ? 'Versions' : this.title(this.sort));
   }
   compareWith(from: number, to: number = NOW, table?: string): void {
+    this.look.set('numbers');
     this.show('compare', `${this.called(from)} and ${this.called(to)}`, { from, to, ...(table ? { table } : {}) });
   }
   /** What a version did: it and the one before it. */
@@ -182,8 +185,11 @@ export class VersionsPlace extends Family {
   async openTrial(name: string): Promise<void> {
     const at = await this.shell.try(() => this.ask<Place>({ do: 'work', branch: name }));
     if (!at) return;
-    for (const u of this.shell.uses()) if (await this.shell.try(() => u.openFile(at))) return;
-    this.shell.say(`It is the file ${at.path}`);
+    const j = this.shell.joined();
+    if (j) return void (await this.shell.try(() => j.open(at)));
+    // this app only looks after versions: another one works in the copy
+    this.show('trials', 'Trial copies');
+    this.shell.say(`It is the file ${at.path}. Open it as any other`);
   }
   async pull(name: string): Promise<void> {
     const r = await this.shell.try(() => this.ask<Taken>({ do: 'merge', version: this.main(), into: name, author: this.me(), note: 'Brought up to date' }));
@@ -252,7 +258,7 @@ export class VersionsPlace extends Family {
     const c = this.chosen();
     switch (sheetOf(p)) {
       case 'list': return [{ title: c ? this.called(c.version) : 'Now', view: ListSide, inputs: { f: this } }];
-      case 'compare': return [{ title: this.files ? 'By folder' : 'What they have in common', view: CompareSide, inputs: { f: this, from: p.inputs['from'], to: p.inputs['to'] } }];
+      case 'compare': return !this.files && this.look() === 'numbers' ? [] : [{ title: this.files ? 'By folder' : 'What they have in common', view: CompareSide, inputs: { f: this, from: p.inputs['from'], to: p.inputs['to'] } }];
       case 'trials': return this.trial() ? [{ title: this.trial(), view: TrialSide, inputs: { f: this } }] : [];
       case 'good': return c?.keep ? [{ title: this.called(c.version), view: GoodSide, inputs: { f: this } }] : [];
       case 'join': return [{ title: 'What is lost', view: JoinSide, inputs: { f: this } }];

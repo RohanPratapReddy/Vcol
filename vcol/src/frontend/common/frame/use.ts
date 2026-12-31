@@ -1,4 +1,4 @@
-import { Injector, Signal, Type, WritableSignal, computed, signal } from '@angular/core';
+import { Injector, Signal, TemplateRef, Type, WritableSignal, computed, signal } from '@angular/core';
 import type { IconName } from '../ui/icons';
 import type { MenuItem } from '../ui/menu';
 import type { Place } from '../wire/link';
@@ -33,6 +33,8 @@ export interface Mode {
   readonly words: readonly [string, string];
   readonly change: Signal<boolean>;
   turn(change: boolean): void;
+  /** Left out: always; else only while it says so. */
+  readonly shown?: () => boolean;
 }
 export interface Found {
   readonly icon: IconName;
@@ -48,6 +50,9 @@ export class Page {
   readonly title: WritableSignal<string>;
   /** Something in it is not saved. */
   readonly mark = signal(false);
+  readonly lent = signal<readonly Lent[]>([]);
+  /** What the last line of the window said when another page came to the front. */
+  said: string | null = null;
   /** Asked before it closes; false: it stays. */
   leaving: (() => boolean | Promise<boolean>) | null = null;
   constructor(
@@ -63,6 +68,11 @@ export class Page {
   }
 }
 
+/** A part of a page that stands in the right pane (common/frame/lend.ts). */
+export interface Lent {
+  readonly title: Signal<string>;
+  readonly template: TemplateRef<unknown>;
+}
 /** What stands in the right pane. Tabs: when there are several. */
 export interface Side {
   readonly title: string;
@@ -77,6 +87,8 @@ export interface Joined {
   /** The search over everything opens. */
   find(): void;
   jobs(): void;
+  /** Opens a file in the app that it belongs to. */
+  open(at: Place): Promise<boolean>;
   /** Another page: which one is asked. */
   plus(at: { readonly clientX: number; readonly clientY: number }): void;
   menu(): readonly MenuItem[];
@@ -118,6 +130,16 @@ export abstract class Use {
   /** The command that gives the same as the page; '': there is none. */
   readonly command: Signal<string> = signal('');
   constructor(readonly injector: Injector) {}
+  /** Set when a page of it came to the front for the first time. */
+  begun = false;
+  /** What the last line of the window says when a page has no words of its own; null: it stays as it is. */
+  usual(): string | null {
+    return null;
+  }
+  /** Finds the files of its kind for the left pane. */
+  look(): unknown {
+    return null;
+  }
   /** The first page, when nothing is open. */
   abstract home(): void;
   /** true: it was of this use and is open now. */

@@ -1,4 +1,4 @@
-import { Component, computed, effect, inject, input, linkedSignal, resource, signal } from '@angular/core';
+import { Component, type WritableSignal, computed, effect, inject, input, linkedSignal, resource, signal } from '@angular/core';
 import { count, day, plural, said, size, sum } from '../data';
 import { Shell } from '../frame/shell';
 import { ask } from '../ui/ask';
@@ -104,7 +104,9 @@ export class Compare {
   readonly tableInput = input('', { alias: 'table' });
   protected readonly a = linkedSignal(() => this.from());
   protected readonly b = linkedSignal(() => this.to());
-  protected readonly look = signal<'numbers' | 'rows'>('numbers');
+  protected get look(): WritableSignal<'numbers' | 'rows'> {
+    return this.f().look;
+  }
   protected readonly what = signal<FileChange['what'] | 'all'>('all');
   protected readonly folder = signal('');
   protected readonly text = signal('');

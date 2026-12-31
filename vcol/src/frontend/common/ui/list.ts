@@ -29,7 +29,7 @@ export interface Col<T> {
           <span class="sign"></span>
         }
         @for (c of cols(); track $index; let first = $first) {
-          <span class="c" role="columnheader" [class.first]="first" [class.right]="c.right" [style.flex]="flex(c)" [attr.aria-sort]="sort()?.col === $index ? (sort()!.up ? 'ascending' : 'descending') : null">
+          <span class="c" role="columnheader" [class.first]="first" [class.right]="c.right" [class.grows]="!c.width" [style.flex]="flex(c)" [attr.aria-sort]="sort()?.col === $index ? (sort()!.up ? 'ascending' : 'descending') : null">
             @if (c.order) {
               <button type="button" (click)="turn($index)">{{ c.title }}{{ sort()?.col === $index ? (sort()!.up ? ' ↑' : ' ↓') : '' }}</button>
             } @else {
@@ -51,7 +51,7 @@ export interface Col<T> {
             <span class="sign"><v-icon [name]="f(r)" [class]="iconLook()?.(r) ?? ''" /></span>
           }
           @for (c of cols(); track $index; let first = $first) {
-            <span class="c {{ look(c, r) }}" role="gridcell" [class.first]="first" [class.right]="c.right" [style.flex]="flex(c)" [title]="c.text(r, k)">{{ c.text(r, k) }}</span>
+            <span class="c {{ look(c, r) }}" role="gridcell" [class.first]="first" [class.right]="c.right" [class.grows]="!c.width" [style.flex]="flex(c)" [title]="c.text(r, k)">{{ c.text(r, k) }}</span>
           }
         </div>
       }
@@ -96,7 +96,7 @@ export class List<T> {
   protected readonly seen = computed(() => (this.whole() ? this.ordered() : this.ordered().slice(this.from(), this.from() + Math.ceil(this.tall() / this.height()) + 12)));
 
   protected flex(c: Col<T>): string {
-    return c.width ? `0 0 ${c.width}px` : `${c.grow ?? 1} 1 0`;
+    return c.width ? `0 ${c.right ? 0 : 1} ${c.width}px` : `${c.grow ?? 1} 1 0`;
   }
   protected look(c: Col<T>, r: T): string {
     return typeof c.look === 'function' ? c.look(r) : (c.look ?? '');
