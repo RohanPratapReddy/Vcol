@@ -18,7 +18,9 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#ifdef __linux__
 #include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -273,9 +275,13 @@ enum { NAMES = 4, OBJ = 8192, S_WRITE = 0, S_FLUSH, S_SIZE, S_NAME, S_RENAME, S_
 typedef struct { int kind, f, to; uint64_t at; size_t n; uint8_t *p; } Step;      /* f: the file; S_NAME: name `to` is file f from now on; S_RENAME: name f becomes name to; S_GONE: name f */
 static Step *step; static size_t nstep; static volatile int tape; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static ino_t node[OBJ]; static int nnode;
 static const char *const ends[NAMES] = {"", ".wal", ".lock", ".wal.new"};
-static int which(const char *p) { const char *b = strrchr(p, '/'); if (!b || strncmp(b + 1, "w.vcol", 6)) return -1; for (int k = 0; k < NAMES; k++) if (!strcmp(b + 7, ends[k])) return k; return -1; }
 static void put(int kind, int f, int to, uint64_t at, const void *p, size_t n) { step = realloc(step, (nstep + 1) * sizeof *step); step[nstep] = (Step){kind, f, to, at, n, p ? malloc(n + 1) : NULL}; if (p) memcpy(step[nstep].p, p, n); nstep++; }
 static char nameless[OBJ];                                               /* its last name is gone: only who has it open still writes to it, and a file with a name and this inode is a new one */
+static volatile int faulty; static __thread int spared;               /* faulty: every so many-th flush of a data file fails */
+/* the writes are caught in the place of the calls of the system, which only Linux allows in this way. Elsewhere the parts that need them are left out */
+#if defined __linux__ && !defined C_NO_RECORD
+#define RECORDS 1
+static int which(const char *p) { const char *b = strrchr(p, '/'); if (!b || strncmp(b + 1, "w.vcol", 6)) return -1; for (int k = 0; k < NAMES; k++) if (!strcmp(b + 7, ends[k])) return k; return -1; }
 static int known(const struct stat *st) { for (int k = nnode; k-- > 0;) if (node[k] == st->st_ino) return nameless[k] && st->st_nlink ? -1 : k; return -1; }
 static int ours(const char *p) { const char *b = strrchr(p, '/'); return b && !strncmp(b + 1, "w.vcol", 6); }      /* also one with a name for the time being: it can take the place of the file */
 static int added(ino_t i) { if (nnode == OBJ) { printf("FAIL too many files for the record\n"); bad++; tape = 0; return -1; } node[nnode] = i; nameless[nnode] = 0; return nnode++; }
@@ -293,7 +299,6 @@ static void forget(const char *p) { struct stat st; if (syscall(SYS_newfstatat, 
 #define TAPED(kind, at, p, n) do { if (tape) { pthread_mutex_lock(&mu); const int f_ = object(fd); if (f_ >= 0) put(kind, f_, 0, at, p, n); else if (f_ == -2 && kind == S_FLUSH) put(S_FOLDER, 0, 0, 0, NULL, 0); pthread_mutex_unlock(&mu); } } while (0)
 ssize_t pwrite(int fd, const void *p, size_t n, off_t at) { const ssize_t r = syscall(SYS_pwrite64, fd, p, n, at); if (r > 0) TAPED(S_WRITE, (uint64_t)at, p, (size_t)r); return r; }
 ssize_t write(int fd, const void *p, size_t n) { const off_t at = tape ? lseek(fd, 0, SEEK_CUR) : 0; const ssize_t r = syscall(SYS_write, fd, p, n); if (r > 0 && at >= 0) TAPED(S_WRITE, (uint64_t)at, p, (size_t)r); return r; }
-static volatile int faulty; static __thread int spared;               /* faulty: every so many-th flush of a data file fails */
 static int fails(int fd) { static int no; char l[64], p[2000]; if (!faulty || spared) return 0; snprintf(l, sizeof l, "/proc/self/fd/%d", fd); const ssize_t n = readlink(l, p, sizeof p - 1); if (n < 5) return 0; p[n] = 0; if (strcmp(p + n - 5, ".vcol") || __atomic_add_fetch(&no, 1, __ATOMIC_RELAXED) % faulty) return 0; errno = EIO; return 1; }
 int fsync(int fd) { if (fails(fd)) return -1; const int r = (int)syscall(SYS_fsync, fd); if (!r) TAPED(S_FLUSH, 0, NULL, 0); return r; }
 int fdatasync(int fd) { const int r = (int)syscall(SYS_fdatasync, fd); if (!r) TAPED(S_FLUSH, 0, NULL, 0); return r; }
@@ -314,6 +319,9 @@ int unlink(const char *a) {
     const int r = (int)syscall(SYS_unlinkat, AT_FDCWD, a, 0), e = errno; if (!r) { if (k >= 0) nameless[k] = 1; if (x >= 0) put(S_GONE, x, 0, 0, NULL, 0); }
     pthread_mutex_unlock(&mu); errno = e; return r;
 }
+#else
+#define RECORDS 0
+#endif
 typedef struct { struct { uint8_t *p; size_t n; } f[OBJ]; int name[NAMES]; } Disk;
 static void play(Disk *d, const Step *s, size_t most) {
     if (s->kind == S_NAME) { d->name[s->to] = s->f; return; }
@@ -495,7 +503,8 @@ int main(int n, char **a) {
     if (n > 3) secs = atof(a[3]);
     if (n > 4) seed = strtoull(a[4], NULL, 10) | 1;
 #define PART(x) if (!strcmp(a[2], #x) || !strcmp(a[2], "all")) { const double t = now(); x(); printf("%s: %.1f s\n", #x, now() - t); fflush(stdout); }
-    PART(plain) PART(keys) PART(db) PART(wal) PART(parts) PART(hidden) PART(big) PART(back) PART(killed) PART(anew) PART(fresh) PART(pushed) PART(power)
-    PART(crowd) PART(crowdkill) PART(crowdfaults) PART(crowdpower)
+#define PART_RECORDED(x) if (RECORDS) { PART(x) } else if (!strcmp(a[2], #x) || !strcmp(a[2], "all")) printf("%s: only on Linux\n", #x);
+    PART(plain) PART(keys) PART(db) PART(wal) PART(parts) PART(hidden) PART(big) PART(back) PART(killed) PART(anew) PART(fresh) PART(pushed) PART_RECORDED(power)
+    PART(crowd) PART(crowdkill) PART_RECORDED(crowdfaults) PART_RECORDED(crowdpower)
     printf("late: %d checks, %d mistakes\n", all, bad); return bad != 0;
 }

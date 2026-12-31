@@ -133,7 +133,7 @@ def main():
         if not WIN:
             got, prog = os.path.join(top, "got"), os.path.join(top, "browser")
             with open(prog, "w") as f:
-                f.write('#!/bin/sh\necho "$# $1" > "%s.new" && mv "%s.new" "%s"\n' % (got, got, got))
+                f.write('#!/bin/sh\necho "$# $1" > "%s.new" && /bin/mv "%s.new" "%s"\n' % (got, got, got))
             os.chmod(prog, 0o755)
             for own, opens, a in ((prog, True, ["--browser"]), (prog, False, []), (prog, False, ["--no-browser"]), (os.path.join(top, "none"), False, ["--browser"])):
                 p = subprocess.Popen([VCOL, "app", data, *a], env=dict(env, BROWSER=own), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -155,7 +155,7 @@ def main():
                 bin_ = os.path.join(top, "bin")
                 os.mkdir(bin_)
                 clean = {k: x for k, x in env.items() if k not in ("BROWSER", "WSL_DISTRO_NAME")}
-                clean.update(PATH=bin_ + ":/usr/bin:/bin", DISPLAY=":none")
+                clean.update(PATH=bin_, DISPLAY=":none")                      # nothing else: this computer may have a real browser
                 named = os.path.join(data, "n\u00e4me.vcol")
                 run("import", small, named)
                 there = "-o0." + "n\u00e4me.vcol".encode().hex()

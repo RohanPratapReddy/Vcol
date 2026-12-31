@@ -283,7 +283,7 @@ def files():
     b[-40] ^= 1
     open("f/02.vcol", "wb").write(b)
     r = vcol.files("verify", "f")
-    assert r["bad"] == 1 and [x["path"] for x in r["files"] if x["error"]] == [os.path.join("f", "02.vcol")], r
+    assert r["bad"] == 1 and [x["path"] for x in r["files"] if x["error"]] == ["f/02.vcol"], r
     r = vcol.files("digest", paths=["f/00.vcol", "none.vcol", "f/deep/01.vcol"])
     import hashlib
     assert r["files"][0]["sha256"] == hashlib.sha256(open("f/00.vcol", "rb").read()).hexdigest() and r["files"][1]["error"] and r["good"] == 2, r

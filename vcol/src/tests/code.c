@@ -409,7 +409,7 @@ static int no_calls(void) {
 }
 static void dumps(void) {                                               /* pickles that start a program, open a file or a connection when Python loads them */
     static const char *const bad[] = {"cos\nsystem\n(Vtouch /tmp/ran\ntR.", "(Vtouch /tmp/ran\nios\nsystem\n.", "(cos\nsystem\nVtouch /tmp/ran\no.", "\x80\x04\x8c\x08" "builtins\x8c\x04" "eval\x93\x8c\x03" "1+1\x85R.",
-        "cbuiltins\nopen\n(V/etc/passwd\ntR.", "csocket\ncreate_connection\n((V127.0.0.1\nI9\nttR.", "\x80\x02" "cctypes\nCDLL\n(Vlibc.so.6\ntR.", "\x80\x02\x82\x05)R."};
+        "cbuiltins\nopen\n(V/etc/passwd\ntR.", "csocket\ncreate_connection\n((V127.0.0.1\nI9\nttR.", ("\x80\x02" "cctypes\nCDLL\n(Vlibc.so.6\ntR."), "\x80\x02\x82\x05)R."};
     for (size_t k = 0; k < sizeof bad / sizeof *bad; k++) {
         W5In in[3]; W5Keep keep = {0}; uint32_t m = 0; char *notes = NULL, e[300] = ""; const W5FileOpt o = {0};
         memset(in, 0, sizeof in);

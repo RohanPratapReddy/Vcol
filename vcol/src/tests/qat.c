@@ -59,7 +59,7 @@ static int twins(uint8_t *f, uint8_t *g, size_t n) {
 }
 static W5In in[4]; static int64_t *num; static double *real; static uint8_t *text; static uint64_t *ends;
 static void table(void) {
-    static const char *const word[] = {"apple ", "pear tree ", "the quick brown fox ", "vcol ", "accelerator ", "12:30 ", "\xc3\xbc" "ber "};
+    static const char *const word[] = {"apple ", "pear tree ", "the quick brown fox ", "vcol ", "accelerator ", "12:30 ", ("\xc3\xbc" "ber ")};
     uint64_t s = 5, n = 0;
     num = (int64_t *)malloc(ROWS * 8); real = (double *)malloc(ROWS * 8); text = (uint8_t *)malloc(ROWS * 80); ends = (uint64_t *)malloc(ROWS * 8);
     if (!num || !real || !text || !ends) exit(2);
