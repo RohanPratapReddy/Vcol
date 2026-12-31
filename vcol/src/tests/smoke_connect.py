@@ -9,7 +9,7 @@ import tempfile
 import time
 import traceback
 
-HOME = tempfile.TemporaryDirectory(prefix="vcol_home_", ignore_cleanup_errors=True)      # not the file of users of this computer
+HOME = tempfile.TemporaryDirectory(prefix="vcol_home_", **({"ignore_cleanup_errors": True} if sys.version_info >= (3, 10) else {}))      # not the file of users of this computer
 for what in "DATA", "CONFIG", "STATE":
     os.environ["VCOL_%s_DIR" % what] = os.path.join(HOME.name, what.lower())
     os.mkdir(os.environ["VCOL_%s_DIR" % what], 0o700)

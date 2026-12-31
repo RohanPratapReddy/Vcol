@@ -84,7 +84,7 @@ static int vaf_put(Vaf *v, FILE *f, const uint8_t *p, uint64_t n) {
 }
 static int vaf_shut(Vaf *v, FILE *f, char *path, uint32_t mode, int64_t time, int rc) {      /* rc: 0; 1: damaged, it goes again; < 0 */
     if (fclose(f) && !rc) rc = vu_fail(v->err, v->errlen, VU_E_FULL, "it cannot be unpacked: is the disk full?");
-    if (rc) (void)v9_unlink(path); else { (void)chmod(path, (mode_t)((mode & 0777) | 0600)); vat_times(path, time, 0); }
+    if (rc) (void)v9_unlink(path); else { (void)chmod(path, (mode & 0777) | 0600); vat_times(path, time, 0); }
     free(path); return rc < 0 ? rc : VU_OK;
 }
 static void vaf_dir(Vaf *v, const char *rel, uint32_t mode, int64_t time) { if (!vaf_dirs(v, rel, 1)) VAC_PUSH(v->d, v->nd, v->cd, ((VafDir){vac_join(v->dir, rel), mode, time})); }
@@ -126,7 +126,7 @@ static int vaf_finish(Vaf *v) {                                       /* hard li
         if (bad) vac_note(v->r, l->path, VU_E_EXISTS, "a folder has this name");
         free(p);
     }
-    for (uint64_t k = v->nd; k-- && !rc;) { (void)chmod(v->d[k].path, (mode_t)((v->d[k].mode & 0777) | 0700)); vat_times(v->d[k].path, v->d[k].time, 0); }      /* what is in them first: writing changes their time */
+    for (uint64_t k = v->nd; k-- && !rc;) { (void)chmod(v->d[k].path, (v->d[k].mode & 0777) | 0700); vat_times(v->d[k].path, v->d[k].time, 0); }      /* what is in them first: writing changes their time */
     return rc;
 }
 static void vaf_sweep(const char *dir, int deep) {                    /* the folder that was made here goes, with all in it. No link is followed */

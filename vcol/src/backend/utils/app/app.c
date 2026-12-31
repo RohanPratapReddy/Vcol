@@ -958,7 +958,11 @@ static int wap_folder(Wap *a, const char *path, uint32_t *no, char *err, size_t 
 #endif
     for (size_t z = strlen(full); z > 1 && full[z - 1] == '/'; z--) full[z - 1] = 0;
     if (!V9_ISDIR(st.st_mode)) return vu_fail(err, errlen, VU_E_ARG, "%s: not a folder", path);
-    if (!strcmp(full, "/")) return vu_fail(err, errlen, VU_E_ARG, "not the whole disk: name a folder");
+    int disk = !strcmp(full, "/");
+#ifdef _WIN32
+    disk |= full[0] && full[1] == ':' && !full[2];                    /* C:/ without its stroke */
+#endif
+    if (disk) return vu_fail(err, errlen, VU_E_ARG, "not the whole disk: name a folder");
     const char *s = strrchr(full, '/'); const uint32_t n = a->nfolder; s = s ? s + 1 : full;
     if (no) for (uint32_t k = 0; k < n; k++) if (!strcmp(a->folder[k].root, full)) { *no = k; return VU_OK; }
     a->folder[n].root = vu_dup(full, strlen(full)); a->folder[n].name = vk()->utf8((const uint8_t *)s, strlen(s)) ? vu_dup(s, strlen(s)) : vu_dup("folder", 6);

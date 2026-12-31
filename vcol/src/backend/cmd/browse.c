@@ -45,7 +45,9 @@ static int c_tab(const char *url) {
     return c_shell(w, NULL);
 }
 #else
+#ifndef __APPLE__
 static int c_wsl(void) { return getenv("WSL_DISTRO_NAME") && !access("/mnt/c/Windows/System32/rundll32.exe", X_OK); }      /* then it is a browser of Windows */
+#endif
 static int c_screen(void) {                                           /* logged in from afar: there is no screen here */
 #ifdef __APPLE__
     return 1;
