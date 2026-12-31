@@ -8,7 +8,8 @@
 #define O_ADDON {0, "with", CO_TEXT, "PROGRAM", "add: the interpreter that runs the wrapper, like /usr/bin/python3"}, \
     {0, "set", CO_TEXT, "CONDITIONS", "add: when, where and how it may be used, like 'until=2027-06-30 use=video'; again for more"}, \
     {0, "off", CO_FLAG, NULL, "add: register it, but do not switch it on"}, {0, "show", CO_FLAG, NULL, "run: only the command that it would become"}, \
-    {0, "from", CO_TEXT, "SECONDS", "run: from here"}, {0, "to", CO_TEXT, "SECONDS", "run: up to here"}, {0, "size", CO_TEXT, "WxH", "run --show: the size that is asked for"}
+    {0, "from", CO_TEXT, "SECONDS", "run: from here"}, {0, "to", CO_TEXT, "SECONDS", "run: up to here"}, {0, "size", CO_TEXT, "WxH", "run --show: the size that is asked for"}, \
+    {0, "words", CO_TEXT, "FILE", "attach: what the functions of a library take and give (JSON), for C, C++, Rust, or where types are missing"}
 
 static const char c_addon_help[] =
     "An add-on is a program that you bring along: it reads films, pictures, sounds or tags that Vcol has no decoder for, or finds things in\n"
@@ -22,7 +23,14 @@ static const char c_addon_help[] =
     "  vcol addon on|off|remove|test NAME\n"
     "  vcol addon run NAME video.frames film.mp4 --to 2    one command by hand, as a query would use it\n"
     "  vcol addon unlink NAME                              out of addon.json and of Vcol\n"
-    "  vcol addon sync [NAME]                              after you changed config/addon.json by hand: checks it and asks\n\n"
+    "  vcol addon functions [NAME]                         functions for formulas and SQL, such as SHOP.PRICE\n"
+    "  vcol addon try SHOP.PRICE 100 0.2                   calls one by hand, with values read as its inputs say (-- before -1)\n"
+    "  vcol addon sync [NAME]                              after you changed config/addon.json by hand: checks it and asks\n"
+    "  vcol addon attach shop python ./pricing java ./tax.jar   libraries as add-ons shop-python, shop-java: SHOP.NET(..) in formulas\n"
+    "  vcol addon attach shop cpp ./libpricing --words pricing.json   C, C++ and Rust always need words; built with your compiler (vcol dev)\n"
+    "  vcol addon look shop-python                         what its host found: ready, needs a word, not possible, and why\n\n"
+    "Languages: python, javascript, typescript, java, kotlin, ruby, c, cpp, rust. Vcol brings a small host for each, not the language, and\n"
+    "installs nothing: pip, npm, gem or cargo are yours to run, before. Finding the functions loads the library behind the locks.\n\n"
     "All of them stand in config/addon.json (vcol setup --where says which one), which you may also change by hand. What you delete\n"
     "there or switch off with \"on\": false does not start any more, at once. What you write there yourself starts only after vcol addon sync.\n"
     "Each entry has a hash of the file behind its link, made with a secret number of Vcol: when the file, the link or the hash is\n"
@@ -109,6 +117,56 @@ static int c_addon_add(const CArgs *a, const char *path) {
     const int rc = c_addon_add_as(a, c_path(path), with ? c_path(with) : NULL, (const char *)set.p, c_has(a, "off"));
     free(set.p);
     return rc;
+}
+/* vcol addon attach NAME LANG PATH [LANG PATH ..]: each library becomes the add-on NAME-LANG, through the same add as any other */
+static int c_addon_attach(const CArgs *a) {
+    const char *words = c_opt(a, "words");
+    if (a->n < 4 || (a->n - 2) % 2) return c_usage("vcol addon attach NAME LANGUAGE PATH [LANGUAGE PATH ..] [--words FILE]");
+    if (words && a->n != 4) return c_usage("--words belongs to one library: attach them one by one");
+    WJBuf set = {NULL, 0, 0};
+    for (uint32_t k = 0; k < a->nv; k++) if (!strcmp(a->v[k].o->name, "set")) { a->v[k].seen = 1; if (set.n) c_put(&set, " "); c_put(&set, a->v[k].val); }
+    wjb_put(&set, "", 1);
+    int rc = CX_OK;
+    for (uint32_t k = 2; k + 1 < a->n && rc == CX_OK; k += 2) {
+        char err[512] = "", *stage = NULL, *with = NULL, *full = NULL;
+        const int why = vcol_addon_attach(a->pos[k], a->pos[1], c_path(a->pos[k + 1]), words ? c_path(words) : NULL, &stage, &with, &full, err, sizeof err);
+        if (why) { rc = c_say(why, "%s: %s", a->pos[k + 1], err); break; }
+        c_note("%s becomes the add-on %s", a->pos[k + 1], full);
+        rc = c_addon_add_as(a, stage, with, (const char *)set.p, c_has(a, "off"));
+        vcol_addon_attach_done(stage);
+        if (rc == CX_OK) c_note("what its host found, and what needs a word: vcol addon look %s", full);
+        free(stage); free(with); free(full);
+    }
+    free(set.p);
+    return rc;
+}
+/* vcol addon look NAME: the three groups of the host as one table */
+static int c_addon_look(const CArgs *a, const char *name) {
+    static const char *const keys[] = {"group", "call", "name", "why", NULL}, *const groups[] = {"ready", "word", "not"}, *const shown[] = {"ready", "needs a word", "not possible"};
+    char err[512] = "", *out = NULL;
+    int why;
+    if ((why = vcol_addon_tell(6, name, &out, err, sizeof err))) return c_addon_bad(why, err);
+    WJDoc d; wj_init(&d);
+    const int64_t x = wj_parse(&d, (const uint8_t *)out, strlen(out));
+    WJBuf rows = {NULL, 0, 0};
+    c_put(&rows, "[");
+    int any = 0;
+    for (int g = 0; g < 3 && x >= 0; g++) {
+        const int64_t l = c_member(&d, x, groups[g]);
+        if (l < 0 || d.node[l].t != WJ_ARR) continue;
+        uint64_t i = (uint64_t)l + 1;
+        for (uint32_t k = 0; k < d.node[l].n; k++, i = wj_next(&d, i)) {
+            c_put(&rows, any++ ? ",{\"group\":" : "{\"group\":"); wj_quote((const uint8_t *)shown[g], strlen(shown[g]), 0, &rows);
+            for (int f = 1; f < 4; f++) { const int64_t v = c_member(&d, (int64_t)i, keys[f]); if (v < 0) continue; c_put(&rows, ","); wj_quote((const uint8_t *)keys[f], strlen(keys[f]), 0, &rows); c_put(&rows, ":"); wj_dump(&d, (uint64_t)v, 0, &rows); }
+            c_put(&rows, "}");
+        }
+    }
+    c_put(&rows, "]"); wjb_put(&rows, "", 1);
+    wj_free(&d); vcol_addon_free(out);
+    const uint64_t n = c_addon_list(a, (const char *)rows.p, NULL, keys);
+    free(rows.p);
+    if (!n) c_note("its host found no function");
+    return n ? CX_OK : CX_NONE;
 }
 /* vcol addon sync: addon.json and the registry say the same afterwards. What was changed by hand is checked; what allows more is asked */
 static int c_addon_sync(const CArgs *a) {
@@ -202,14 +260,16 @@ static int c_addon_run(const CArgs *a) {
 static int c_addon(CArgs *a) {
     static const struct { const char *name; uint32_t least, most; const char *use; } sub[] = {{"add", 1, 1, "PATH [--with PROGRAM] [--set CONDITIONS]"}, {"list", 0, 0, ""}, {"table", 0, 1, "[NAME]"}, {"test", 1, 1, "NAME"},
         {"on", 1, 1, "NAME"}, {"off", 1, 1, "NAME"}, {"remove", 1, 1, "NAME"}, {"set", 2, 2, "NAME CONDITIONS"}, {"run", 3, 3, "NAME OPERATION FILE"},
-        {"sync", 0, 1, "[NAME]"}, {"unlink", 1, 1, "NAME"}};
+        {"sync", 0, 1, "[NAME]"}, {"unlink", 1, 1, "NAME"}, {"functions", 0, 1, "[NAME]"}, {"try", 1, 65, "ADDON.FUNCTION [VALUE ..]"},
+        {"attach", 3, 19, "NAME LANGUAGE PATH [LANGUAGE PATH ..] [--words FILE]"}, {"look", 1, 1, "NAME"}};
+    static const char *const fns[] = {"name", "kind", "inputs", "result", "state", "about", NULL};
     static const char *const list[] = {"name", "version", "state", "utilities", "conditions", "locks", "hardware", "starts programs", "licence", "source", "sha256", "addon.json", NULL}, *const tests[] = {"result", NULL};
     const char *what = a->pos[0], *name = a->n > 1 ? a->pos[1] : NULL;
     const int n = (int)(sizeof sub / sizeof *sub);
     char err[512] = "", *out = NULL;
     int k = 0, why, wider = 0;
     while (k < n && strcmp(sub[k].name, what)) k++;
-    if (k == n) return c_usage("'%s' is none of add, list, table, test, on, off, remove, set, run, sync, unlink", what);
+    if (k == n) return c_usage("'%s' is none of add, list, table, test, on, off, remove, set, run, sync, unlink, functions, try, attach, look", what);
     if (a->n - 1 < sub[k].least || a->n - 1 > sub[k].most) return c_usage("vcol addon %s %s", what, sub[k].use);
     if ((why = vcol_addons_ready(err, sizeof err))) return c_addon_bad(why, err);
     switch (k) {
@@ -238,6 +298,21 @@ static int c_addon(CArgs *a) {
         return CX_OK;
     case 8: return c_addon_run(a);
     case 9: return c_addon_sync(a);
+    case 11: {
+        if ((why = vcol_addon_tell(5, name, &out, err, sizeof err))) return c_addon_bad(why, err);
+        const uint64_t rows = c_addon_list(a, out, NULL, fns);
+        vcol_addon_free(out);
+        if (!rows) c_note(name ? "%s has no functions, or is not added" : "no add-on has functions (vcol addon add PATH)", name);
+        return rows ? CX_OK : CX_NONE;
+    }
+    case 12: {
+        int rc = vcol_addon_try(name, (const char *const *)&a->pos[2], a->n - 2, &out, err, sizeof err);
+        if (rc) return c_say(rc, "%s", err);
+        WJBuf b = {NULL, 0, 0}; c_put(&b, out); c_json_line(&b); free(b.p); free(out);
+        return CX_OK;
+    }
+    case 13: return c_addon_attach(a);
+    case 14: return c_addon_look(a, name);
     default:
         if ((why = vcol_addon_sync(4, name, NULL, err, sizeof err))) return c_addon_bad(why, err);
         c_note("%s is unlinked: out of addon.json, and Vcol's copy of it is gone. What it was copied from stays", name);

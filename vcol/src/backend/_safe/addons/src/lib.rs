@@ -21,17 +21,21 @@
 #![deny(unsafe_code)]
 
 pub mod author;
+pub mod columns;
 pub mod conditions;
 pub mod description;
 #[allow(unsafe_code)]
 pub mod ffi;
+pub mod functions;
 pub mod message;
 pub mod json;
 #[cfg_attr(windows, allow(unsafe_code))]
 pub mod keystore;
+pub mod libraries;
 pub mod secrets;
 pub mod picture;
 pub mod process;
+pub mod programs;
 pub mod registry;
 pub mod table;
 pub mod wire;

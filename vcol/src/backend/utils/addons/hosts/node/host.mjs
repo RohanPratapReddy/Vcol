@@ -1,0 +1,188 @@
+// host.mjs: the host for libraries in JavaScript and TypeScript (.dmp/design/addon-libraries.md). `vcol addon attach NAME --node DIR` lays it beside a copy of the library and
+// functions.json, and registers the folder as an add-on; Vcol starts it behind its locks. It speaks the messages of addon-functions.md section 6, like vcol_addon.py.
+// JavaScript says no types: they come from the words of the user, or from simple lines of a .d.ts file: export function f(a: number, b: string): number;
+// Anything more complicated needs a word. Vcol never guesses.
+import { readFileSync, existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const [HELLO, CALL, DESCRIPTION, IS, REFUSED, COLUMNS, FAILED] = [1, 8, 64, 65, 67, 73, 74];
+const T = { number: 1, whole: 2, decimal: 3, text: 4, yesno: 5, date: 6, time: 7, bytes: 8, list: 9 };
+const SIZE = { 1: 8, 2: 8, 6: 8, 7: 8, 3: 16, 5: 1 };
+const KIND = { row: 1, all: 2, list: 3 };
+const fns = [];
+
+function parseType(s) {
+  s = String(s).trim();
+  if (s.startsWith('list of ')) { const k = T[s.slice(8).trim()]; if (![1, 2, 5, 6, 7].includes(k)) throw new Error(`a list of ${s.slice(8)} is not possible yet`); return [9, k]; }
+  if (s.startsWith('decimal')) return [3, Number(s.slice(7).replace(/[() ]/g, '') || 2)];
+  if (!(s in T) || s === 'list') throw new Error(`'${s}' is no type`);
+  return [T[s], 0];
+}
+const TS = { number: 'number', string: 'text', boolean: 'yesno', bigint: 'whole', Date: 'time', Uint8Array: 'bytes', 'number[]': 'list of number', Float64Array: 'list of number' };
+function fromDts(text) {                                            // name -> {in: [[name, type, optional]], out}
+  const out = new Map();
+  const re = /export\s+(?:declare\s+)?function\s+([A-Za-z_]\w*)\s*\(([^()]*)\)\s*:\s*(?:Promise<\s*)?([\w\[\]]+)\s*>?\s*;/g;
+  for (const m of text.matchAll(re)) {
+    const ins = []; let ok = true;
+    for (const p of m[2].split(',').map((x) => x.trim()).filter(Boolean)) {
+      const q = /^([A-Za-z_]\w*)(\?)?\s*:\s*([\w\[\]]+)$/.exec(p);
+      if (!q || !TS[q[3]]) { ok = false; break; }
+      ins.push([q[1], TS[q[3]], q[2] ? 'null' : null]);
+    }
+    if (ok && TS[m[3]]) out.set(m[1], { in: ins, out: TS[m[3]] });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- bytes
+const u8 = (v) => Buffer.from([v]);
+const u16 = (v) => { const b = Buffer.alloc(2); b.writeUInt16LE(v); return b; };
+const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v); return b; };
+const text = (s) => { const b = Buffer.from(String(s), 'utf8'); return Buffer.concat([u32(b.length), b]); };
+function describe(cfg) {
+  const out = [u32(2), text(cfg.addon), text(cfg.version || '1'), text(cfg.licence || ''), u32(0), u32(0), u32(0), text(''), u32(fns.length)];
+  for (const f of fns) {
+    out.push(text(f.name), u32(f.inputs.length));
+    for (const i of f.inputs) out.push(text(i.name), u8(i.t[0]), u8(i.t[1]), u8(i.def !== null ? 1 : 0), text(i.def ?? ''), u8(i.rep ? 1 : 0), u8(0), text(''));
+    out.push(u8(f.out[0]), u8(f.out[1]), u8(1), u8(f.kind), u8(f.same ? 1 : 0), text(f.about));
+  }
+  return Buffer.concat(out);
+}
+function send(kind, body) {
+  let at = 0;
+  do {
+    const n = Math.min(body.length - at, 1 << 20), more = at + n < body.length;
+    process.stdout.write(Buffer.concat([u8(kind | (more ? 128 : 0)), Buffer.alloc(3), u32(n), body.subarray(at, at + n)]));
+    at += n;
+  } while (at < body.length);
+  if (body.length === 0) process.stdout.write(Buffer.concat([u8(kind), Buffer.alloc(3), u32(0)]));
+}
+function readColumns(b, count) {
+  const cols = []; let at = 0;
+  for (let c = 0; c < count; c++) {
+    const kind = b[at], flags = b[at + 1], inner = b[at + 2], rows = b.readUInt32LE(at + 4); at += 8;
+    let blank = null; if (flags & 1) { blank = b.subarray(at, at + ((rows + 7) >> 3)); at += (rows + 7) >> 3; }
+    const v = []; const s = SIZE[kind];
+    if (s) {
+      for (let r = 0; r < rows; r++) {
+        const p = at + s * r;
+        v.push(kind === 1 ? b.readDoubleLE(p) : kind === 2 ? b.readBigInt64LE(p) : kind === 6 ? new Date(Number(b.readBigInt64LE(p)) * 86400000) : kind === 7 ? new Date(Number(b.readBigInt64LE(p) / 1000n)) : kind === 5 ? b[p] !== 0 : (b.readBigInt64LE(p) + (b.readBigInt64LE(p + 8) << 64n)).toString());
+      }
+      at += s * rows;
+    } else {
+      const offs = []; for (let r = 0; r <= rows; r++) offs.push(b.readUInt32LE(at + 4 * r)); at += 4 * (rows + 1);
+      const body = b.subarray(at, at + offs[rows]); at += offs[rows];
+      for (let r = 0; r < rows; r++) {
+        const piece = body.subarray(offs[r], offs[r + 1]);
+        if (kind === 4) v.push(piece.toString('utf8'));
+        else if (kind === 9) { const a = []; const w = SIZE[inner]; for (let k = 0; k + w <= piece.length; k += w) a.push(inner === 1 ? piece.readDoubleLE(k) : inner === 5 ? piece[k] !== 0 : Number(piece.readBigInt64LE(k))); v.push(a); }
+        else v.push(new Uint8Array(piece));
+      }
+    }
+    if (blank) for (let r = 0; r < rows; r++) if ((blank[r >> 3] >> (r & 7)) & 1) v[r] = null;
+    cols.push(v);
+  }
+  return cols;
+}
+function writeColumn([kind, inner], vals) {
+  const rows = vals.length, blank = Buffer.alloc((rows + 7) >> 3); let any = false; const data = [], offs = [0], body = [];
+  vals.forEach((v, r) => {
+    if (v === null || v === undefined) { blank[r >> 3] |= 1 << (r & 7); any = true; }
+    const s = SIZE[kind], none = v === null || v === undefined;
+    if (s) {
+      const b = Buffer.alloc(s);
+      if (!none) {
+        if (kind === 1) { if (typeof v !== 'number') throw new Error(`${typeof v} where a number was described`); b.writeDoubleLE(v); }
+        else if (kind === 2) { const x = typeof v === 'bigint' ? v : Number.isSafeInteger(v) ? BigInt(v) : null; if (x === null) throw new Error(`${v} is no whole number`); b.writeBigInt64LE(x); }
+        else if (kind === 6) b.writeBigInt64LE(BigInt(Math.floor(v.getTime() / 86400000)));
+        else if (kind === 7) b.writeBigInt64LE(BigInt(v.getTime()) * 1000n);
+        else if (kind === 5) b[0] = v ? 1 : 0;
+        else { const x = BigInt(Math.round(Number(v) * 10 ** inner)); b.writeBigInt64LE(BigInt.asIntN(64, x)); b.writeBigInt64LE(x < 0n ? -1n : 0n, 8); }
+      }
+      data.push(b);
+    } else {
+      let piece = Buffer.alloc(0);
+      if (!none) {
+        if (kind === 4) piece = Buffer.from(String(v), 'utf8');
+        else if (kind === 9) { const w = SIZE[inner]; piece = Buffer.alloc(w * v.length); v.forEach((x, k) => (inner === 1 ? piece.writeDoubleLE(x, k * w) : inner === 5 ? (piece[k] = x ? 1 : 0) : piece.writeBigInt64LE(BigInt(x), k * w))); }
+        else piece = Buffer.from(v);
+      }
+      body.push(piece); offs.push(offs[offs.length - 1] + piece.length);
+    }
+  });
+  const head = Buffer.concat([u8(kind), u8(any ? 1 : 0), u8(inner), u8(0), u32(rows)]);
+  const tail = SIZE[kind] ? Buffer.concat(data) : Buffer.concat([...offs.map(u32), ...body]);
+  return Buffer.concat([head, any ? blank : Buffer.alloc(0), tail]);
+}
+
+// ---------------------------------------------------------------- finding
+async function find(cfg) {
+  const words = new Map((cfg.func || []).filter((w) => w && w.call).map((w) => [w.call, w]));
+  const ready = [], word = [], never = [], seen = new Set();
+  for (const m of cfg.modules || []) {
+    const file = join(HERE, 'lib', m); let mod;
+    try { mod = await import(pathToFileURL(file).href); } catch (e) { never.push({ call: m, why: `it cannot be loaded: ${String(e.message || e).slice(0, 160)}` }); continue; }
+    const dts = [file.replace(/\.(m?[jt]s)$/, '.d.ts'), file.replace(/\.(m?js)$/, '.d.mts')].find((p) => existsSync(p));
+    const types = file.endsWith('.ts') ? fromDts(readFileSync(file, 'utf8').replace(/\{[^]*?\n\}/g, ';')) : dts ? fromDts(readFileSync(dts, 'utf8')) : new Map();
+    for (const [n, f] of Object.entries(mod)) {
+      if (typeof f !== 'function' || n.startsWith('_') || /^class\s/.test(Function.prototype.toString.call(f))) continue;
+      const call = `${m}.${n}`; seen.add(call);
+      const w = words.get(call), t = types.get(n);
+      try {
+        if (w) { if (w.on === false) continue; fns.push({ name: (w.name || n).toUpperCase(), call: f, inputs: (w.in || []).map((i) => ({ name: i.name, t: parseType(i.type), def: i.default ?? null, rep: !!i.repeated })), out: parseType(w.out), kind: KIND[w.kind || 'row'], same: !!w.same, about: '' }); ready.push({ call, name: (w.name || n).toUpperCase(), from: 'word' }); }
+        else if (t) { fns.push({ name: n.toUpperCase(), call: f, inputs: t.in.map(([a, b, d]) => ({ name: a, t: parseType(b), def: d, rep: false })), out: parseType(t.out), kind: 1, same: false, about: '' }); ready.push({ call, name: n.toUpperCase(), from: 'types' }); }
+        else word.push({ call, why: `JavaScript says no types: give them, or a .d.ts beside it (${f.length} inputs)` });
+      } catch (e) { word.push({ call, why: `the word for it is wrong: ${e.message}` }); }
+    }
+  }
+  for (const c of words.keys()) if (!seen.has(c)) never.push({ call: c, why: 'there is a word for it, and the library has no such function' });
+  return { ready, word, not: never };
+}
+
+// ---------------------------------------------------------------- serving
+async function* messages() {
+  let buf = Buffer.alloc(0), body = [], kind = null;
+  for await (const chunk of process.stdin) {
+    buf = Buffer.concat([buf, chunk]);
+    while (buf.length >= 8) {
+      const n = buf.readUInt32LE(4); if (buf.length < 8 + n) break;
+      const k = buf[0] & 127, more = buf[0] & 128; body.push(buf.subarray(8, 8 + n)); kind = k; buf = buf.subarray(8 + n);
+      if (!more) { yield [kind, Buffer.concat(body)]; body = []; }
+    }
+  }
+}
+// whole numbers come as bigint; a function of JavaScript expects a number, which is exact up to 2^53. Beyond that it stays a bigint
+const plain = (v) => (typeof v === 'bigint' && v >= -(2n ** 53n) && v <= 2n ** 53n ? Number(v) : v);
+async function serve(cfg) {
+  const about = describe(cfg); let pieces = null;
+  for await (const [kind, b] of messages()) {
+    if (kind === HELLO) { send(IS, about); continue; }
+    if (kind !== CALL) { send(REFUSED, Buffer.concat([u8(1), text('this add-on has only functions')])); continue; }
+    const index = b.readUInt32LE(0), rows = b.readUInt32LE(4), count = b.readUInt16LE(8), more = b[10];
+    const f = fns[index]; let cols = readColumns(b.subarray(12), count);
+    if (f.kind !== 1) { pieces = pieces ? pieces.map((p, k) => p.concat(cols[k])) : cols; if (more) continue; cols = pieces; pieces = null; }
+    try {
+      const failed = []; let out;
+      if (f.kind === 1) {
+        out = [];
+        for (let r = 0; r < rows; r++) {
+          try { out.push(await f.call(...cols.map((c, k) => plain(c[r])))); }
+          catch (e) { out.push(null); failed.push([r, `${e.name}: ${e.message}`.slice(0, 200)]); }
+        }
+      } else { const v = await f.call(...cols); out = f.kind === 2 ? [v] : Array.from(v); }
+      for (const [r, t] of failed) send(FAILED, Buffer.concat([u32(r), text(t)]));
+      send(COLUMNS, Buffer.concat([u16(1), writeColumn(f.out, out)]));
+    } catch (e) { send(FAILED, Buffer.concat([u32(0xffffffff), text(`${e.name}: ${e.message}`.slice(0, 200))])); }
+  }
+}
+
+const cfg = JSON.parse(readFileSync(join(HERE, 'functions.json'), 'utf8'));
+const look = await find(cfg);
+const word = process.argv[2];
+if (word === 'look') process.stdout.write(JSON.stringify(look));
+else if (word === 'describe') { if (!fns.length) { process.stderr.write('no function is ready: vcol addon look\n'); process.exit(1); } send(DESCRIPTION, describe(cfg)); }
+else if (word === 'check') process.exit(0);
+else if (word === 'serve') await serve(cfg);
+else { process.stderr.write('this is a host of Vcol for libraries in JavaScript\n'); process.exit(2); }

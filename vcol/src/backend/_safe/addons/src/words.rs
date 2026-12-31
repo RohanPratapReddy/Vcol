@@ -122,12 +122,13 @@ pub(crate) use listed;
 
 listed! {
     /// What add-ons are for. There is nothing else.
-    Use { Video = 1, "video"; Picture = 2, "picture"; Sound = 3, "sound"; Tags = 4, "tags"; Detection = 5, "detection"; }
+    Use { Video = 1, "video"; Picture = 2, "picture"; Sound = 3, "sound"; Tags = 4, "tags"; Detection = 5, "detection"; Functions = 6, "functions"; }
 }
 listed! {
     /// The commands of Vcol. The many functions for media need only these. The numbers also stand in utils/addons/addons.h.
     Operation {
         VideoFrames = 1, "video.frames"; PictureDecode = 2, "picture.decode"; SoundSamples = 3, "sound.samples"; TagsRead = 4, "tags.read"; DetectFind = 5, "detect.find";
+        FunctionRow = 6, "function.row"; FunctionAll = 7, "function.all"; FunctionList = 8, "function.list";
     }
 }
 impl Operation {
@@ -138,6 +139,7 @@ impl Operation {
             Operation::SoundSamples => Use::Sound,
             Operation::TagsRead => Use::Tags,
             Operation::DetectFind => Use::Detection,
+            Operation::FunctionRow | Operation::FunctionAll | Operation::FunctionList => Use::Functions,
         }
     }
 }

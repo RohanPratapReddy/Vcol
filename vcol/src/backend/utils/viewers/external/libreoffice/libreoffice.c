@@ -34,17 +34,20 @@ static int lof_of(const char *name) { const char *e = lkn_end(name); for (int k 
 static const char *lof_filter(const char *to, int family, const char **end) { for (size_t k = 0; k < LOF_WRITES; k++) if (!strcasecmp(lof_writes[k].end, to)) { *end = lof_writes[k].end; return lof_writes[k].by[family]; } return NULL; }
 
 /* its settings for this run: a profile that is made anew each time, so nothing a file did stays, and several can run at once */
-static int lof_profile(const XtnRoom *r, char **url, char *err, size_t errlen) {
+static int lof_profile_in(char *dir, char **url, char *err, size_t errlen);
+static int lof_profile(const XtnRoom *r, char **url, char *err, size_t errlen) { return lof_profile_in(xtn_at(r, "home", "profile"), url, err, errlen); }
+/* dir: the profile (taken over and freed). Its settings are written anew each time, also into a profile that stays (utils/addons/hosts/office) */
+static int lof_profile_in(char *dir, char **url, char *err, size_t errlen) {
     static const char head[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<oor:items xmlns:oor=\"http://openoffice.org/2001/registry\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n";
     static const struct { const char *path, *name, *value; } set[] = {
         {"Office.Common/Security/Scripting", "DisableMacrosExecution", "true"}, {"Office.Common/Security/Scripting", "MacroSecurityLevel", "3"}, {"Office.Common/Security/Scripting", "DisableActiveContent", "true"},
         {"Office.Common/Security/Scripting", "BlockUntrustedRefererLinks", "true"}, {"Office.Common/Security/Scripting", "DisablePythonRuntime", "true"}, {"Office.Java/VirtualMachine", "Enable", "false"},
         {"Office.Writer/Content/Update", "Link", "2"}, {"Office.Calc/Content/Update", "Link", "2"}, {"Office.Common/Misc", "FirstRun", "false"},
         {"Inet/Settings", "ooInetProxyType", "2"}, {"Inet/Settings", "ooInetHTTPProxyName", "127.0.0.1"}, {"Inet/Settings", "ooInetHTTPProxyPort", "9"}, {"Inet/Settings", "ooInetHTTPSProxyName", "127.0.0.1"}, {"Inet/Settings", "ooInetHTTPSProxyPort", "9"}, {"Inet/Settings", "ooInetNoProxy", ""}};
-    WJBuf o = {NULL, 0, 0}, u = {NULL, 0, 0}; char *dir = xtn_at(r, "home", "profile"), *user = vu_path(dir, "user"), *file = vu_path(user, "registrymodifications.xcu"); int rc = VU_OK;
+    WJBuf o = {NULL, 0, 0}, u = {NULL, 0, 0}; char *user = vu_path(dir, "user"), *file = vu_path(user, "registrymodifications.xcu"); int rc = VU_OK;
     vu_s(&o, head); for (size_t k = 0; k < sizeof set / sizeof *set; k++) vu_f(&o, "<item oor:path=\"/org.openoffice.%s\"><prop oor:name=\"%s\" oor:op=\"fuse\"><value>%s</value></prop></item>\n", set[k].path, set[k].name, set[k].value);
     vu_s(&o, "</oor:items>\n");
-    if (v9_mkdir_own(dir) || v9_mkdir_own(user)) rc = VU_SYS(dir); else rc = vu_put_file(file, o.p, o.n, VU_CREATE, 0, err, errlen);
+    if ((v9_mkdir_own(dir) && errno != EEXIST) || (v9_mkdir_own(user) && errno != EEXIST)) rc = VU_SYS(dir); else { unlink(file); rc = vu_put_file(file, o.p, o.n, VU_CREATE, 0, err, errlen); }
     const char *p = xtn_plain(dir); vu_s(&u, *p == '/' ? "file://" : "file:///");
     for (; *p; p++) { const uint8_t c = (uint8_t)*p; if (c == '\\') vu_s(&u, "/"); else if (isalnum(c) || strchr("/-_.~:", c)) wjb_put(&u, &c, 1); else vu_f(&u, "%%%02X", c); }
     wjb_put(&u, "", 1); *url = (char *)u.p; free(o.p); free(dir); free(user); free(file); return rc;

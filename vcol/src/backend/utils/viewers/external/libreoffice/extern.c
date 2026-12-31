@@ -237,7 +237,7 @@ static void xtn_num(XtnArgs *a, const char *before, int64_t n, const char *behin
 static void xtn_args_free(XtnArgs *a) { for (uint32_t k = 0; k < a->m; k++) free(a->mine[k]); free(a->mine); free(a->v); memset(a, 0, sizeof *a); }
 
 /* in: a file that it reads as its input, NULL: nothing. heard: what it writes to its output, piece by piece; not 0: enough, it is ended. done, total: how far it is, for whoever started this work (v9_step) */
-typedef struct { const char *in; int (*heard)(void *ctx, const uint8_t *p, size_t n); void *ctx; uint64_t limit_ms, done, total; } XtnRun;
+typedef struct { const char *in; int (*heard)(void *ctx, const uint8_t *p, size_t n); void *ctx; uint64_t limit_ms, done, total; const char *reads[4]; int nreads; const char *writes[2]; int nwrites; } XtnRun;      /* reads: files it may read besides its room, such as the film it is given by name; writes: folders it may change besides its room (the profile of utils/addons/hosts/office) */
 static int xtn_into(void *ctx, const uint8_t *p, size_t n) { WJBuf *b = (WJBuf *)ctx; if (b->n + n > 64u << 20) return 1; wjb_put(b, p, n); return 0; }
 
 /* what it may know of the environment. Its home and its folder for temporary files are its own, and the way to the network leads nowhere: files can name pictures that lie elsewhere, and whoever put them there would hear of it */
@@ -342,9 +342,69 @@ static int xtn_go(const XtnRoom *r, const char *const *argv, char **env, XtnRun 
     close(p[0]); free(b); return VU_OK;
 }
 #endif
+/* LibreOffice and ffmpeg run behind the locks of utils/addons/work.c (.dmp/design/addon-office-ffmpeg.md section 4): their room is all they may write; their own folder and what they are given
+ * they may read; no network, LibreOffice only sockets of this computer for its own pipe. A lock that cannot be set: it does not start, unless the owner let that lock go for it in addon.json
+ * ("limits": {"locks": "all-but-.."}). Others (git, compilers) have their own ways. *wrapped: the words for the launcher, NULL when it is none of the two */
+#if defined(__linux__)
+#include <sys/un.h>
+/* LibreOffice makes its pipe in /tmp (when access() says it may write there, which the locks do not change; TMPDIR does not move it). Behind the locks it may make it there (sock=/tmp),
+ * not remove it. So Vcol removes, outside the locks, what is left: only sockets of this account named like that pipe, and only when nothing answers on them. A LibreOffice of the user that
+ * runs answers, so its pipe stays */
+static void xtn_office_pipes(void) {
+    DIR *d = opendir("/tmp"); if (!d) return;
+    struct dirent *e; const uid_t me = getuid();
+    while ((e = readdir(d))) {
+        if (strncmp(e->d_name, "OSL_PIPE_", 9) || !strstr(e->d_name, "SingleOfficeIPC_")) continue;
+        struct sockaddr_un u; memset(&u, 0, sizeof u); u.sun_family = AF_UNIX;
+        if (snprintf(u.sun_path, sizeof u.sun_path, "/tmp/%s", e->d_name) >= (int)sizeof u.sun_path) continue;
+        struct stat s; if (lstat(u.sun_path, &s) || !S_ISSOCK(s.st_mode) || s.st_uid != me) continue;
+        const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (fd < 0) continue;
+        const int dead = connect(fd, (struct sockaddr *)&u, sizeof u) && errno == ECONNREFUSED; close(fd);
+        if (dead) unlink(u.sun_path);
+    }
+    closedir(d);
+}
+#else
+static void xtn_office_pipes(void) {}
+#endif
+static const char *xtn_entry_named(const char *name) { return !strcmp(name, "LibreOffice") ? "office" : !strcmp(name, "FFmpeg") || !strcmp(name, "ffprobe") ? "ffmpeg" : NULL; }
+static char *xtn_root(const char *prog) {                             /* the folder that the program comes with: LibreOffice/program/.. , Name.app, or where it lies */
+    char buf[PATH_MAX + 1]; if (!v9_realpath(prog, buf)) return NULL; char *real = vu_dup(buf, strlen(buf));
+    for (char *s = strrchr(real, '/'); s && s != real; s = strrchr(real, '/')) { if (s - real > 4 && !strncmp(s - 4, ".app", 4)) { *s = 0; return real; } *s = 0; if (strstr(real, ".app/")) continue; const char *b = strrchr(real, '/'); if (b && !strcmp(b + 1, "program")) { char *u = strrchr(real, '/'); if (u && u != real) *u = 0; } return real; }
+    return real;
+}
+static int xtn_wrap(const XtnRoom *r, const char *name, const char *const *argv, const XtnRun *w, XtnArgs *a, char *err, size_t errlen) {
+    const char *entry = xtn_entry_named(name); memset(a, 0, sizeof *a); if (!entry) return VU_OK;
+    char *prog = bx_program(), *dir = NULL, e[300]; uint32_t without = 0; int rc = VU_OK;
+    if (!prog) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s runs behind the locks that the program vcol sets, and nobody has said where it is (VCOL_BOX)", name);
+    if (!xtn_settings(&dir, err, errlen) && vcol_addon_program_locks(dir, entry, &without, e, sizeof e)) without = 0;      /* what cannot be read lets nothing go */
+    free(dir);
+    char *root = xtn_root(argv[0]), *hold = xtn_at(r, "tmp", "hold");
+    xtn_mine(a, prog); xtn_arg(a, "__work"); xtn_mine(a, vu_join("dir=", r->dir)); xtn_mine(a, vu_join("write=", r->dir)); xtn_mine(a, vu_join("hold=", hold));
+    if (root) xtn_mine(a, vu_join("read=", root));
+    if (!strcmp(entry, "office")) {                                   /* the packages of Linux keep its settings (registry, sofficerc) in /etc/libreoffice, and fonts are set up in /etc/fonts */
+        static const char *const etc[] = {"/etc/libreoffice", "/etc/fonts"};
+        for (size_t k = 0; k < sizeof etc / sizeof *etc; k++) { struct stat s; if (!stat(etc[k], &s) && S_ISDIR(s.st_mode)) xtn_mine(a, vu_join("read=", etc[k])); }
+#if defined(__linux__)
+        xtn_arg(a, "sock=/tmp");                                      /* its pipe: only a socket may be made there */
+#endif
+    }
+    for (int k = 0; k < w->nreads && k < 4; k++) if (w->reads[k]) xtn_mine(a, vu_join("read=", w->reads[k]));
+    for (int k = 0; k < w->nwrites && k < 2; k++) if (w->writes[k]) xtn_mine(a, vu_join("write=", w->writes[k]));
+    xtn_num(a, "net=", !strcmp(entry, "office") ? 2 : 0, ""); xtn_num(a, "less=", without != 0, ""); xtn_num(a, "memory=", 2048, ""); xtn_num(a, "threads=", 256, ""); xtn_num(a, "parent=", v9_getpid(), "");
+    xtn_arg(a, "--"); xtn_args(a, argv); free(root); free(hold);
+    return rc;
+}
 /* runs it to its end. name: how it is called in messages */
 static int xtn_run(const XtnRoom *r, const char *name, const char *const *argv, XtnRun *w, char *err, size_t errlen) {
-    char **env = xtn_env(r), said[500]; int code = 0, how = XTN_WELL; const int rc = xtn_go(r, argv, env, w, &code, &how, err, errlen);
+    XtnArgs locked; int rc = xtn_wrap(r, name, argv, w, &locked, err, errlen); if (rc) return rc;
+    const int office = xtn_entry_named(name) && !strcmp(xtn_entry_named(name), "office");
+    if (office) xtn_office_pipes();
+    char **env = xtn_env(r), said[500]; int code = 0, how = XTN_WELL; rc = xtn_go(r, locked.v ? locked.v : argv, env, w, &code, &how, err, errlen);
+    /* a new profile: LibreOffice ends with 81 and starts itself again, and that second start finds the pipe of the first, which it could not remove behind the locks. Once more, after cleaning */
+    if (office && !rc && how == XTN_WELL && code) { xtn_office_pipes(); code = 0; rc = xtn_go(r, locked.v ? locked.v : argv, env, w, &code, &how, err, errlen); }
+    xtn_args_free(&locked);
+    if (office) xtn_office_pipes();
     for (size_t k = 0; env[k]; k++) free(env[k]);
     free(env); if (rc) return rc;
     if (how == XTN_STOPPED) return vu_fail(err, errlen, VU_E_OTHER, "stopped");

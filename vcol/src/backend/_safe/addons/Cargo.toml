@@ -22,4 +22,7 @@ zeroize = "1.9.1"
 name = "plain"
 
 [[example]]
+name = "shop"
+
+[[example]]
 name = "trespasser"

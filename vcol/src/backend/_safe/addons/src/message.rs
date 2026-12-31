@@ -8,6 +8,8 @@ use crate::{Refusal, Result};
 
 /// Vcol reads this one and, once it is released, goes on reading it.
 pub const PROTOCOL: u32 = 1;
+/// The same, and functions for formulas (functions.rs). An add-on that has functions speaks it.
+pub const PROTOCOL_FUNCTIONS: u32 = 2;
 
 pub mod kind {
     pub const HELLO: u8 = 1;
@@ -17,6 +19,8 @@ pub mod kind {
     pub const MODEL: u8 = 5;
     pub const LOOK: u8 = 6;
     pub const FINISH: u8 = 7;
+    /// functions: head (function u32, rows u32, columns u16, more u8, 0), then the columns
+    pub const CALL: u8 = 8;
     pub const DESCRIPTION: u8 = 64;
     pub const IS: u8 = 65;
     pub const READY: u8 = 66;
@@ -26,6 +30,10 @@ pub mod kind {
     pub const TAGS: u8 = 70;
     pub const FOUND: u8 = 71;
     pub const DONE: u8 = 72;
+    /// functions: head (columns u16), then the columns of the results
+    pub const COLUMNS: u8 = 73;
+    /// functions: row u32 (u32::MAX: the whole block), text
+    pub const FAILED: u8 = 74;
 }
 
 /// What is wanted, and what is known about it. 0: not known, or does not matter.
@@ -138,7 +146,7 @@ pub fn read_picture(b: Vec<u8>, l: &Limits) -> Result<Picture> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Answer { Description(Box<Description>), Is(Box<Description>), Ready, Picture(Picture), Samples(Samples), Tags(Tags), Found(Vec<Found>), Done, Refused(Refusal) }
+pub enum Answer { Description(Box<Description>), Is(Box<Description>), Ready, Picture(Picture), Samples(Samples), Tags(Tags), Found(Vec<Found>), Done, Refused(Refusal), Columns(u16, Vec<u8>), Failed(u32, String) }
 impl Answer {
     /// `of`: size of the picture in which things are searched.
     pub fn read(k: u8, b: Vec<u8>, l: &Limits, of: (u32, u32)) -> Result<Self> {
@@ -147,6 +155,13 @@ impl Answer {
     }
     fn parse(k: u8, b: Vec<u8>, l: &Limits, of: (u32, u32)) -> Result<Self> {
         if k == kind::PICTURE { return read_picture(b, l).map(Self::Picture); }
+        if k == kind::COLUMNS {                                       // checked by functions.rs, which knows what was asked
+            if b.len() < 2 { return Err(Refusal::Broken("results without a head".into())); }
+            let n = u16::from_le_bytes([b[0], b[1]]);
+            let mut b = b;
+            b.drain(..2);
+            return Ok(Self::Columns(n, b));
+        }
         let mut d = Dec::new(&b);
         let a = match k {
             kind::DESCRIPTION => Self::Description(Box::new(Description::read(&mut d)?)),
@@ -157,6 +172,7 @@ impl Answer {
                 let (time, rate, channels, kind) = (Time::new(d.i64()?, d.u32()?)?, d.u32()?, d.u32()?, SampleKind::from_number(d.u8()?)?);
                 Self::Samples(Samples::new(time, rate, channels, kind, d.rest().to_vec())?)
             }
+            kind::FAILED => Self::Failed(d.u32()?, printable(d.text(4096)?, 200)),
             kind::TAGS => Self::Tags(Tags::new(d.list(Tags::MOST, |d| Ok((d.text(512)?.to_owned(), d.text(1 << 20)?.to_owned())))?)?),
             kind::FOUND => Self::Found(d.list(100_000, |d| Found::new(d.f64()?, d.f64()?, d.f64()?, d.f64()?, d.f64()?, d.text(512)?.to_owned(), of))?),
             kind::REFUSED => {
@@ -184,6 +200,8 @@ impl Answer {
             Self::Tags(t) => { e.list(t.all(), |e, (k, v)| { e.text(k).text(v); }); kind::TAGS }
             Self::Found(v) => { e.list(v, |e, f| { let (n, label) = f.parts(); for x in n { e.f64(x); } e.text(label); }); kind::FOUND }
             Self::Refused(r) => { e.u8(match r { Refusal::Unsupported(_) => 1, Refusal::TooLarge(_) => 3, _ => 2 }).text(&printable(&r.to_string(), 200)); kind::REFUSED }
+            Self::Columns(n, b) => { e.u16(*n); tail = b; kind::COLUMNS }
+            Self::Failed(row, t) => { e.u32(*row).text(t); kind::FAILED }
         };
         (k, e.0, tail)
     }

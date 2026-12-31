@@ -58,6 +58,51 @@ static BlNode *bl_node(BlRead *r, int op) { BlNode *n = (BlNode *)bl_get(r->b, s
 static BlNode *bl_wrong(BlRead *r, const char *f, const char *w) { if (!r->b->bad) { r->b->at = (uint32_t)(r->p - r->t) + 1; char t[300]; snprintf(t, sizeof t, f, w); bl_no(r->b, "%s, at place %u of the formula", t, r->b->at); } return NULL; }
 static void bl_blank(BlRead *r) { while (*r->p == ' ' || *r->p == '\t' || *r->p == '\n' || *r->p == '\r') r->p++; }
 static const BlFn *bl_fn(const char *name) { if (!strncasecmp(name, "_xlfn.", 6)) name += 6; if (!strncasecmp(name, "_xlws.", 6)) name += 6; for (size_t k = 0; k < sizeof bl_fns / sizeof *bl_fns; k++) if (!strcasecmp(bl_fns[k].name, name)) return &bl_fns[k]; return NULL; }
+/* the beginnings of names of built-in functions (T.TEST, NORM.DIST): an add-on with such a name has no functions here (utils/addons/functions.c) */
+static int vfc_taken(const char *prefix) {
+    const size_t n = strlen(prefix); if (!n) return 1;
+    for (size_t k = 0; k < sizeof bl_fns / sizeof *bl_fns; k++) if (!strncasecmp(bl_fns[k].name, prefix, n) && bl_fns[k].name[n] == '.') return 1;
+    return !strcasecmp(prefix, "_xlfn") || !strcasecmp(prefix, "_xlws");
+}
+/* SHOP.PRICE: a function of an add-on, as a function of the table above whose SQL is shop.price(..). NULL: there is none, and b says why. The formula is then not accepted:
+ * nothing stands in for a missing add-on (.dmp/design/addon-functions.md section 11) */
+static const BlFn *bl_addon(Bl *b, const char *name) {
+    const char *dot = strchr(name, '.'); char prefix[64], e[300]; int why = 0;
+    if (!dot || dot == name || (size_t)(dot - name) >= sizeof prefix) return NULL;
+    snprintf(prefix, sizeof prefix, "%.*s", (int)(dot - name), name);
+    if (vfc_taken(prefix)) return NULL;
+    const int host = vho_host(prefix);
+    if (host) {                                                       /* the user's LibreOffice or ffmpeg (utils/addons/hosts): values in, one value out */
+        char *nm = NULL; if (vho_ready(host, e, sizeof e)) { bl_no(b, "%s", e); return NULL; }
+        if (host == 2 && strcasecmp(dot + 1, "filter")) { bl_no(b, "ffmpeg has one function here: FFMPEG.FILTER(picture or sound, filter, options)"); return NULL; }
+        if (host == 1 && vcol_addon_program_check(1, dot + 1, NULL, &nm, e, sizeof e)) { bl_no(b, "%s", e); return NULL; }
+        vcol_addon_free(nm);
+        BlFn *g = (BlFn *)bl_get(b, sizeof *g); char *low = bl_dup(b, name, strlen(name)), *up = bl_dup(b, name, strlen(name));
+        for (char *z = low; *z; z++) if (*z >= 'A' && *z <= 'Z') *z = (char)(*z + 32);
+        for (char *z = up; *z; z++) if (*z >= 'a' && *z <= 'z') *z = (char)(*z - 32);
+        g->name = up; g->group = "add-ons"; g->args = host == 2 ? "value:v filter:t options:t?" : "values:v..."; g->ret = 'v'; g->sql = low; g->text = host == 1 ? "a function of your LibreOffice Calc" : "a filter of your ffmpeg";
+        return g;
+    }
+    if (vcol_addons_ready(e, sizeof e)) { bl_no(b, "%.60s needs the add-ons, and they cannot be read: %s", name, e); return NULL; }
+    VcolAddonAsk ask; memset(&ask, 0, sizeof ask); vcol_addons_clock(&ask.now, &ask.offset);
+    VcolAddonFnInfo i; VcolAddonFn *f = vcol_addon_fn_find(name, &ask, &i, &why, e, sizeof e);
+    if (!f) { bl_no(b, "%s", e); return NULL; }
+    vcol_addon_fn_close(f);                                           /* only looked at: no process was started */
+    if (i.kind != 1) { bl_no(b, "%.60s works over a whole column, and such functions of add-ons are not possible in formulas yet", name); return NULL; }
+    WJBuf a = {0};
+    for (uint32_t k = 0; k < i.inputs && k < 64; k++) {
+        const uint8_t t = i.types[2 * k]; const char c = t == VFC_TEXT ? 't' : t <= VFC_DECIMAL ? 'n' : 'v';
+        char one[40]; snprintf(one, sizeof one, "%sx%u:%c%s", k ? " " : "", k + 1, c, (i.flags[k] & 1) ? "?" : i.most == UINT32_MAX && k + 1 == i.inputs ? "..." : "");
+        vu_s(&a, one);
+    }
+    wjb_put(&a, "", 1);
+    BlFn *g = (BlFn *)bl_get(b, sizeof *g); char *low = bl_dup(b, name, strlen(name));
+    for (char *z = low; *z; z++) if (*z >= 'A' && *z <= 'Z') *z = (char)(*z + 32);
+    char *up = bl_dup(b, name, strlen(name)); for (char *z = up; *z; z++) if (*z >= 'a' && *z <= 'z') *z = (char)(*z - 32);
+    g->name = up; g->group = "add-ons"; g->args = bl_dup(b, a.p, a.n); free(a.p);
+    g->ret = i.result == VFC_TEXT ? 't' : i.result <= VFC_DECIMAL ? 'n' : 'v'; g->sql = low; g->text = "a function of an add-on";
+    return g;
+}
 static int bl_wordy(int c) { return c == '_' || c == '.' || (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z') || c >= 128; }
 /* what stands in [ ]: a name, with ' before a sign that would else mean something, as Excel writes it */
 static char *bl_inside(BlRead *r, int *row) {
@@ -121,7 +166,7 @@ static BlNode *bl_atom(BlRead *r) {
         const struct BlPar *v = c == '\'' || (naming && (*r->p == ',' || *r->p == ';')) ? NULL : bl_par(r->b, name); for (uint32_t k = 0; k < r->nname; k++) if (!strcasecmp(r->name[k], name)) v = NULL;      /* the name nearest to it counts, not the parameter */
         if (v) { BlRead in; memset(&in, 0, sizeof in); in.b = r->b; in.t = in.p = v->text; in.deep = r->deep; const uint32_t at = n->at; if (!(n = bl_atom(&in))) return NULL; n->at = at; } goto done; }
     n->op = BN_CALL; for (uint32_t k = 0; k < r->nname; k++) if (!strcasecmp(r->name[k], name)) { n->op = BN_APPLY; break; }
-    if (n->op == BN_CALL && !(n->fn = bl_fn(name))) {
+    if (n->op == BN_CALL && !(n->fn = bl_fn(name)) && !(n->fn = bl_addon(r->b, name))) {
         char up[70]; snprintf(up, sizeof up, " %.60s ", !strncasecmp(name, "_xlfn.", 6) ? name + 6 : name); for (char *z = up; *z; z++) if (*z >= 'a' && *z <= 'z') *z = (char)(*z - 32);
         r->p -= strlen(name); for (size_t k = 0; k < sizeof bl_not / sizeof *bl_not; k++) if (strstr(bl_not[k].names, up)) { char t[300]; snprintf(t, sizeof t, "%.60s is not for tables: %s", name, bl_not[k].use); return bl_wrong(r, "%s", t); }
         return bl_wrong(r, "there is no function %.60s", name);

@@ -378,6 +378,11 @@ pub fn program(dir: &Path, private: Option<&Path>, name: &str, use_: &str) -> Re
     if let Some(p) = private { crate::secrets::check(p, name, &at, e.hash)?; }
     Ok(Program::On(at))
 }
+/// Which locks its owner lets go for a program (`"limits": {"locks": "all-but-.."}`): bits 1 files, 2 network, 4 programs, 8 memory. Only for viewers and converting; functions never get fewer.
+pub fn program_without(dir: &Path, name: &str) -> Result<u8> {
+    let w = current(dir)?;
+    Ok(w.find(name).and_then(|e| e.limits.as_ref()).map_or(0, |c| c.without))
+}
 /// Links a program (path) or unlinks it (None). The link is made too; `uses` only for a new entry. private: the folder of addon.dat, where a new random number is drawn (this is a yes).
 pub fn set_program(dir: &Path, private: Option<&Path>, name: &str, path: Option<&Path>, uses: &[&str]) -> Result<()> {
     let n = ShortName::new(name)?;

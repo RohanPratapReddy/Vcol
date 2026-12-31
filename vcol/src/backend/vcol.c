@@ -129,6 +129,7 @@ static int flg_check(const char *log, char *err, size_t errlen);      /* utils/f
 #include "table/xlsx.c"                               /* Excel files, in and out */
 #include "workers/workers.h"                       /* tasks: the clean-up below runs as such */
 /* ---- database files (db/db.h): many databases and tables in one file, rules, transactions, conversions */
+#include "utils/addons/functions.c"              /* columns for functions of add-ons, which db/sql/query.c calls in blocks */
 #include "db/db.c"
 #include "utils/dataset/file.c"                    /* the bytes of NAME.dvcol, which goes along with the data */
 #include "db/plain.c"                              /* a plain file read as a database */
@@ -226,7 +227,10 @@ static int flg_check(const char *log, char *err, size_t errlen);      /* utils/f
 #include "utils/viewers/linker.c"                     /* files in a .vcol, opened in other programs. The last ones: the headers of the desktop that it needs have many names */
 #include "utils/viewers/external/libreoffice/libreoffice.c"      /* a LibreOffice of the user, when it was linked */
 #include "utils/viewers/external/ffmpeg/ffmpeg.c"      /* an ffmpeg of the user, when it was linked */
+#include "utils/addons/hosts/office/office.c"         /* OFFICE.. in formulas: functions of the user's Calc, behind the locks */
+#include "utils/addons/hosts/ffmpeg/ffmpeg.c"         /* FFMPEG.FILTER in formulas */
 #include "utils/versioning/external/external.c"      /* a git of the user, for code in a file system, when it was linked */
+#include "utils/addons/attach.c"                      /* libraries in nine languages as add-ons: hosts, glue through vcol_code_glue */
 #include "utils/viewers/viewers.c"                    /* any file in the viewer that fits, also through LibreOffice or ffmpeg */
 #include "utils/viewers/regex/regex.c"                /* patterns, and searching with them in everything */
 #include "utils/viewing/viewing.c"                    /* one way to all viewers; it takes files out and back with the linker */

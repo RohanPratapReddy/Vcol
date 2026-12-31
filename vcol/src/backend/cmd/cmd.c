@@ -319,7 +319,7 @@ static const CCmd c_cmds[] = {
     {"mount", "Databases", "FILE FOLDER", "such a file as a folder or drive of this computer", NULL, co_mount, 2, 2, 0, c_mount},
     {"unmount", "Databases", "FOLDER", "ends that", NULL, co_none, 1, 1, 0, c_unmount},
     {"mounts", "Databases", "", "what is mounted", NULL, co_none, 0, 0, 0, c_mounts_all},
-    {"addon", "Safety", "WHAT ...", "decoders and finders that you bring along", c_addon_help, co_addon, 1, 4, 0, c_addon},
+    {"addon", "Safety", "WHAT ...", "decoders, finders and functions that you bring along", c_addon_help, co_addon, 1, 67, 0, c_addon},
     {"net", "Databases", "WHAT ...", "Vcol files on another machine, encrypted",
         "Both sides have keys: vcol keygen NAME --pq. The server lists the fingerprints it lets in, a line for each: FINGERPRINT RIGHTS [FOLDER].\n"
         "RIGHTS: r read, w change, u send files, f follow a database as a copy.\n\n"

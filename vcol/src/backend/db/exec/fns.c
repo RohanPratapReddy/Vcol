@@ -465,7 +465,8 @@ static const MRe *xr_make(XCtx *c, const XVal *p, const char *opt) {
     if (!(k->re = mr_make(k->text, (uint32_t)p->n, k->opt, &why))) x_no(c, VU_E_DATA, "the pattern '%.*s': %s", (int)(p->n < 60 ? p->n : 60), (const char *)p->v.p, why);
     return k->re;
 }
-void x_done(void) { mr_free(xr_kept.re); free(xr_kept.text); memset(&xr_kept, 0, sizeof xr_kept); }
+static void (*x_done_more)(void);                                    /* sql/query.c: the processes of functions of add-ons end with the command */
+void x_done(void) { if (x_done_more) x_done_more(); mr_free(xr_kept.re); free(xr_kept.text); memset(&xr_kept, 0, sizeof xr_kept); }
 static int xr_flags(XCtx *c, const XVal *f, char opt[8], int *all) { size_t n = 0; *all = 0; for (uint64_t k = 0; f && k < f->n; k++) { const char x = (char)f->v.p[k]; if (x == 'g') *all = 1; else if (strchr("imsx", x) && n < 7) opt[n++] = x; else if (x != 'c' && x != 'n') return x_no(c, VU_E_DATA, "a flag of a pattern is g, i, m, s or x"); } opt[n] = 0; return 0; }
 static int xr_two(XCtx *c, const XVal *a, XVal *t) { if (xs_texts(c, a, 2, t)) return -1; return t[0].n >= UINT32_MAX ? x_no(c, VU_E_LIMIT, "the text is too long for a pattern") : 0; }
 static int xf_match(XCtx *c, const XVal *a, uint32_t n, int how, XVal *o) {    /* how 1: letters of both sizes are the same. regexp_like(text, pattern, flags), ~ */

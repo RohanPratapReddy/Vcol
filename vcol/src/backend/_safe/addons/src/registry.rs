@@ -159,6 +159,8 @@ impl Entry {
         })
     }
     fn dir(&self) -> Result<PathBuf> { Ok(folder()?.join(&self.folder)) }
+    /// Something of it may still be used: a row of its table, or its functions (an add-on may have only functions).
+    fn left(&self) -> bool { self.rows().any(|_| true) || (!self.description.functions.is_empty() && crate::functions::allowed_use(&self.owner)) }
     pub fn launch(&self, limits: Limits, threads: u32, devices: u8, words: Vec<String>) -> Result<Launch> {
         let folder = self.dir()?;
         Ok(Launch { program: folder.join(&self.program), folder, with: self.with.as_ref().map(PathBuf::from), helpers: !self.description.helpers.is_empty(), without: self.owner.without, threads, devices, limits, words })
@@ -561,6 +563,33 @@ fn permit(e: &Arc<Entry>, k: usize, r: &Row, need: &Need, place: &Place, now: &N
         account: place.account.clone(),
     })
 }
+/// The same for a function in a formula (functions.rs): no row, no codec, no size; the conditions of the owner, the add-on and of addon.json all hold.
+pub(crate) fn permit_function(e: &Arc<Entry>, place: &Place, now: &Now, extra: Option<&Conditions>) -> Result<Permit> {
+    let name = e.description.name.as_str();
+    let none = Conditions::default();
+    let all = [&e.owner, &e.description.conditions, extra.unwrap_or(&none)];
+    let mut limits = Limits::default();
+    for c in all {
+        if !crate::functions::allowed_use(c) { return Err(Refusal::NotAllowed(format!("{name} may not be used here: its conditions do not name the use functions"))); }
+        c.allows(name, place, now)?;
+        c.limit(&mut limits);
+    }
+    if all.iter().any(|c| c.ask == Some(true)) {
+        let need = Need { operation: Operation::FunctionRow, codec: ShortName::new("function")?, width: 0, height: 0, seconds: 0.0, threads: 1 };
+        asked(name, &need)?;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    Ok(Permit {
+        entry: Arc::clone(e), row: usize::MAX, limits,
+        processes: all.iter().filter_map(|c| c.processes).min().unwrap_or(cores),
+        per_hour: all.iter().filter_map(|c| c.per_hour).min(),
+        keep: false,
+        threads: all.iter().filter_map(|c| c.threads).min().unwrap_or(1).max(1),
+        devices: devices_here(e.owner.devices),
+        now: now.seconds,
+        account: place.account.clone(),
+    })
+}
 /// `ask=yes`: once in the life of this program, and only where somebody sits at a terminal.
 fn asked(name: &str, need: &Need) -> Result<()> {
     static YES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -634,7 +663,7 @@ impl Candidate {
         }
         // only the wrapper and the programs that it has named can be started
         for (n, p, _) in files(&c.dir)? { close_to_others(&p, n == c.entry.program || d.helpers.iter().any(|h| h.path() == n))?; }
-        if !c.entry.rows().any(|_| true) { return invalid("with these conditions nothing of the add-on would be left"); }
+        if !c.entry.left() { return invalid("with these conditions nothing of the add-on would be left"); }
         for e in &current()?.entries {
             if e.description.name != d.name { if let Some(t) = c.entry.meets(e) { return invalid(t); } }
         }
@@ -677,7 +706,7 @@ impl Candidate {
     }
 }
 fn nothing() -> Result<Description> {
-    Ok(Description { name: ShortName::new("new")?, version: crate::words::Version::new("0")?, licence: crate::words::Text::default(), utilities: vec![], rows: vec![], helpers: vec![], conditions: Conditions::default() })
+    Ok(Description { name: ShortName::new("new")?, version: crate::words::Version::new("0")?, licence: crate::words::Text::default(), utilities: vec![], rows: vec![], helpers: vec![], conditions: Conditions::default(), functions: vec![] })
 }
 /// Copies and folders of programs that were ended in the middle, after a day.
 fn clear_old(root: &Path) {
@@ -751,7 +780,7 @@ pub fn set(name: &str, conditions: &str, yes: bool) -> Result<bool> {
     change(|r| {
         let mut e = Entry::clone(r.find(name)?);
         e.owner = new;
-        if !e.rows().any(|_| true) { return invalid("with these conditions nothing of the add-on would be left"); }
+        if !e.left() { return invalid("with these conditions nothing of the add-on would be left"); }
         for o in r.entries.iter().filter(|o| o.description.name != e.description.name) { if let Some(t) = e.meets(o) { return invalid(t); } }
         for x in &mut r.entries { if x.description.name == e.description.name { *x = Arc::new(e.clone()); } }
         Ok(())

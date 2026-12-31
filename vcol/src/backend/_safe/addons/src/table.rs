@@ -100,7 +100,7 @@ impl Row {
         let Some(first) = words.first() else { return no("a command without words") };
         // the wrapper has to tell its own commands from the three that every wrapper has
         match first.as_slice() {
-            [Part::Fixed(w)] if !w.as_str().starts_with('-') && !["describe", "serve", "check"].contains(&w.as_str()) => {}
+            [Part::Fixed(w)] if !w.as_str().starts_with('-') && !["describe", "serve", "check", "look"].contains(&w.as_str()) => {}
             _ => return no("a command begins with a fixed word, which is not describe, serve or check"),
         }
         use Operation::*;

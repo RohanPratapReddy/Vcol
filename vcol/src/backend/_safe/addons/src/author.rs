@@ -49,12 +49,14 @@ fn cannot() -> Result<()> { Err(Refusal::Unsupported("this utility does not do t
 
 type Make = Box<dyn Fn() -> Box<dyn Worker>>;
 type Run = Box<dyn Fn(&[String]) -> i32>;
-pub struct Addon { about: Description, serve: Vec<(ShortName, Make)>, commands: Vec<(String, Run)>, check: Vec<Box<dyn Fn() -> Result<()>>> }
+/// A function for formulas: gets the input columns of a block and their number of rows, gives the result columns (one, or a table for kind list), and the rows it could not work out.
+pub type Body = Box<dyn Fn(&[crate::columns::Column], u32) -> Result<(Vec<crate::columns::Column>, Vec<(u32, String)>)>>;
+pub struct Addon { about: Description, serve: Vec<(ShortName, Make)>, commands: Vec<(String, Run)>, check: Vec<Box<dyn Fn() -> Result<()>>>, bodies: Vec<Body> }
 
 impl Addon {
     pub fn new(name: &str, version: &str, licence: &str) -> Result<Self> {
-        let about = Description { name: ShortName::new(name)?, version: Version::new(version)?, licence: Text::new(licence)?, utilities: vec![], rows: vec![], helpers: vec![], conditions: Conditions::default() };
-        Ok(Self { about, serve: vec![], commands: vec![], check: vec![] })
+        let about = Description { name: ShortName::new(name)?, version: Version::new(version)?, licence: Text::new(licence)?, utilities: vec![], rows: vec![], helpers: vec![], conditions: Conditions::default(), functions: vec![] };
+        Ok(Self { about, serve: vec![], commands: vec![], check: vec![], bodies: vec![] })
     }
     /// Conditions for the whole add-on. They can only make it narrower than what the owner allows.
     pub fn conditions(&mut self, c: &str) -> Result<&mut Self> { self.about.conditions = Conditions::parse(c, false)?; Ok(self) }
@@ -85,6 +87,26 @@ impl Addon {
         Ok(self)
     }
 
+    /// A function for formulas (protocol 2): `inputs` as "name type", "name type = default", "name type ...", like "net number", "rate number = 0.2"; `result` a type such as "number".
+    /// Pieces of kind all and list are gathered here, so `body` sees the whole columns once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn function(&mut self, name: &str, inputs: &[&str], result: &str, kind: &str, same: bool, about: &str, body: impl Fn(&[crate::columns::Column], u32) -> Result<(Vec<crate::columns::Column>, Vec<(u32, String)>)> + 'static) -> Result<&mut Self> {
+        use crate::functions::{FnKind, Function, Input};
+        let mut ins = Vec::new();
+        for i in inputs {
+            let (head, default) = match i.split_once('=') { Some((h, d)) => (h.trim(), Some(d.trim().to_owned())), None => (i.trim(), None) };
+            let (head, repeated) = match head.strip_suffix("...") { Some(h) => (h.trim(), true), None => (head, false) };
+            let (n, t) = head.split_once(' ').ok_or_else(|| Refusal::Invalid(format!("'{i}': name and type")))?;
+            ins.push(Input { name: n.into(), ty: crate::columns::Type::parse(t)?, default, repeated, blank_pass: false, about: Text::default() });
+        }
+        let f = Function { name: name.to_ascii_uppercase(), inputs: ins, result: crate::columns::Type::parse(result)?, result_blank: true, kind: FnKind::from_word(kind)?, same, about: Text::new(about)? };
+        f.check()?;
+        self.about.functions.push(f);
+        self.bodies.push(Box::new(body));
+        crate::functions::check_all(self.about.name.as_str(), &self.about.functions)?;
+        Ok(self)
+    }
+
     /// The wrapper. -> the exit code: 0 good, 1 `check` or the messages failed, 2 it was called wrongly
     pub fn main(&self) -> i32 {
         let words: Vec<String> = std::env::args().skip(1).collect();
@@ -109,8 +131,33 @@ impl Addon {
         let mut from = from;
         let mut limits = Limits::default();
         let mut now: Option<Box<dyn Worker>> = None;
+        let mut pieces: Vec<crate::columns::Column> = Vec::new();
         while let Some((k, b)) = wire::receive(&mut from, 1 << 32)? {
             let mut out = Out { to: &mut *to };
+            if k == kind::CALL {
+                let mut d = crate::wire::Dec::new(&b);
+                let (f, rows, n, more) = (d.u32()? as usize, d.u32()?, usize::from(d.u16()?), d.flag()?);
+                d.u8()?;
+                let cols = crate::columns::read_all(d.rest(), n, 1 << 32)?;
+                let body = self.bodies.get(f).ok_or_else(|| Refusal::Invalid("a call of a function that is not there".into()))?;
+                let whole = self.about.functions[f].kind != crate::functions::FnKind::Row;
+                let (cols, rows) = if whole {
+                    if pieces.is_empty() { pieces = cols; } else { pieces = join(&pieces, &cols)?; }
+                    if more { continue; }
+                    let all = std::mem::take(&mut pieces);
+                    let r = all.first().map_or(0, |c| c.rows);
+                    (all, r)
+                } else { (cols, rows) };
+                match body(&cols, rows) {
+                    Ok((res, failed)) => {
+                        for (row, t) in failed { out.answer(&Answer::Failed(row, t))?; }
+                        let n = u16::try_from(res.len()).map_err(|_| Refusal::Invalid("too many columns".into()))?;
+                        out.answer(&Answer::Columns(n, crate::columns::write_all(&res)))?;
+                    }
+                    Err(e) => out.answer(&Answer::Failed(u32::MAX, e.to_string()))?,
+                }
+                continue;
+            }
             match k {
                 kind::HELLO => {
                     limits = message::read_hello(&b)?.1;
@@ -139,4 +186,35 @@ impl Addon {
         }
         Ok(())
     }
+}
+
+/// Pieces of whole columns, one behind the other.
+fn join(a: &[crate::columns::Column], b: &[crate::columns::Column]) -> Result<Vec<crate::columns::Column>> {
+    use crate::columns::Column;
+    if a.len() != b.len() { return invalid("pieces with different numbers of columns"); }
+    a.iter().zip(b).map(|(x, y)| {
+        if x.ty != y.ty { return invalid("pieces of different types"); }
+        let rows = x.rows + y.rows;
+        let blank = |c: &Column, k: u32| c.is_blank(k);
+        let blanks = (x.blanks.is_some() || y.blanks.is_some()).then(|| {
+            let mut v = vec![0u8; (rows as usize).div_ceil(8)];
+            for k in 0..rows { let s = if k < x.rows { blank(x, k) } else { blank(y, k - x.rows) }; if s { v[(k / 8) as usize] |= 1 << (k % 8); } }
+            v
+        });
+        let data = match x.ty.kind.size() {
+            Some(_) => [x.data.as_slice(), y.data.as_slice()].concat(),
+            None => {
+                let (xn, yn) = (x.rows as usize + 1, y.rows as usize + 1);
+                let off = |c: &Column, k: usize| u32::from_le_bytes(c.data[4 * k..4 * k + 4].try_into().unwrap_or_default());
+                let xl = off(x, xn - 1);
+                let mut v = Vec::new();
+                for k in 0..xn { v.extend_from_slice(&off(x, k).to_le_bytes()); }
+                for k in 1..yn { v.extend_from_slice(&(xl + off(y, k)).to_le_bytes()); }
+                v.extend_from_slice(&x.data[4 * xn..]);
+                v.extend_from_slice(&y.data[4 * yn..]);
+                v
+            }
+        };
+        Ok(Column { ty: x.ty, rows, blanks, data })
+    }).collect()
 }

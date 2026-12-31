@@ -37,7 +37,7 @@ int vcol_about(const char *ask, uint64_t n, WJBuf *out, char *err, size_t errlen
 /* MANY FILES at the same time, as many as the computer has room for: check (it ends as it should), verify (every checksum), digest or count: paths, or path with [pattern] for all files of a folder.
  *   {"good","bad","files":[{"path", "sha256" and "bytes" | "rows", "error"}]}, in the order of paths */
 int vcol_files(const char *ask, uint64_t n, WJBuf *out, char *err, size_t errlen);
-/* ADD-ONS that the user has (utils/addons/addons.h): list, table [name], test [name], off name, remove name, run name operation path [from to width height show]. Taking one in, switching it on and
+/* ADD-ONS that the user has (utils/addons/addons.h): list, table [name], test [name], off name, remove name, run name operation path [from to width height show], functions [name], try name (SHOP.PRICE) values [texts], look name (what the host of a library found). Taking one in, switching it on and
  * wider conditions want the eyes of a person: only vcol addon does that */
 int vcol_addon_do(const char *ask, uint64_t n, WJBuf *out, char *err, size_t errlen);
 #ifdef __cplusplus

@@ -13,10 +13,10 @@
  *   Windows    -                  -                  job object                           nothing
  *   others     -                  -                  S                                    as macOS
  *
- * Words: dir= (where it starts) write= read= (may be there often; to read is also to run) net= less= (0, 1) memory= (MiB of all together) threads= hold= parent= -- words..   The environment goes over as it is.
+ * Words: dir= (where it starts) write= read= (may be there often; to read is also to run) net= (0 none, 1 the network, 2 only local sockets of the file system, as LibreOffice needs them) sock= (a folder where it may only make sockets, nothing else; at most 4) less= (0, 1) memory= (MiB of all together) threads= hold= parent= -- words..   The environment goes over as it is.
  * First line on the error output: "locks" and those that hold. less=1: one that cannot be set is left out; else nothing runs. What is said by the launcher begins with "vcol: "; the program says all of its own on the output */
-enum { LW_READS = 64, LW_WRITES = 16, LW_WORDS = 20000 };
-typedef struct { const char *dir, *read[LW_READS], *write[LW_WRITES], *hold; int nread, nwrite, net, less, threads, n; uint64_t memory; long parent; char **words; } LwAsk;
+enum { LW_READS = 64, LW_WRITES = 16, LW_SOCKS = 4, LW_WORDS = 20000 };
+typedef struct { const char *dir, *read[LW_READS], *write[LW_WRITES], *sock[LW_SOCKS], *hold; int nread, nwrite, nsock, net, less, threads, n; uint64_t memory; long parent; char **words; } LwAsk;
 static int lw_ask(int argc, char **argv, LwAsk *a) {
     int k = 0; memset(a, 0, sizeof *a);
     for (; k < argc && strcmp(argv[k], "--"); k++) {
@@ -25,9 +25,10 @@ static int lw_ask(int argc, char **argv, LwAsk *a) {
 #define LW_IS(w) (n == sizeof(w) - 1 && !memcmp(argv[k], w, n))
         if (LW_IS("dir")) a->dir = v; else if (LW_IS("hold")) a->hold = v;
         else if (LW_IS("read")) { if (a->nread == LW_READS) return -1; a->read[a->nread++] = v; } else if (LW_IS("write")) { if (a->nwrite == LW_WRITES) return -1; a->write[a->nwrite++] = v; }
+        else if (LW_IS("sock")) { if (a->nsock == LW_SOCKS) return -1; a->sock[a->nsock++] = v; }
         else {
             char *end; const unsigned long long x = strtoull(v, &end, 10); if (end == v || *end) return -1;
-            if (LW_IS("net")) a->net = x != 0; else if (LW_IS("less")) a->less = x != 0; else if (LW_IS("memory")) a->memory = x; else if (LW_IS("threads")) a->threads = x < 100000 ? (int)x : 100000; else if (LW_IS("parent")) a->parent = (long)x; else return -1;
+            if (LW_IS("net")) { if (x > 2) return -1; a->net = (int)x; } else if (LW_IS("less")) a->less = x != 0; else if (LW_IS("memory")) a->memory = x; else if (LW_IS("threads")) a->threads = x < 100000 ? (int)x : 100000; else if (LW_IS("parent")) a->parent = (long)x; else return -1;
         }
 #undef LW_IS
     }
@@ -51,12 +52,13 @@ static const char *const lw_names[] = {"/etc/resolv.conf", "/etc/hosts", "/etc/n
 static int lw_files(const LwAsk *a) {                                 /* 0; -1 with errno */
     const long abi = syscall(LL_CREATE, NULL, (size_t)0, 1u); if (abi < 1) return -1;
     const uint64_t known = LL_V1 | (abi >= 2 ? LL_REFER : 0) | (abi >= 3 ? LL_TRUNCATE : 0) | (abi >= 5 ? LL_IOCTL : 0), see = LL_READ_FILE | LL_READ_DIR | LL_EXECUTE, all = known & ~(uint64_t)(1 << 6 | 1 << 11);      /* no devices */
-    const LaRules r = {known, abi >= 4 && !a->net ? 3 : 0, abi >= 6 ? 3 : 0}; const int rules = (int)syscall(LL_CREATE, &r, (size_t)(abi >= 6 ? 24 : abi >= 4 ? 16 : 8), 0u); if (rules < 0) return -1;
+    const LaRules r = {known, abi >= 4 && a->net != 1 ? 3 : 0, abi >= 6 ? 3 : 0};                 /* local sockets: no TCP, and no abstract names outside (version 6) */ const int rules = (int)syscall(LL_CREATE, &r, (size_t)(abi >= 6 ? 24 : abi >= 4 ? 16 : 8), 0u); if (rules < 0) return -1;
     int bad = la_let(rules, "/dev/null", LL_READ_FILE | 1 << 1 | LL_TRUNCATE | LL_IOCTL, known, 0);
     for (int k = 0; !bad && k < a->nwrite; k++) bad = la_let(rules, a->write[k], all, known, 1);
     for (int k = 0; !bad && k < a->nread; k++) bad = la_let(rules, a->read[k], see, known, 1);
+    for (int k = 0; !bad && k < a->nsock; k++) bad = la_let(rules, a->sock[k], (uint64_t)1 << 9, known, 1);      /* sock=: only to make sockets there (MAKE_SOCK); LibreOffice puts its pipe in /tmp, whatever TMPDIR says */
     for (size_t k = 0; !bad && k < sizeof lw_system / sizeof *lw_system; k++) bad = la_let(rules, lw_system[k], see, known, 0);
-    for (size_t k = 0; !bad && a->net && k < sizeof lw_names / sizeof *lw_names; k++) bad = la_let(rules, lw_names[k], see, known, 0);
+    for (size_t k = 0; !bad && a->net == 1 && k < sizeof lw_names / sizeof *lw_names; k++) bad = la_let(rules, lw_names[k], see, known, 0);
     if (!bad) bad = syscall(LL_RESTRICT, rules, 0u) != 0;
     const int e = errno; close(rules); errno = e; return bad ? -1 : 0;
 }
@@ -91,7 +93,8 @@ static int lw_calls(const LwAsk *a) {
     lw_if(&r, BPF_JEQ, SYS_clone, 0, 4); lw_load(&r, LW_ARG(0)); lw_if(&r, BPF_JSET, 0x7E020000u, 0, 1); lw_say(&r, EPERM); lw_let(&r);
     /* a pair of datagram sockets could still write to a socket with a name */
     lw_if(&r, BPF_JEQ, SYS_socketpair, 0, 6); lw_load(&r, LW_ARG(1)); lw_op(&r, BPF_ALU | BPF_AND | BPF_K, 0xF, 0, 0); lw_if(&r, BPF_JEQ, 2 /* SOCK_DGRAM */, 0, 1); lw_say(&r, EPERM); lw_let(&r); lw_let(&r);
-    if (a->net) { lw_if(&r, BPF_JEQ, SYS_socket, 0, 6); lw_load(&r, LW_ARG(0)); lw_if(&r, BPF_JEQ, AF_INET, 3, 0); lw_if(&r, BPF_JEQ, AF_INET6, 2, 0); lw_if(&r, BPF_JEQ, 16 /* AF_NETLINK: names of hosts */, 1, 0); lw_say(&r, EAFNOSUPPORT); lw_let(&r); }      /* never sockets with names in the file system: behind them are services of this computer */
+    if (a->net == 2) { lw_if(&r, BPF_JEQ, SYS_socket, 0, 4); lw_load(&r, LW_ARG(0)); lw_if(&r, BPF_JEQ, 1 /* AF_UNIX */, 1, 0); lw_say(&r, EAFNOSUPPORT); lw_let(&r); }      /* only sockets of this computer; behind those with a path may be other services: see addon-office-ffmpeg.md section 4 */
+    else if (a->net) { lw_if(&r, BPF_JEQ, SYS_socket, 0, 6); lw_load(&r, LW_ARG(0)); lw_if(&r, BPF_JEQ, AF_INET, 3, 0); lw_if(&r, BPF_JEQ, AF_INET6, 2, 0); lw_if(&r, BPF_JEQ, 16 /* AF_NETLINK: names of hosts */, 1, 0); lw_say(&r, EAFNOSUPPORT); lw_let(&r); }      /* never sockets with names in the file system: behind them are services of this computer */
     else { static const int net[] = {SYS_socket, SYS_connect, SYS_bind, SYS_listen}; for (size_t k = 0; k < sizeof net / sizeof *net; k++) lw_not(&r, net[k], EPERM); }
     lw_let(&r); const struct sock_fprog p = {r.n, r.f}; return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &p, 0, 0) ? -1 : 0;
 }
@@ -100,7 +103,7 @@ static int lw_lock(const LwAsk *a, int *held) {
     if (!lw_files(a)) *held |= LW_FILES; else if (!a->less) return la_no("the lock for files (Landlock) cannot be set here: %s", strerror(errno));
     if (!lw_calls(a)) *held |= LW_NETWORK; else if (!a->less) return la_no("the lock for the network and other processes (seccomp) cannot be set here: %s", strerror(errno));
     if (*held & LW_FILES) { const int fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (fd >= 0) return close(fd), la_no("the lock for files was set and does not hold"); }
-    if (*held & LW_NETWORK && !a->net) { const int fd = socket(AF_INET, SOCK_DGRAM, 0); if (fd >= 0) return close(fd), la_no("the lock for the network was set and does not hold"); }
+    if (*held & LW_NETWORK && a->net != 1) { const int fd = socket(AF_INET, SOCK_DGRAM, 0); if (fd >= 0) return close(fd), la_no("the lock for the network was set and does not hold"); }
     return 0;
 }
 
@@ -111,7 +114,8 @@ static int lw_lock(const LwAsk *a, int *held) {
     fputs("(version 1)\n(deny default)\n(allow sysctl-read)\n(allow signal (target same-sandbox))\n(allow process-fork)\n(allow process-info* (target same-sandbox))\n(allow file-read-metadata)\n(allow file-map-executable)\n(allow file-ioctl (literal \"/dev/null\"))\n(allow file-read* file-write-data (literal \"/dev/null\"))\n"
           "(allow file-read* process-exec (subpath \"/usr\") (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/System\") (subpath \"/Library/Developer\") (subpath \"/Applications/Xcode.app\") (subpath \"/opt/homebrew\") (subpath \"/nix/store\"))\n"
           "(allow file-read* (literal \"/\") (subpath \"/private/var/db/dyld\") (subpath \"/private/var/db/xcode_select_link\") (subpath \"/private/etc/ssl\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\"))\n", f);
-    if (a->net) fputs("(allow network-outbound (remote ip))\n(allow system-socket)\n(allow file-read* (literal \"/private/etc/resolv.conf\") (literal \"/private/etc/hosts\"))\n(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n(allow mach-lookup (global-name \"com.apple.trustd\") (global-name \"com.apple.SystemConfiguration.configd\"))\n", f);
+    if (a->net == 2) fputs("(allow system-socket)\n(allow network-bind network-inbound (local unix-socket))\n(allow network-outbound (remote unix-socket))\n", f);
+    else if (a->net) fputs("(allow network-outbound (remote ip))\n(allow system-socket)\n(allow file-read* (literal \"/private/etc/resolv.conf\") (literal \"/private/etc/hosts\"))\n(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n(allow mach-lookup (global-name \"com.apple.trustd\") (global-name \"com.apple.SystemConfiguration.configd\"))\n", f);
     for (int k = 0; k < a->nwrite + a->nread; k++) {
         const int w = k < a->nwrite; char *real = realpath(w ? a->write[k] : a->read[k - a->nwrite], NULL); if (!real) { fclose(f); free(t); return la_no("%s: %s", w ? a->write[k] : a->read[k - a->nwrite], strerror(errno)); }
         snprintf(name[n / 2], sizeof name[0], "P%d", k); p[n] = name[n / 2]; p[n + 1] = real; n += 2; fprintf(f, "(allow file-read* process-exec%s (subpath (param \"P%d\")))\n", w ? " file-write* file-ioctl" : "", k);
@@ -119,7 +123,7 @@ static int lw_lock(const LwAsk *a, int *held) {
     p[n] = NULL; fclose(f); const int bad = sandbox_init_with_parameters(t, 0, p, &why); for (int k = 1; k < n; k += 2) free((void *)(uintptr_t)p[k]);
     free(t); if (bad) { if (!a->less) la_no("the locks of macOS cannot be set: %s", why ? why : "it does not say why"); if (why) sandbox_free_error(why); return a->less ? 0 : LA_FAILED; }
     *held = LW_FILES | LW_NETWORK; int fd = open("/etc/passwd", O_RDONLY | O_CLOEXEC); if (fd >= 0) return close(fd), la_no("the lock for files was set and does not hold");
-    if (!a->net) { struct sockaddr_in to; memset(&to, 0, sizeof to); to.sin_family = AF_INET; to.sin_port = htons(9); to.sin_addr.s_addr = htonl(INADDR_LOOPBACK); fd = socket(AF_INET, SOCK_DGRAM, 0); if (fd >= 0) { const int open = !connect(fd, (struct sockaddr *)&to, sizeof to); close(fd); if (open) return la_no("the lock for the network was set and does not hold"); } }
+    if (a->net != 1) { struct sockaddr_in to; memset(&to, 0, sizeof to); to.sin_family = AF_INET; to.sin_port = htons(9); to.sin_addr.s_addr = htonl(INADDR_LOOPBACK); fd = socket(AF_INET, SOCK_DGRAM, 0); if (fd >= 0) { const int open = !connect(fd, (struct sockaddr *)&to, sizeof to); close(fd); if (open) return la_no("the lock for the network was set and does not hold"); } }
     return 0;
 }
 #else

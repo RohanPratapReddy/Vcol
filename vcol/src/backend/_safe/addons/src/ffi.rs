@@ -422,6 +422,9 @@ pub unsafe extern "C" fn vcol_addon_tell(what: c_int, name: *const c_char, out: 
             let s = match what {
                 1 => registry::list_json()?,
                 2 => registry::table_json(text(name)?)?,
+                4 => crate::functions::catalog(text(name)?)?,
+                5 => crate::functions::rows(text(name)?)?,
+                6 => crate::libraries::look(needed(name)?)?,
                 3 => {
                     let mut s = String::from("[");
                     for (k, n) in registry::test(needed(name)?)?.iter().enumerate() {
@@ -514,6 +517,23 @@ pub unsafe extern "C" fn vcol_addon_sync(what: c_int, name: *const c_char, out: 
     }
     why
 }
+/// The locks that the owner lets go for a program of addon.json (wishes::program_without). 0, or why not.
+///
+/// # Safety
+/// `settings` and `name` end with a zero; `without` can be written.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_addon_program_locks(settings: *const c_char, name: *const c_char, without: *mut u32, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let w = without.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
+            *w = crate::wishes::program_without(Path::new(needed(settings)?), needed(name)?)?.into();
+            Ok(())
+        });
+    }
+    why
+}
 /// A program of addon.json (LibreOffice, ffmpeg, git). `use_`: what for ("viewers", "versions"). `state`: 0 not there, 1 on (`out`: its path, for `vcol_addon_free`), 2 off. 0, or why not.
 ///
 /// # Safety
@@ -585,4 +605,132 @@ pub unsafe extern "C" fn vcol_addon_json_make(settings: *const c_char, made: *mu
 pub unsafe extern "C" fn vcol_addon_free(s: *mut c_char) {
     // SAFETY: the promise of the caller
     if !s.is_null() { drop(unsafe { CString::from_raw(s) }); }
+}
+
+/* ---------------------------------------------------------------- functions in formulas */
+
+/// What C needs to know of a function before it makes its columns. Types are pairs (kind, inner) as in columns.rs.
+#[repr(C)]
+pub struct VcolAddonFnInfo {
+    /// 1 row, 2 all, 3 list
+    pub kind: u32,
+    pub result: u32,
+    pub result_inner: u32,
+    pub result_blank: u32,
+    pub same: u32,
+    /// Inputs a call needs at least, and at most (u32::MAX: the last one repeats).
+    pub need: u32,
+    pub most: u32,
+    pub inputs: u32,
+    pub types: [u8; 128],
+    /// 1: optional, with a default; 2: blanks are passed instead of skipped.
+    pub flags: [u8; 64],
+}
+pub struct VcolAddonFn { caller: crate::functions::Caller, held: Vec<u8> }
+
+/// A function of an add-on that may be used here and now: `full` as SHOP.PRICE. NULL, with `why`: missing (NOBODY), not allowed, or broken. A formula is then not accepted.
+///
+/// # Safety
+/// `full` ends with a zero; `a` as in `vcol_addon_open` (only account, path, now, offset, asker, background count); `info` and `why` can be written.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_addon_fn_find(full: *const c_char, a: *const VcolAddonAsk, info: *mut VcolAddonFnInfo, why: *mut c_int, err: *mut c_char, errlen: usize) -> *mut VcolAddonFn {
+    let mut w = 0;
+    // SAFETY: the promise of the caller
+    let f = unsafe {
+        guarded(&mut w, err, errlen, || {
+            let a = a.as_ref().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
+            let place = place(a)?;
+            let found = crate::functions::find(needed(full)?, &place, &Now::new(a.now, a.offset))?;
+            if let Some(i) = info.as_mut() {
+                let f = found.function();
+                let (need, most) = f.arity();
+                *i = VcolAddonFnInfo { kind: f.kind.number().into(), result: f.result.kind.number().into(), result_inner: f.result.inner.into(), result_blank: f.result_blank.into(), same: f.same.into(),
+                    need: need as u32, most: most.map_or(u32::MAX, |m| m as u32), inputs: f.inputs.len() as u32, types: [0; 128], flags: [0; 64] };
+                for (k, x) in f.inputs.iter().enumerate().take(64) {
+                    i.types[2 * k] = x.ty.kind.number();
+                    i.types[2 * k + 1] = x.ty.inner;
+                    i.flags[k] = u8::from(x.default.is_some()) | u8::from(x.blank_pass) << 1;
+                }
+            }
+            Ok(crate::functions::Caller::new(found))
+        })
+    };
+    if !why.is_null() {
+        // SAFETY: the promise of the caller
+        unsafe { why.write(w) };
+    }
+    f.map_or(std::ptr::null_mut(), |c| Box::into_raw(Box::new(VcolAddonFn { caller: c, held: Vec::new() })))
+}
+/// The default of an optional input as it would stand in a formula, or NULL. Stays until the next call with `f`.
+///
+/// # Safety
+/// `f` from `vcol_addon_fn_find`.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_addon_fn_default(f: *mut VcolAddonFn, input: u32) -> *const c_char {
+    // SAFETY: the promise of the caller
+    let Some(f) = (unsafe { f.as_mut() }) else { return std::ptr::null() };
+    let Some(d) = f.caller.found().function().inputs.get(input as usize).and_then(|i| i.default.clone()) else { return std::ptr::null() };
+    f.held = d.into_bytes();
+    f.held.push(0);
+    f.held.as_ptr().cast()
+}
+/// One block: `cols` columns (columns.rs) of `rows` rows each. `more` 1: pieces of kind all or list follow, nothing comes back yet (`out` gets NULL).
+/// `out`/`outlen`: u16 columns, the result columns, u32 errors, then each error as u32 row, u32 length, text. It stays until the next call with `f`. 0, or why not.
+///
+/// # Safety
+/// `f` from `vcol_addon_fn_find`; `p` points at `n` bytes; `out` and `outlen` can be written.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_addon_fn_call(f: *mut VcolAddonFn, p: *const u8, n: u64, cols: u32, rows: u32, more: c_int, out: *mut *const u8, outlen: *mut u64, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let f = f.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
+            let (out, outlen) = (out.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?, outlen.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?);
+            // our own columns are checked too: a wrong block from C must not reach an add-on
+            let inputs = crate::columns::read_all(bytes(p, n)?, cols as usize, u64::MAX).map_err(|e| Refusal::Invalid(format!("Vcol made a wrong block: {e}")))?;
+            (*out, *outlen) = (std::ptr::null(), 0);
+            let Some(r) = f.caller.call(&inputs, rows, more != 0)? else { return Ok(()) };
+            let mut e = crate::wire::Enc::default();
+            e.u16(r.columns.len() as u16);
+            for c in &r.columns { c.write(&mut e); }
+            e.u32(r.failed.len() as u32);
+            for (row, t) in &r.failed { e.u32(*row).u32(t.len() as u32); e.0.extend_from_slice(t.as_bytes()); }
+            f.held = e.0;
+            (*out, *outlen) = (f.held.as_ptr(), f.held.len() as u64);
+            Ok(())
+        });
+    }
+    why
+}
+/// The process of the function ends with this.
+///
+/// # Safety
+/// `f` from `vcol_addon_fn_find`, or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_addon_fn_close(f: *mut VcolAddonFn) {
+    if f.is_null() { return; }
+    // SAFETY: the promise of the caller
+    let b = unsafe { Box::from_raw(f) };
+    let _ = catch_unwind(AssertUnwindSafe(move || drop(b)));
+}
+
+/* ---------------------------------------------------------------- LibreOffice and ffmpeg in formulas (programs.rs) */
+
+/// `what` 1: is `name` a function of Calc that may be asked (out: its name in capitals); 2: one ffmpeg filter `name` with `options` (out: the text for -vf or -af). 0, or why not.
+///
+/// # Safety
+/// `name` ends with a zero, `options` too or is null; `out` can be written, for `vcol_addon_free`.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_addon_program_check(what: c_int, name: *const c_char, options: *const c_char, out: *mut *mut c_char, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let out = out.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
+            let s = match what { 1 => crate::programs::calc_name(needed(name)?)?, 2 => crate::programs::ffmpeg_filter(needed(name)?, text(options)?.unwrap_or(""))?, _ => return Err(Refusal::Invalid("invalid argument".into())) };
+            give(out, s)
+        });
+    }
+    why
 }

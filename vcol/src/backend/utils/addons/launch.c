@@ -295,7 +295,10 @@ static int la_become(const LaAsk *a) {                               /* from her
     char omp[40], blas[40], mkl[40], own[40];
     const int most = a->threads > 0 ? a->threads : 1;
     snprintf(omp, sizeof omp, "OMP_NUM_THREADS=%d", most); snprintf(blas, sizeof blas, "OPENBLAS_NUM_THREADS=%d", most); snprintf(mkl, sizeof mkl, "MKL_NUM_THREADS=%d", most); snprintf(own, sizeof own, "VCOL_ADDON_THREADS=%d", most);
-    char *const env[] = {home, tmp, omp, blas, mkl, own, (char *)"CUDA_CACHE_DISABLE=1", (char *)"LANG=C.UTF-8", (char *)"PYTHONDONTWRITEBYTECODE=1", (char *)"PYTHONNOUSERSITE=1", NULL};
+    /* OpenSSL (in Node, Ruby, Python) reads the settings of the system at its start; the locks deny them, and a denied file stops Node. A missing one in its own folder is passed over */
+    char ssl[4200];
+    snprintf(ssl, sizeof ssl, "OPENSSL_CONF=%s/.no-openssl.cnf", a->work);
+    char *const env[] = {home, tmp, omp, blas, mkl, own, ssl, (char *)"CUDA_CACHE_DISABLE=1", (char *)"LANG=C.UTF-8", (char *)"PYTHONDONTWRITEBYTECODE=1", (char *)"PYTHONNOUSERSITE=1", NULL};
     if (a->with) argv[n++] = (char *)a->with;
     argv[n++] = (char *)a->run;
     for (int k = 0; k < a->n; k++) argv[n++] = a->words[k];

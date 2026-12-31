@@ -236,12 +236,15 @@ int vcol_files(const char *ask, uint64_t n, WJBuf *out, char *err, size_t errlen
 /* ================================================================ add-ons */
 
 int vcol_addon_do(const char *ask, uint64_t n, WJBuf *out, char *err, size_t errlen) {
-    VU_ERR; LpOpt o; int rc = 0, why; char *said = NULL; const int w = cn_do(&o, ask, n, " do name operation path from to width height show ", "list table test off remove run", err, errlen);
-    const char *name = w == 0 ? NULL : w == 1 || w == 2 ? lp_text(&o, "name") : w > 0 ? cn_need(&o, "name") : NULL, *op = w == 5 ? cn_need(&o, "operation") : NULL, *path = w == 5 ? cn_need(&o, "path") : NULL;
+    VU_ERR; LpOpt o; int rc = 0, why; char *said = NULL; const int w = cn_do(&o, ask, n, " do name operation path from to width height show values ", "list table test off remove run functions try look", err, errlen);
+    const char *name = w == 0 ? NULL : w == 1 || w == 2 || w == 6 ? lp_text(&o, "name") : w > 0 ? cn_need(&o, "name") : NULL, *op = w == 5 ? cn_need(&o, "operation") : NULL, *path = w == 5 ? cn_need(&o, "path") : NULL;
     const WJNode *a = lp_get(&o, o.x, "from"), *b = lp_get(&o, o.x, "to"); const double from = !a ? 0 : a->t == WJ_FLOAT ? a->v.f : (double)a->v.i, to = !b ? 0 : b->t == WJ_FLOAT ? b->v.f : (double)b->v.i; if (a && a->t != WJ_INT && a->t != WJ_FLOAT) lp_bad(&o, "from", "a number of seconds"); if (b && b->t != WJ_INT && b->t != WJ_FLOAT) lp_bad(&o, "to", "a number of seconds");
     const uint32_t wide = (uint32_t)lp_in(&o, o.x, "width", 0, 0, 1 << 20), high = (uint32_t)lp_in(&o, o.x, "height", 0, 0, 1 << 20); const int show = w == 5 && lp_flag(&o, "show");
     if (o.rc) rc = o.rc;
     else if ((why = vcol_addons_ready(err, errlen))) rc = vcol_addons_code(why);
+    else if (w == 6) { if ((why = vcol_addon_tell(5, name, &said, err, errlen))) rc = vcol_addons_code(why); else if (said) { vu_s(out, said); vcol_addon_free(said); } }
+    else if (w == 8) { if ((why = vcol_addon_tell(6, name, &said, err, errlen))) rc = vcol_addons_code(why); else if (said) { vu_s(out, said); vcol_addon_free(said); } }
+    else if (w == 7) { uint32_t m = 0; const char *const *v = lp_get(&o, o.x, "values") ? lp_texts(&o, "values", &m) : NULL; if (o.rc) rc = o.rc; else if (!(rc = vcol_addon_try(name, v, m, &said, err, errlen)) && said) { vu_s(out, said); free(said); } free((void *)(uintptr_t)v); }
     else if (w == 5) { if (!(rc = vcol_addons_run(name, op, path, from, to, wide, high, show, &said, err, errlen)) && said) { vu_s(out, said); free(said); } }
     else if (w < 3) { if ((why = vcol_addon_tell(w + 1, name, &said, err, errlen))) rc = vcol_addons_code(why); else if (said) { vu_s(out, said); vcol_addon_free(said); } }
     else if ((why = vcol_addon_change(w - 1, name, NULL, NULL, err, errlen))) rc = vcol_addons_code(why);

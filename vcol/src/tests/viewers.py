@@ -32,6 +32,8 @@ class Prog:
         for k in ('DATA', 'STATE', 'CACHE', 'CONFIG', 'RUN', 'LOG', 'TMP'):
             e[f'VCOL_{k}_DIR'] = os.path.join(DIR, 'own', k.lower())
             os.makedirs(e[f'VCOL_{k}_DIR'], mode=0o700, exist_ok=True)
+        if os.environ.get('VCOL') and 'VCOL_BOX' not in e:
+            e['VCOL_BOX'] = os.environ['VCOL']                        # LibreOffice and ffmpeg start behind the locks that the program vcol sets
         e.update(env or {})
         self.log = open(os.path.join(DIR, 'stderr.txt'), 'ab')
         self.p = subprocess.Popen([PROG], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, env=e)

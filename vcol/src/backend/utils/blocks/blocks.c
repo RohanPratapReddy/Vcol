@@ -710,7 +710,12 @@ static void bl_catalog(WJBuf *w) {
     vu_s(w, "],\"charts\":["); for (size_t k = 0; k < sizeof bl_charts / sizeof *bl_charts; k++) { vu_s(w, k ? ",{\"name\":" : "{\"name\":"); vu_q(w, bl_charts[k].name); vu_s(w, ",\"text\":"); vu_q(w, bl_charts[k].text); vu_s(w, "}"); }
     vu_s(w, "],\"formats\":["); for (size_t k = 0; k < sizeof bl_kinds / sizeof *bl_kinds; k++) { vu_s(w, k ? ",{\"name\":" : "{\"name\":"); vu_q(w, bl_kinds[k].name); vu_s(w, ",\"args\":"); bl_args(w, bl_kinds[k].args); vu_s(w, ",\"text\":"); vu_q(w, bl_kinds[k].text); vu_s(w, "}"); }
     vu_s(w, "],\"questions\":["); for (size_t k = 0; k < sizeof bl_asks / sizeof *bl_asks; k++) { vu_s(w, k ? ",{\"name\":" : "{\"name\":"); vu_q(w, bl_asks[k].name); vu_s(w, ",\"args\":"); bl_args(w, bl_asks[k].args); vu_s(w, ",\"text\":"); vu_q(w, bl_asks[k].text); vu_s(w, "}"); }
-    vu_s(w, "],\"operators\":[\"+\",\"-\",\"*\",\"/\",\"^\",\"%\",\"&\",\"=\",\"<>\",\"<\",\">\",\"<=\",\">=\"]}");
+    {   /* functions of the add-ons that are switched on, one group each with "addon" and "version" (functions.rs catalog); without the port in Rust: none */
+        char *j = NULL, e[200]; vu_s(w, "],\"addons\":");
+        if (!vcol_addons_ready(e, sizeof e) && !vcol_addon_tell(4, NULL, &j, e, sizeof e) && j) vu_s(w, j); else vu_s(w, "[]");
+        vcol_addon_free(j);
+    }
+    vu_s(w, ",\"operators\":[\"+\",\"-\",\"*\",\"/\",\"^\",\"%\",\"&\",\"=\",\"<>\",\"<\",\">\",\"<=\",\">=\"]}");
 }
 
 /* ================================================================ the call */

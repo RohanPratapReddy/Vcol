@@ -561,3 +561,76 @@ pub fn drop_kept(name: &str) {
 }
 /// When the program ends.
 pub fn end_all() { let all = std::mem::take(&mut *lock(pool())); drop(all); }
+
+/* ---------------------------------------------------------------- functions */
+
+/// A process that serves functions (functions.rs): the same launcher, locks, limits, threads and turns as a `Session`, without packets or files.
+/// It is greeted once and then gets one CALL after the other; nothing is kept for another query.
+pub struct Talk { name: String, seconds: u32, child: Option<Child>, to: Option<SyncSender<Outgoing>>, from: Option<Receiver<Event>>, said: Said, failed: bool, _work: WorkDir, _turn: Turn }
+impl Talk {
+    pub fn open(p: &Permit, protocol: u32) -> Result<Self> {
+        p.entry.unchanged()?;
+        let turn = turn(p)?;
+        let work = WorkDir::new()?;
+        let l = p.entry.launch(p.limits, p.threads, p.devices, vec!["serve".into()])?;
+        registry::note(&format!("add-on {} {}: functions", p.entry.description.name, p.entry.description.version));
+        let mut c = start(&l, &work)?;
+        let said = listen(&mut c);
+        let (Some(stdin), Some(stdout)) = (c.stdin.take(), c.stdout.take()) else { end(&mut c); return Err(Refusal::Io("a process without pipes".into())) };
+        let (to, rx) = mpsc::sync_channel(AHEAD);
+        let (tx, from) = mpsc::sync_channel(WAITING);
+        let limits = p.limits;
+        let a = thread::Builder::new().name("vcol-addon-writes".into()).spawn(move || writer(stdin, rx));
+        let b = thread::Builder::new().name("vcol-addon-reads".into()).spawn(move || reader(stdout, &tx, &limits, &Mutex::new((0, 0))));
+        let mut t = Self { name: p.name().to_owned(), seconds: p.limits.seconds, child: Some(c), to: Some(to), from: Some(from), said, failed: false, _work: work, _turn: turn };
+        if a.is_err() || b.is_err() { return Err(Refusal::Io("no thread for an add-on".into())); }
+        let mut hello = message::hello(&p.limits);
+        hello[..4].copy_from_slice(&protocol.to_le_bytes());
+        t.send(kind::HELLO, hello, Vec::new())?;
+        match t.answer()? {
+            Answer::Is(d) if *d == p.entry.description => Ok(t),
+            Answer::Is(_) => Err(t.broken("it says something else about itself than when it was added")),
+            _ => Err(t.broken("it did not say who it is")),
+        }
+    }
+    pub fn send(&mut self, kind: u8, head: Vec<u8>, body: Vec<u8>) -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(self.seconds.into());
+        let mut s = Outgoing::Message { kind, head, body };
+        loop {
+            let Some(to) = &self.to else { return Err(Refusal::Invalid("this add-on has ended".into())) };
+            match to.try_send(s) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(b)) if Instant::now() < until => { s = b; thread::sleep(Duration::from_millis(2)); }
+                Err(_) => return Err(self.broken(&format!("it took nothing for {} seconds, or it has ended", self.seconds))),
+            }
+        }
+    }
+    /// The next answer; a refusal of the add-on is given as an error.
+    pub fn answer(&mut self) -> Result<Answer> {
+        let Some(from) = &self.from else { return Err(Refusal::Invalid("this add-on has ended".into())) };
+        match from.recv_timeout(Duration::from_secs(self.seconds.into())) {
+            Ok(Event::Answer(Answer::Refused(r))) => Err(self.mark(r)),
+            Ok(Event::Answer(a)) => Ok(a),
+            Ok(Event::Bad(r)) => Err(self.mark(r)),
+            Ok(Event::End) | Err(RecvTimeoutError::Disconnected) => { let t = last_words(&self.said); Err(self.broken(&format!("it ended while it worked{t}"))) }
+            Err(RecvTimeoutError::Timeout) => { let s = self.seconds; Err(self.broken(&format!("it was silent for {s} seconds"))) }
+        }
+    }
+    pub fn broken(&mut self, what: &str) -> Refusal { self.mark(Refusal::Broken(what.into())) }
+    fn mark(&mut self, r: Refusal) -> Refusal {
+        let first = !std::mem::replace(&mut self.failed, true);
+        let name = self.name.clone();
+        let named = |t: String| if t.starts_with("the add-on ") { t } else { format!("the add-on {name}: {t}") };
+        let r = match r { Refusal::Broken(t) => { if first { has_failed(&name); } Refusal::Broken(named(t)) } Refusal::Unsupported(t) => Refusal::Unsupported(named(t)), r => r };
+        self.to = None;                                               // after a fault nothing more is sent
+        if first { registry::note(&r.to_string()); }
+        r
+    }
+}
+impl Drop for Talk {
+    fn drop(&mut self) {
+        self.to = None;                                               // the end of its input: it may end by itself
+        if let Some(c) = &mut self.child { if wait(c, Duration::from_millis(500)).is_none() { end(c); } }
+        self.from = None;
+    }
+}

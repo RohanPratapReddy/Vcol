@@ -23,7 +23,7 @@ static int ffm_picture(const char *path) { return lkn_in(FFM_PICTURES, lkn_end(p
 /* the file as input, behind the limits that count for it. The word in front of the name keeps it a name, whatever it begins with */
 static void ffm_input(XtnArgs *a, XtnRun *w, const char *real) {
     const int pic = ffm_picture(real); xtn_args(a, (const char *const[]){"-protocol_whitelist", pic ? "pipe" : "file", "-format_whitelist", FFM_READERS, "-max_pixels", "300000000", "-i", NULL});
-    if (pic) { w->in = real; xtn_arg(a, "pipe:0"); } else xtn_mine(a, vu_join("file:", xtn_plain(real)));
+    if (pic) { w->in = real; xtn_arg(a, "pipe:0"); } else { xtn_mine(a, vu_join("file:", xtn_plain(real))); if (w->nreads < 4) w->reads[w->nreads++] = real; }      /* behind the locks it may read this one file */
 }
 
 /* ================================================================ info */
@@ -147,6 +147,7 @@ static void ffm_time(XtnArgs *a, const char *what, int64_t ms) { char t[60]; con
 /* how: the words between the input and the name of the new file. from, length: ms, < 0: not said */
 static int ffm_make(const XtnRoom *r, const char *prog, const char *real, int64_t from, int64_t length, const XtnArgs *how, uint64_t total, const char *to, uint64_t limit_ms, char *err, size_t errlen) {
     XtnArgs a; XtnRun w; FfmTell t; memset(&a, 0, sizeof a); memset(&w, 0, sizeof w); memset(&t, 0, sizeof t); t.w = &w; w.heard = ffm_told; w.ctx = &t; w.limit_ms = limit_ms;
+    { V9Stat s; if (strncmp(to, r->dir, strlen(r->dir)) && !v9_stat(to, &s)) { w.writes[0] = to; w.nwrites = 1; } }      /* behind the locks: besides its room only the one file it makes, when that is staged beside its place (a large film) */
     if (total && from > 0) total = total > (uint64_t)from ? total - (uint64_t)from : 0;
     w.total = length > 0 && (!total || (uint64_t)length < total) ? (uint64_t)length : total;
     xtn_args(&a, (const char *const[]){prog, "-hide_banner", "-nostdin", "-nostats", "-v", "error", "-y", "-progress", "pipe:1", NULL});      /* -y: the name is ours, and free */
@@ -220,7 +221,7 @@ static int ffmj_convert(LpOpt *q, const char *prog, const char *real, uint64_t l
         if (!strcmp(ffm_writes[k].how, "mp4") || !strcmp(ffm_writes[k].how, "mov") || !strcmp(ffm_writes[k].how, "ipod")) xtn_args(&a, (const char *const[]){"-movflags", "+faststart", NULL});      /* it plays while it is still coming */
         xtn_args(&a, (const char *const[]){"-f", ffm_writes[k].how, NULL}); if (!strcmp(ffm_writes[k].how, "image2")) xtn_args(&a, (const char *const[]){"-update", "1", NULL});
         /* a picture goes over the private folder: its writer goes by the ending, and takes % in a name for a number. The others may be large, so they are written once, beside the place where they belong */
-        if (kind == 'i') { name = vu_join("out.", ffm_writes[k].end); tmp = xtn_at(&r, "out", name); free(name); } else if (!(rc = vu_stage_open(out, &g, err, errlen))) { stage = 1; if (!(tmp = xtn_whole(g.tmp))) rc = VU_SYS(out); }
+        if (kind == 'i') { name = vu_join("out.", ffm_writes[k].end); tmp = xtn_at(&r, "out", name); free(name); } else if (!(rc = vu_stage_open(out, &g, err, errlen))) { stage = 1; if (!(tmp = xtn_whole(g.tmp))) rc = VU_SYS(out); else { const int fd = v9_open(g.tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_BINARY, 0600); if (fd < 0) rc = VU_SYS(g.tmp); else v9_close_fd(fd); } }      /* made empty here, so that the locks can let it be written, and nothing else */
     }
     if (!rc) rc = ffm_make(&r, prog, real, from, length, &a, kind == 'i' ? 0 : h.ms, tmp, limit_ms, err, errlen);
     if (!rc && !stage) rc = xtn_put(tmp, out, replace, err, errlen);

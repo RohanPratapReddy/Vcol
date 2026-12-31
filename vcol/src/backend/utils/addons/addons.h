@@ -69,7 +69,7 @@ void vcol_addon_close(VcolAddon *s);
 void vcol_addon_end(void);
 void *vcol_addon_look(const char *path, const char *with, const char *conditions, int64_t now, char **out, int *why, char *err, size_t errlen);
 int vcol_addon_accept(void *look, int yes, int second, char *err, size_t errlen);       /* uses it up, whatever it returns */
-int vcol_addon_tell(int what, const char *name, char **out, char *err, size_t errlen);      /* 1 list, 2 table, 3 test again: JSON */
+int vcol_addon_tell(int what, const char *name, char **out, char *err, size_t errlen);      /* 1 list, 2 table, 3 test again, 4 functions by add-on, 5 functions one per row, 6 what the host of a library found (look): JSON */
 int vcol_addon_change(int what, const char *name, const char *conditions, int *wider, char *err, size_t errlen);      /* 1 on, 2 off, 3 remove, 4 set, 5 would it be wider */
 int vcol_addon_show(const VcolAddonAsk *a, char **out, char *err, size_t errlen);
 void vcol_addon_free(char *s);
@@ -84,10 +84,31 @@ int vcol_addons_code(int why);
  * json_make: addon.json with nothing in it, where there is none; made: 1 when it was made now. All -> 0, or why not; out for vcol_addon_free */
 int vcol_addon_sync(int what, const char *name, char **out, char *err, size_t errlen);
 int vcol_addon_program(const char *settings, const char *name, const char *use, int *state, char **out, char *err, size_t errlen);
+int vcol_addon_program_locks(const char *settings, const char *name, uint32_t *without, char *err, size_t errlen);      /* bits 1 files 2 network 4 programs 8 memory that the owner lets go */
+int vcol_addon_program_check(int what, const char *name, const char *options, char **out, char *err, size_t errlen);      /* 1 a function of Calc, 2 one ffmpeg filter with options: out for vcol_addon_free */
 int vcol_addon_program_set(const char *settings, const char *name, const char *path, const char *uses, char *err, size_t errlen);
 int vcol_addon_json_make(const char *settings, int *made, char *err, size_t errlen);                                       /* one of the numbers above -> VU_E_ */
 void vcol_addons_clock(int64_t *now, int32_t *offset);
 
+/* ---- functions of add-ons in formulas and SQL (_safe/addons/src/functions.rs, columns.rs). tell(4, name or NULL): their catalogue as JSON.
+ * fn_find: full as SHOP.PRICE; of a only account, path, now, offset, asker, background count. NULL with why: missing (NOBODY), not allowed, broken: the formula or query is then refused.
+ * fn_call: cols columns of rows rows each, in the layout of columns.rs; more 1: pieces of a function of kind all or list follow, *out is then NULL.
+ * *out: u16 columns, the columns, u32 errors, each u32 row, u32 length, text. It stays until the next call with f. 0, or why not */
+typedef struct {
+    uint32_t kind, result, result_inner, result_blank, same, need, most, inputs;      /* kind 1 row, 2 all, 3 list; most UINT32_MAX: the last input repeats */
+    uint8_t types[128];                                                              /* (kind, inner) of each input: 1 number 2 whole 3 decimal 4 text 5 yesno 6 date 7 time 8 bytes 9 list */
+    uint8_t flags[64];                                                               /* 1 optional, 2 blanks are passed */
+} VcolAddonFnInfo;
+typedef struct VcolAddonFn VcolAddonFn;
+VcolAddonFn *vcol_addon_fn_find(const char *full, const VcolAddonAsk *a, VcolAddonFnInfo *info, int *why, char *err, size_t errlen);
+const char *vcol_addon_fn_default(VcolAddonFn *f, uint32_t input);
+int vcol_addon_fn_call(VcolAddonFn *f, const uint8_t *p, uint64_t n, uint32_t cols, uint32_t rows, int more, const uint8_t **out, uint64_t *outlen, char *err, size_t errlen);
+void vcol_addon_fn_close(VcolAddonFn *f);
+/* attach.c: a library in another language laid out as an add-on, for vcol addon add. lang: python javascript typescript java kotlin ruby c cpp rust. words: JSON file or NULL.
+ * *stage: give it to add, then vcol_addon_attach_done(*stage) and free(); *with: interpreter or NULL; *addon: NAME-LANG. All three free() */
+int vcol_addon_attach(const char *lang, const char *name, const char *from, const char *words, char **stage, char **with, char **addon, char *err, size_t errlen);
+void vcol_addon_attach_done(const char *stage);
+int vcol_addon_try(const char *full, const char *const *values, uint32_t n, char **out, char *err, size_t errlen);      /* functions.c: one call by hand. *out: JSON, free(); 0 or VU_E_ */
 /* ---- media.c. One operation on one file, by the same way as in a query. show: only what the command would be. *out: JSON, free(). 0 or VU_E_ */
 int vcol_addons_run(const char *name, const char *operation, const char *file, double from, double to, uint32_t w, uint32_t h, int show, char **out, char *err, size_t errlen);
 #ifdef __cplusplus
