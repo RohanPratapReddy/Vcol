@@ -383,6 +383,12 @@ out:;
     const int no = errno; vcf_let(s); free(cfg); free(data); free(twin); errno = no;
     return rc;
 }
+/* The lock of what belongs to some data (path: its name), for whoever writes down inside whose it is: are these data a copy, then they get their own uid now, before anybody reads it. 0, or a VU_E_ */
+static int vcf_lock(const char *path, W5Lock *l, char *err, size_t errlen) {
+    if (lock_name(path, l, err, errlen)) return vu_classify(0, err);
+    if (!vcf_part(path)) return VU_OK;
+    const int rc = VU_SYS(path); w5box_unlock(l); return rc;
+}
 
 enum { VCF_PUT = 1, VCF_DROP, VCF_MOVE, VCF_GROW, VCF_LEN };
 typedef struct {
@@ -592,19 +598,28 @@ static int vcf_share(const char *cfg, const uint8_t was[VCOL_UID_LEN], const cha
     VcfState *s = NULL; V9Stat st; int rc = 0; uint32_t m = 0; const char *base = vcf_last(data); const size_t n = strlen(base), stem = n > 5 && !strcmp(base + n - 5, ".vcol") ? n - 5 : n;
     const int is = vcf_get(cfg, &s, NULL, &st); if (is != 1) return is;
     VcfOp *op = (VcfOp *)edit_xcalloc(((size_t)s->n + 1) * sizeof *op); char **name = (char **)edit_xcalloc(((size_t)s->n + 1) * sizeof *name);
+    uint8_t now[VCOL_UID_LEN], other[VCOL_UID_LEN]; char **tmp = (char **)edit_xcalloc(((size_t)s->n + 1) * sizeof *tmp); char err[500]; const int own = vcf_uid_of(data, now);
     for (uint32_t k = 0; k < s->n && !rc; k++) {
-        const VcfEnt *e = &s->e[k];
-        if (!vcf_by_uid(e->kind) || memcmp(e->uid, was, VCOL_UID_LEN)) continue;
+        const VcfEnt *e = &s->e[k]; int more = 0;
+        if (!vcf_by_uid(e->kind)) continue;
+        if (vcf_no_uid(e->uid)) { char *d = vcf_data(cfg, e->name, other); const int mine = d && !strcmp(d, data); free(d); if (!mine) continue; }      /* of a replica, or from before there were uids: under its name */
+        else if (memcmp(e->uid, was, VCOL_UID_LEN)) continue;
+        else for (uint32_t z = 0; z < s->n && !more; z++) if (s->e[z].kind == e->kind && vcf_no_uid(s->e[z].uid)) { char *d = vcf_data(cfg, s->e[z].name, other); more = d && !strcmp(d, data); free(d); }
+        if (more) continue;                                          /* it has its own */
         name[m] = (char *)edit_xmalloc(n + 24); memcpy(name[m], base, e->kind >= VCF_HIST ? n : stem); strcpy(name[m] + (e->kind >= VCF_HIST ? n : stem), e->kind >= VCF_HIST ? vcf_end(e->kind) + 5 : vcf_end(e->kind));
         if (vcf_kind(name[m], NULL) != e->kind) { free(name[m]); continue; }      /* a file with no ending has no history */
-        const int fd = vcf_entry_fd(cfg, e->name);
-        if (fd < 0) { rc = -1; free(name[m]); break; }
-        op[m].op = VCF_PUT; op[m].name = name[m]; op[m].fd = fd; op[m].n = e->len; op[m].ms = e->ms; op[m++].mode = 0777;
+        int fd = vcf_entry_fd(cfg, e->name); uint64_t len = e->len; V9Stat so;
+        if (fd >= 0 && own && (tmp[m] = tmp_name(data, "side"))) {   /* what says inside which data it is about, says the new uid from now on */
+            const int bad = side_moved(e->kind, fd, len, now, tmp[m], err, sizeof err); vfi_close(fd); fd = bad ? -1 : vfi_disk_open(tmp[m], O_RDONLY);
+            if (fd >= 0) { if (v9_fstat(fd, &so)) { vfi_close(fd); fd = -1; } else len = (uint64_t)so.st_size; }
+        }
+        op[m].op = VCF_PUT; op[m].name = name[m]; op[m].fd = fd; op[m].n = len; op[m].ms = e->ms; op[m++].mode = 0777;
+        if (fd < 0) { rc = -1; if (!errno) errno = EIO; }
     }
     if (!rc && m) rc = vcf_commit(cfg, op, m);
     const int no = errno;
-    for (uint32_t k = 0; k < m; k++) { vfi_close(op[k].fd); free(name[k]); }
-    free(op); free(name); vcf_let(s); errno = no;
+    for (uint32_t k = 0; k < m; k++) { if (op[k].fd >= 0) vfi_close(op[k].fd); free(name[k]); if (tmp[k]) { v9_unlink(tmp[k]); free(tmp[k]); } }
+    free(op); free(name); free(tmp); vcf_let(s); errno = no;
     return rc;
 }
 

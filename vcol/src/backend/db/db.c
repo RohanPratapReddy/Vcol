@@ -3533,7 +3533,8 @@ struct Vdb {
     VCOL_OWNER_FIELD
 };
 static void qv_close(Vdb *d);
-static int qv_only(const char *path, uint8_t id[16], char *err, size_t errlen);
+static int qv_only(const char *path, HdrOf *of, char *err, size_t errlen);
+static int qv_alone(const char *path, const char *data, const HdrOf *of, char *err, size_t errlen);
 static void pg_let_go(Vdb *d);
 enum { RG_SELECT = 1, RG_INSERT = 2, RG_UPDATE = 4, RG_DELETE = 8, RG_CREATE = 16, RG_ALTER = 32, RG_DROP = 64, RG_EXECUTE = 128, RG_GRANT = 256, RG_ALL = 255, RG_ANY = 1 << 20,
     RG_SEES = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 256 };                    /* any of these: it is told that a table is there */
@@ -3584,7 +3585,7 @@ static void vd_hex(const uint8_t *p, char out[33]) { for (int k = 0; k < 16; k++
 /* ---- a new file, and one made of another */
 /* the first bytes of a database file: it always grows, so nothing in them depends on its end. -> 0, -1: errno */
 static int vd_head(int fd, const VHead *k, const uint8_t types[VCOL_TYPES_LEN]) {
-    uint8_t h[VCOL_HDR_BLOCK];
+    uint8_t h[VCOL_HDR_SIDE];
     VHead db = *k;
     db.flags |= VCOL_F_DB;
     const uint32_t at = hdr_new(h, &db);
@@ -3653,7 +3654,7 @@ static int vr_build(VReg *r, VrDb *only, const char *tmp, char *err, size_t errl
         if (!r->other) { k = was; k.flags &= VCOL_F_PARTITION | VCOL_F_ARCHIVE | VCOL_F_FS; if (!k.stamped && !k.history) k.ident = 1; }
         else if (!only) k.flags = was.flags & (VCOL_F_ARCHIVE | VCOL_F_FS);
     }
-    uint8_t first[VCOL_HDR_BLOCK];
+    uint8_t first[VCOL_HDR_SIDE];
     uint64_t pos = hdr_new(first, &k);
     int fd = v9_open(tmp, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
     if (fd < 0) return VU_SYS(tmp);
@@ -3776,8 +3777,8 @@ static int vdb_open_go(const char *path, const VdbOpt *o, Vdb **out, char *err, 
     if (!name_own && name_kind(path) == NAME_CONFIG) return name_says(NAME_CONFIG, path, err, errlen);
     const size_t pl = strlen(path);
     if (pl > 6 && !strcasecmp(path + pl - 6, ".qvcol")) {             /* its data lies beside it */
-        char *p = (char *)edit_xmalloc(pl); memcpy(p, path, pl - 6); strcpy(p + pl - 6, ".vcol"); uint8_t id[16]; V9Stat s0; int r0 = VU_OK;
-        if (v9_stat(p, &s0) && o && o->create && !v9_stat(path, &s0) && !(r0 = qv_only(path, id, err, errlen))) { vr_file_id = id; r0 = vdb_init(p, NULL, err, errlen); vr_file_id = NULL; if (r0 == VU_E_EXISTS) r0 = VU_OK; }
+        char *p = (char *)edit_xmalloc(pl); memcpy(p, path, pl - 6); strcpy(p + pl - 6, ".vcol"); HdrOf of; V9Stat s0; int r0 = VU_OK;
+        if (v9_stat(p, &s0) && o && o->create && !v9_stat(path, &s0) && !(r0 = qv_only(path, &of, err, errlen))) r0 = qv_alone(path, p, &of, err, errlen);
         if (!r0) r0 = vdb_open_go(p, o, out, err, errlen);
         free(p); return r0;
     }

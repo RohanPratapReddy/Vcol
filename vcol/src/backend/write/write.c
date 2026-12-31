@@ -193,7 +193,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const W5TableOut *tabs, ui
         else { num(&ptab, p->ncols, IW); for (uint32_t k = 0; k < p->ncols; k++) num(&ptab, p->cols[k], IW); }
     }
     w5buf_put(&ptab, "ptb5", 4);
-    uint8_t front[VCOL_HDR_BLOCK];
+    uint8_t front[VCOL_HDR_SIDE];
     const uint32_t hat = hdr_new(front, w5_sink ? NULL : w5_head);    /* an image in memory is a part of something else */
     uint64_t hlen = up8(hat + VCOL_B_TABLES + list.n + ctab.n + nc + ptab.n);
 

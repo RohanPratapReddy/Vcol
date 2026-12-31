@@ -1927,8 +1927,8 @@ static void fec_points(uint64_t fs, uint64_t base, uint64_t per, uint64_t cap, u
     o[0] = fs; o[1] = base + a * per - fs; o[2] = base + a * per; o[3] = (b - a) * per; o[4] = base + b * per; o[5] = size - o[4];
 }
 /* files with a list: where it begins, and what stands behind it */
-static uint64_t hdr_list_at(const uint8_t *h) { return vcol_hdr_packed(h) ? VCOL_HDR_FIRST : hdr_g64(h + 288); }
-static uint64_t hdr_list_end(const uint8_t *h) { return vcol_hdr_packed(h) ? VCOL_HDR_FIRST + (vcol_hdr_objects(h, VCOL_SORT_PACKAGE) ? hdr_g64(h + 280) : 0) : hdr_g64(h + 304); }
+static uint64_t hdr_list_at(const uint8_t *h) { return vcol_hdr_packed(h) ? VCOL_HDR_FIRST : vcol_hdr_ident(h) ? hdr_g64(h + 464) : hdr_g64(h + 288); }
+static uint64_t hdr_list_end(const uint8_t *h) { return vcol_hdr_packed(h) ? VCOL_HDR_FIRST + (vcol_hdr_objects(h, VCOL_SORT_PACKAGE) ? hdr_g64(h + 280) : 0) : hdr_g64(h + (vcol_hdr_ident(h) ? 480 : 304)); }
 /* size and places in h as they have to be for the file fd, which has size bytes now. h: what hdr_get gave. 0: done, 1: the block of repair bytes makes no sense, -1: errno */
 static int hdr_fit_to(int fd, uint8_t h[HDR_READ], uint64_t size) {
     uint8_t ft[FEC5_FOOTER], hd[32], lf[FOOT];
@@ -1943,7 +1943,7 @@ static int hdr_fit_to(int fd, uint8_t h[HDR_READ], uint64_t size) {
     if (memcmp(hd, "FEC5", 4) || !cap || !m || k + m > 255 || shard % 8 || fec_r64(hd + 16) != de || !de || n != (de - 1) / cap + 1 || n > fl / per) return 1;
     if (vcol_hdr_listed(h)) {                                        /* its list and its contents */
         meta = hdr_list_at(h); data = hdr_list_end(h);
-        if (meta != VCOL_HDR_FIRST || data < meta || data > de) return 1;
+        if (meta != hdr_first(h) || data < meta || data > de) return 1;
     } else if (!hdr_short(h)) {
         meta = hdr_span(h);
         if (!meta || meta + FOOT > de) return 1;

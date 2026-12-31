@@ -90,6 +90,17 @@ static void whole(void) {
 
 /* ---- which data a file belongs to */
 static void uid_of(const char *name, uint8_t u[VCOL_UID_LEN]) { size_t n; uint8_t *b = slurp(in(name), &n); memset(u, 0, VCOL_UID_LEN); if (b && n >= VCOL_HDR_BLOCK && vcol_hdr_ident(b)) memcpy(u, b + VCOL_OFF_UID, VCOL_UID_LEN); free(b); }
+/* do all files that belong to this one say inside that they are about it, in the form with 512 bytes? Which: 1 programs, 2 pages, 4 history */
+static int about(const char *file) {
+    static const char *const end[] = {".qvcol", ".dvcol", ".vcol.hist"}; uint8_t u[VCOL_UID_LEN]; int all_ = 0; uid_of(file, u); const char *base = strrchr(file, '/') + 1;
+    for (int k = 0; k < 3; k++) {
+        char d[300], q[1800], t[1400]; size_t n = 0; snprintf(d, sizeof d, "%.*s", (int)(base - 1 - file), file); snprintf(t, sizeof t, "%s", in("about.out")); remove(t);
+        snprintf(q, sizeof q, "{\"do\":\"out\",\"name\":\"%.*s%s\",\"to\":\"%s\"}", (int)strlen(base) - 5, base, end[k], t);
+        if (conf(d, q)) continue;
+        uint8_t *h = slurp(t, &n); if (h && n >= 512 && h[51] == (k == 2 ? 35 : 33) && !memcmp(h + 384, u, sizeof u) && memcmp(h + 256, u, sizeof u)) all_ |= 1 << k; else { all_ = -100; printf("  %s: %d, %d\n", q, (int)n, h ? h[51] : -1); } free(h);
+    }
+    err[0] = 0; return all_;
+}
 static int same_uid(const char *a, const char *b) { uint8_t x[VCOL_UID_LEN], y[VCOL_UID_LEN], z[VCOL_UID_LEN] = {0}; uid_of(a, x); uid_of(b, y); return memcmp(x, z, sizeof x) && !memcmp(x, y, sizeof x); }
 static void byte_copy(const char *a, const char *b) { size_t n; uint8_t *p = slurp(in(a), &n); IS(p, "%s", a); spit(in(b), p, n); free(p); }
 static int has_page(const char *file, const char *page) { char q[60]; o.n = 0; if (vcol_dataset(in(file), "{\"do\":\"list\"}", &o, err, sizeof err)) return -1; snprintf(q, sizeof q, "\"name\":\"%s\"", page); return strstr(str(), q) != NULL; }
@@ -121,7 +132,7 @@ static void uids(void) {
     /* copied by hand: the copy may read what is there. Before its first change it becomes a file of its own, and what belonged to it goes along */
     n = entries("u/new.vcol"); byte_copy("u/new.vcol", "u/twin.vcol"); IS(same_uid("u/new.vcol", "u/twin.vcol"), "a copy"); IS(has_page("u/twin.vcol", "i2") == 1, "it reads them"); IS(same_uid("u/new.vcol", "u/twin.vcol"), "reading changes nothing");
     OK(pages(NULL, in("u/twin.vcol"), 3)); IS(!same_uid("u/new.vcol", "u/twin.vcol"), "two files now"); IS(has_page("u/twin.vcol", "i3") == 1 && has_page("u/twin.vcol", "i2") == 1, "with the pages from before"); IS(has_page("u/new.vcol", "i3") == 0 && has_page("u/new.vcol", "i2") == 1, "the first one keeps its own");
-    IS(twice_in("u/twin.vcol") == 1 && twice_in("u/new.vcol") == 1, "both have the programs"); IS(entries("u/twin.vcol") >= n && entries("u/new.vcol") == n, "both have a history");
+    IS(twice_in("u/twin.vcol") == 1 && twice_in("u/new.vcol") == 1, "both have the programs"); IS(about("u/twin.vcol") == 7 && about("u/new.vcol") == 7, "each says inside whose it is: %d %d", about("u/twin.vcol"), about("u/new.vcol")); IS(entries("u/twin.vcol") >= n && entries("u/new.vcol") == n, "both have a history");
     OK(vdb_open(in("u/twin.vcol"), NULL, &d, err, sizeof err)); OK(run(d, "DELETE FROM orders WHERE id < 100")); OK(vdb_close(d, err, sizeof err)); IS(rows_of(in("u/new.vcol"), "") != rows_of(in("u/twin.vcol"), ""), "two files");
     OK(conf("u", "{\"do\":\"check\"}")); HAS("\"wrong\":0"); IS(entries("u/new.vcol") == n, "a change of one is not in the history of the other");
     /* two files change their names with each other */
@@ -132,10 +143,14 @@ static void uids(void) {
     byte_copy("u/new.vcol", "u/a.vcol"); IS(!rename(in("u/new.vcol"), in("u/b.vcol")), "renamed"); IS(has_page("u/a.vcol", "i4") == 1 && has_page("u/b.vcol", "i4") == 1, "reading"); { const int rc = pages(NULL, in("u/a.vcol"), 6); IS(rc && strstr(err, "a.vcol") && strstr(err, "b.vcol"), "refused, and both are named"); }
     remove(in("u/a.vcol")); OK(pages(NULL, in("u/b.vcol"), 6)); IS(has_page("u/b.vcol", "i6") == 1, "one of them is gone");
     /* copies that the program makes: files of their own from the start, each with what belonged to the first one. A backup elsewhere stands for the same file */
-    OK(vu_copy(in("u/b.vcol"), in("u/cp.vcol"), VU_CREATE, err, sizeof err)); IS(!same_uid("u/b.vcol", "u/cp.vcol"), "a copy has its own uid"); IS(has_page("u/cp.vcol", "i6") == 1, "the pages of the copy"); IS(entries("u/cp.vcol") < 0, "its history begins anew"); err[0] = 0;
+    OK(vu_copy(in("u/b.vcol"), in("u/cp.vcol"), VU_CREATE, err, sizeof err)); IS(!same_uid("u/b.vcol", "u/cp.vcol"), "a copy has its own uid"); IS(has_page("u/cp.vcol", "i6") == 1, "the pages of the copy"); IS(about("u/cp.vcol") == 3 && twice_in("u/cp.vcol") == 1, "it says so inside, and what was approved is approved in the copy: %d", about("u/cp.vcol")); IS(entries("u/cp.vcol") < 0, "its history begins anew"); err[0] = 0;
     OK(pages(NULL, in("u/cp.vcol"), 8)); IS(has_page("u/cp.vcol", "i8") == 1 && has_page("u/b.vcol", "i8") == 0, "two files");
-    OK(vdb_backup(in("u/b.vcol"), in("u/back.vcol"), err, sizeof err)); IS(!same_uid("u/b.vcol", "u/back.vcol") && has_page("u/back.vcol", "i6") == 1 && twice_in("u/back.vcol") == 1, "a backup in the same folder");
-    fresh("w2"); OK(vdb_backup(in("u/b.vcol"), in("w2/back.vcol"), err, sizeof err)); IS(same_uid("u/b.vcol", "w2/back.vcol") && has_page("w2/back.vcol", "i6") == 1 && twice_in("w2/back.vcol") == 1, "a backup elsewhere"); OK(conf("u", "{\"do\":\"check\"}")); HAS("\"wrong\":0");
+    OK(vdb_backup(in("u/b.vcol"), in("u/back.vcol"), err, sizeof err)); IS(!same_uid("u/b.vcol", "u/back.vcol") && has_page("u/back.vcol", "i6") == 1 && twice_in("u/back.vcol") == 1, "a backup in the same folder"); IS(about("u/back.vcol") == 3, "of the backup");
+    fresh("w2"); OK(vdb_backup(in("u/b.vcol"), in("w2/back.vcol"), err, sizeof err)); IS(same_uid("u/b.vcol", "w2/back.vcol") && has_page("w2/back.vcol", "i6") == 1 && twice_in("w2/back.vcol") == 1, "a backup elsewhere"); IS(about("w2/back.vcol") == 3, "of the backup elsewhere");
+    /* programs of somebody else: not approved, and neither in a copy */
+    { char was[1200]; snprintf(was, sizeof was, "%s", getenv("VCOL_CONFIG_DIR") ? getenv("VCOL_CONFIG_DIR") : ""); mkdir(in("other"), 0700); setenv("VCOL_CONFIG_DIR", in("other"), 1);
+      IS(!twice_in("u/b.vcol"), "another account has not approved them"); OK(vdb_backup(in("u/b.vcol"), in("u/far.vcol"), err, sizeof err)); IS(about("u/far.vcol") == 3 && !twice_in("u/far.vcol"), "nor those of its copy");
+      if (*was) setenv("VCOL_CONFIG_DIR", was, 1); else unsetenv("VCOL_CONFIG_DIR"); IS(twice_in("u/b.vcol") == 1 && !twice_in("u/far.vcol"), "the copy was made by the other one"); err[0] = 0; } OK(conf("u", "{\"do\":\"check\"}")); HAS("\"wrong\":0");
     /* another name: it belongs to other data, or to none */
     fresh("v"); d = shop("v", 1); OK(vdb_close(d, err, sizeof err)); OK(vdb_init(in("v/other.vcol"), NULL, err, sizeof err)); OK(conf("v", "{\"do\":\"rename\",\"name\":\"shop.dvcol\",\"to\":\"other.dvcol\"}")); HAS("\"renamed\""); IS(has_page("v/other.vcol", "i1") == 1 && has_page("v/shop.vcol", "i1") != 1, "moved");
     NO(conf("v", "{\"do\":\"rename\",\"name\":\"other.dvcol\",\"to\":\"other.qvcol\"}"), VU_E_ARG, "ending"); NO(conf("v", "{\"do\":\"rename\",\"name\":\"no.dvcol\",\"to\":\"x.dvcol\"}"), VU_E_NOTFOUND, "no.dvcol"); OK(pages(NULL, in("v/shop.vcol"), 7));

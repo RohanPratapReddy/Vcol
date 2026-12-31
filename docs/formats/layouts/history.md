@@ -11,7 +11,7 @@ What the file is for: [`.vcol.hist`: history of a file](../history.md).
 ## Diagram
 
 ```text
-| first 256 bytes: counters, id, times | a database file with the tables files, changes, seen |
+| first 512 bytes: counters, times, uids | a database file with the tables files, changes, seen |
 ```
 
 ## Rules
@@ -20,14 +20,14 @@ This file lies in the [`Config.vcol`](../config-vcol.md) of the folder, with the
 
 What was done to `<name>.vcol`, whatever that is: a dataset, a database file, an archive. Nothing of it is inside the `.vcol`. A file has no history until it is switched on (`vcol history FILE on`). It is a database file ([Structure](database.md#structure)) with a first 256 bytes of its own. Everybody may read it, with SQL as well; only the library writes it. Log, lock and readers' file are those of a database file (`<name>.vcol.hist.wal` and so on).
 
-Bytes 0 to 53 are those of [Header](header.md#header), with byte 50 = 32 (database), 51 = 3 (new, grows), 53 = 2 (a history). Then, instead of types, rows and columns:
+Bytes 0 to 53 are those of [Header](header.md#header), with byte 50 = 32 (database), 51 = 35 (new, grows, with an identity; 3 in the older form), 53 = 2 (a history). Then, instead of types, rows and columns:
 
 | offset | bytes | content |
 |---|---|---|
 | 54 | 1 | width of an index: 1, 2, 4 or 8. It follows from the most entries: up to 256, 65536, 2^32, more or 0 |
 | 55 | 1 | what the file is: 0 dataset, 1 database, 2 version, 3 file system, 4 archive, 5 partition |
 | 56 | 8 | most entries, 0: 2^64 |
-| 64 | 16 | id of the file, zeros when it has none |
+| 64 | 16 | 0. In the older form the id of the database, zeros when it has none |
 | 80 | 8 | its generation after the newest entry |
 | 88 | 8 | 0: a file that grows gives no size |
 | 96, 104 | 8, 8 | entries held; entries ever written |
@@ -39,6 +39,7 @@ Bytes 0 to 53 are those of [Header](header.md#header), with byte 50 = 32 (databa
 | 186 | 1 | 1: switched off, nothing new is written |
 | 187 | 21 | 0 |
 | 208 | 48 | 0: a file that grows gives no places |
+| 256 | 256 | own uid, uid of the data file: [files beside the data](header.md#header). Not in the older form, for data without a uid, whose blocks begin at 256 |
 
 Tables, in the database `main`. `idx` is an unsigned number of the width at 54:
 

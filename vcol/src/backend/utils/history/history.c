@@ -206,17 +206,11 @@ static int hst_shut(Hst *h, int rc) { char e[300]; if (h->d) { if (h->d->in) vdb
 static uint64_t hst_gen(const char *hist) { char e[8]; VReg *r = vr_look(hist, e, sizeof e); const uint64_t g = r ? r->gen : 0; vr_free(r); return g; }
 static int hst_make(const char *path, const char *hist, uint64_t most, char *err, size_t errlen) {
     char *tmp = tmp_name(hist, "stage"); if (!tmp) return vu_fail(err, errlen, VU_E_IO, "no random bytes");
-    Hst h; memset(&h, 0, sizeof h); int rc = vdb_init_go(tmp, "main", &hdr_plain, err, errlen);      /* without an identity: its layout is one of its own */
-    if (!rc) {
-        uint8_t b[HDR_READ]; char e[300]; const int fd = v9_open(tmp, (O_RDWR | O_CLOEXEC) | O_BINARY);
-        if (fd < 0 || hdr_get(fd, b) <= 0) rc = VU_SYS(tmp);
-        else {
-            memset(b + VCOL_OFF_TYPES, 0, VCOL_TYPES_LEN); b[VCOL_OFF_SORT] = VCOL_SORT_HISTORY; b[VCOL_HIST_WIDTH] = (uint8_t)vcol_hist_width(most); b[VCOL_HIST_USE] = hst_use(path); hdr_p64(b + VCOL_HIST_MOST, most);
-            if (vr_is(path)) { VReg *r = vr_look(path, e, sizeof e); if (r) memcpy(b + VCOL_HIST_OF, r->id, 16); vr_free(r); }
-            if (hdr_store(fd, b, 0)) rc = VU_SYS(tmp);
-        }
-        if (fd >= 0) v9_close_fd(fd);
-    }
+    VHead k = hdr_plain; HdrOf of; char e[300]; uint8_t *b = k.hist; k.history = 1;
+    b[VCOL_OFF_SORT] = VCOL_SORT_HISTORY; b[VCOL_HIST_WIDTH] = (uint8_t)vcol_hist_width(most); b[VCOL_HIST_USE] = hst_use(path); hdr_p64(b + VCOL_HIST_MOST, most);
+    if (hdr_of_path(path, &of)) { k.ident = 1; memcpy(k.of, of.uid, VCOL_UID_LEN); }      /* data without a uid: the id of the database, if there is one */
+    else if (vr_is(path)) { VReg *r = vr_look(path, e, sizeof e); if (r) memcpy(b + VCOL_HIST_OF, r->id, 16); vr_free(r); }
+    Hst h; memset(&h, 0, sizeof h); int rc = vdb_init_go(tmp, "main", &k, err, errlen);
     if (!rc && !(rc = hst_open(tmp, &h, err, errlen))) {
         char q[400];
         snprintf(q, sizeof q, "CREATE TABLE files (idx %s, at timestamp, before bigint unsigned, after bigint unsigned, gen bigint unsigned, txn bigint unsigned, salt bigint unsigned, wal bigint unsigned, op smallint unsigned, who text, host text, how text, version bigint unsigned)", hst_type(most)); hst_run(&h, q, NULL, 0);
@@ -444,7 +438,7 @@ int vhs_on(const char *path, uint64_t most, char *err, size_t errlen) {
     HST_ENTER(NULL, NULL, 'O'); rc = vhs_note(path, same ? 0 : VHS_UNKNOWN, err, errlen); HST_LEAVE(); return rc;      /* what the file holds now; after a time without: nobody knows who did it */
 }
 int vhs_state(const char *path, WJBuf *o, char *err, size_t errlen) {
-    VU_ERR; uint8_t h[HDR_READ]; char *hist, id[33], e[300];
+    VU_ERR; uint8_t h[HDR_READ]; char *hist, id[2 * VCOL_UID_LEN + 1], e[300];
     if (!path || !o || vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
     if (!vhs_is(path)) return vu_fail(err, errlen, VU_E_NOTFOUND, "%s has no history", path);
     hist = vhs_name(path); int rc = hst_head(hist, h, err, errlen);
@@ -459,7 +453,7 @@ int vhs_state(const char *path, WJBuf *o, char *err, size_t errlen) {
     }
     if (!rc) {
         VReg *r = vr_look(path, e, sizeof e); const uint64_t back = hdr_g64(h + VCOL_HIST_BACKUP), gen = r ? r->gen : 0; vr_free(r);
-        vu_s(o, "{\"path\":"); vu_q(o, hist); vd_hex(h + VCOL_HIST_OF, id);
+        vu_s(o, "{\"path\":"); vu_q(o, hist); if (vcol_hdr_ident(h)) qv_hex(h + VCOL_OFF_OF, VCOL_UID_LEN, id); else vd_hex(h + VCOL_HIST_OF, id);
         vu_f(o, ",\"on\":%s,\"exists\":true", h[VCOL_HIST_OFF] ? "false" : "true");
         vu_f(o, ",\"index_bytes\":%u,\"most\":%llu,\"held\":%llu,\"ever\":%llu,\"first\":%llu,\"last\":%llu,\"of\":\"%s\"", h[VCOL_HIST_WIDTH], VU_U(hdr_g64(h + VCOL_HIST_MOST)), VU_U(hdr_g64(h + VCOL_HIST_HELD)), VU_U(hdr_g64(h + VCOL_HIST_EVER)), VU_U(hdr_g64(h + VCOL_HIST_FIRST)), VU_U(hdr_g64(h + VCOL_HIST_LAST)), id);
         if (back) vu_f(o, ",\"backup\":%llu,\"changed_since_backup\":%s}", VU_U(back), gen != hdr_g64(h + VCOL_HIST_BACKED) ? "true" : "false"); else vu_s(o, ",\"backup\":null,\"changed_since_backup\":null}");

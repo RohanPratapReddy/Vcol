@@ -176,7 +176,7 @@ static void rights(void) {
 }
 static void damage(void) {
     Vdb *d = tea("damage"); OK(save(d, sample)); size_t n = 0, m; uint8_t *b = slurp(side, &n), h[32]; char e[500]; IS(b && n > 3000, "a file"); if (!b) return;
-    IS(vcol_safe_dataset(b, n, h, e, sizeof e) == 0, "%s", e); int seen = 0, mended = 0, tried = 0, wrong = 0; uint64_t pay; memcpy(&pay, b + 304, 8); { uint64_t len; memcpy(&len, b + 312, 8); pay += len; }
+    IS(vcol_safe_dataset(b, n, h, e, sizeof e) == 0, "%s", e); int seen = 0, mended = 0, tried = 0, wrong = 0; IS(b[51] == 33, "with a uid"); uint64_t pay; memcpy(&pay, b + 480, 8); { uint64_t len; memcpy(&len, b + 488, 8); pay += len; }
     for (size_t k = 0; k < pay * 8; k++) { b[k / 8] ^= (uint8_t)(1 << k % 8); seen += vcol_safe_dataset(b, n, h, e, sizeof e) < 0; b[k / 8] ^= (uint8_t)(1 << k % 8); } IS(seen == (int)pay * 8, "%d of %d bits seen", seen, (int)pay * 8);
     seen = 0; for (size_t k = 0; k < n; k++) seen += vcol_safe_dataset(b, k, h, e, sizeof e) < 0; IS(seen == (int)n, "%d of %d lengths seen", seen, (int)n);
     OK(ask(d, "{\"do\":\"get\",\"number\":8}")); char *was = strdup(str());
@@ -184,7 +184,7 @@ static void damage(void) {
         b[k] ^= 0x5a; (gone(side), spit(side, b, n)); b[k] ^= 0x5a; tried++; const int rc = ask(d, "{\"do\":\"get\",\"number\":8}"); if (rc) { printf("byte %d of %d (%d): %s\n", (int)k, (int)n, (int)pay, err); continue; } wrong += strcmp(was, str()) != 0; uint8_t *now = slurp(side, &m); mended += now && vcol_safe_dataset(now, m, h, e, sizeof e) == 0; free(now);
     }
     IS(mended == tried && !wrong, "%d of %d repaired, %d wrong", mended, tried, wrong);
-    for (size_t k = 400; k < 1500; k++) b[k] = 0;
+    for (size_t k = 600; k < 1700; k++) b[k] = 0;
     (gone(side), spit(side, b, n)); NO(ask(d, "{\"do\":\"list\"}"), VU_E_CORRUPT, "damage.dvcol"); NO(ask(d, "{\"do\":\"save\",\"revision\":0,\"objects\":[]}"), VU_E_CORRUPT, ""); { uint8_t *now = slurp(side, &m); IS(now && m == n && !memcmp(now, b, n), "what cannot be repaired stays as it is"); free(now); }
     OK(run(d, "SELECT count(*) FROM sales")); free(was); free(b); OK(vdb_close(d, err, sizeof err));
 }
@@ -198,10 +198,11 @@ static void plain(void) {                                             /* a file 
     OK(ask(NULL, "{\"do\":\"list\"}")); HAS("\"revision\":0"); OK(ask(NULL, "{\"do\":\"save\",\"revision\":0,\"objects\":[{\"number\":0,\"kind\":\"table\",\"name\":\"plain\",\"text\":{\"columns\":[]}},{\"number\":0,\"kind\":\"summary\",\"name\":\"s\",\"text\":{\"table\":\"plain\",\"formula\":\"SUM([x])\"}}]}")); OK(ask(NULL, "{\"do\":\"get\",\"number\":1}")); HAS("[\"a\",\"number\"],[\"x\",\"number\"]");
     OK(ask(NULL, "{\"do\":\"list\",\"check\":true}")); HAS("\"problems\":[]"); HASNT("other_file");
 }
+static uint64_t r8(const uint8_t *p) { uint64_t v = 0; for (int k = 7; k >= 0; k--) v = v << 8 | p[k]; return v; }
 /* copies, moves and backups take it along */
 static void along(void) {
     Vdb *d = tea("from"); OK(save(d, sample)); OK(vdb_close(d, err, sizeof err)); char from[1000], s0[1000]; strcpy(from, file); strcpy(s0, side); size_t n = 0, m = 0; uint8_t *b = slurp(s0, &n), *c;
-    fresh("copy"); OK(vdb_backup(from, file, err, sizeof err)); c = slurp(side, &m); IS(c && m == n && !memcmp(b, c, n), "a backup"); free(c); remove(file); NO(vdb_backup(from, file, err, sizeof err), VU_E_EXISTS, "copy.dvcol"); IS(access(file, F_OK), "nothing was copied"); gone(side);
+    fresh("copy"); OK(vdb_backup(from, file, err, sizeof err)); c = slurp(side, &m); { const uint64_t z = c && m == n ? r8(c + 480) + r8(c + 488) : 0; IS(z > 512 && z <= n && !memcmp(b + 512, c + 512, (size_t)z - 512) && memcmp(b + 384, c + 384, 64) && memcmp(b + 256, c + 256, 64), "a backup: the same objects, about another file"); } free(c); remove(file); NO(vdb_backup(from, file, err, sizeof err), VU_E_EXISTS, "copy.dvcol"); IS(access(file, F_OK), "nothing was copied"); gone(side);
     OK(vdb_move(from, file, err, sizeof err)); c = slurp(side, &m); IS(c && m == n && !memcmp(b, c, n), "moved"); free(c); IS(!present(s0), "and gone from there"); OK(ask(NULL, "{\"do\":\"list\"}")); HAS("\"name\":\"revenue\"");
     remove(from); fresh("plain2"); char p2[1000], s2[1000]; strcpy(p2, file); strcpy(s2, side); plain(); char pl[1000], ps[1000]; strcpy(pl, file); strcpy(ps, side);
     OK(vu_copy(pl, p2, VU_CREATE, err, sizeof err)); c = slurp(s2, &m); IS(c != NULL, "a copy of a plain file"); free(c); remove(p2); gone(s2); OK(vu_move(pl, p2, VU_CREATE, err, sizeof err)); IS(present(s2) && !present(ps), "a plain file moved"); free(b);

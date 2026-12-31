@@ -6,7 +6,7 @@
  * GROWING: before the first byte is put behind a finished image, hdr_grow says so in the prefix, and nothing in it depends on the end of the file any more.
  */
 
-#define HDR_READ 400u                                                /* the prefix, the block of 64 or 128 bytes, H and the length of the image: enough for everything here */
+#define HDR_READ 512u                                                /* the prefix, the block of 64, 128 or 256 bytes, H and the length of the image: enough for everything here */
 #define HDR_MOST (64ull << 20)                                       /* a longer header is refused, as MAX_HEAD in codec/program.c */
 
 static inline uint64_t hdr_g64(const uint8_t *p) { uint64_t v = 0; for (int k = 0; k < 8; k++) v |= (uint64_t)p[k] << (8 * k); return v; }
@@ -27,7 +27,7 @@ static void hdr_blank(uint8_t *h, int salt) {
 }
 /* h: n bytes, prefix, block and header. n is at least vcol_hdr_at(h) */
 static void hdr_digest(const uint8_t *h, uint64_t n, uint8_t out[32]) {
-    uint8_t b[VCOL_HDR_BLOCK];
+    uint8_t b[VCOL_HDR_SIDE];
     const uint32_t at = vcol_hdr_at(h);
     memcpy(b, h, at);
     hdr_blank(b, 1);
@@ -40,7 +40,7 @@ static void hdr_digest(const uint8_t *h, uint64_t n, uint8_t out[32]) {
 /* The key hash of partition files and versions (SPEC of the lookup files, 01 section 6): what the file is, not what it may do or how long it is. n as u64 follows. root: the id of a database file, or NULL.
  * salt 0: the salt counts as zero */
 static void hdr_key_hash(const uint8_t *h, uint64_t n, const uint8_t root[16], int salt, uint8_t out[32]) {
-    uint8_t b[VCOL_HDR_BLOCK], len[8];
+    uint8_t b[VCOL_HDR_SIDE], len[8];
     const uint32_t at = vcol_hdr_at(h);
     memcpy(b, h, at);
     b[VCOL_OFF_STATE] &= (uint8_t)~(VCOL_S_GROWS | VCOL_S_NO_INNER); b[VCOL_OFF_MAY] = 0;
@@ -64,6 +64,12 @@ static const char *hdr_ident_wrong(const uint8_t *h) {
     uint8_t is = 0, rest = 0;
     for (int k = 0; k < VCOL_UID_LEN; k++) is |= h[VCOL_OFF_UID + k];
     for (int k = VCOL_OFF_PLACE; k < VCOL_HDR_BLOCK; k++) rest |= h[k];
+    if (vcol_hdr_beside(h)) {
+        uint8_t of = 0;
+        for (int k = 0; k < VCOL_UID_LEN; k++) of |= h[VCOL_OFF_OF + k];
+        if (vcol_hdr_history(h)) for (int k = VCOL_OFF_SIDE; k < VCOL_HDR_SIDE; k++) rest |= h[k];
+        if (!of) return "bad header: it does not say which data it is about";
+    }
     return !is ? "bad header: a file with an identity that has no uid" : rest ? "bad header: the bytes behind the uid" : NULL;
 }
 /* A header that is complete but for its uid and its digest gets the uid, if it is to have one and has none: what the digest would be is the first hash. h: n bytes. 0, or -1: no random numbers */
@@ -111,7 +117,7 @@ static int hdr_types_in(const uint8_t *a, const uint8_t *b) { for (int k = 0; k 
 
 /* what a file keeps when it is written again: kind, state, permissions, salt and id or its uid. NULL where one is asked for: a new ordinary file without an identity, as every image inside of another file
  * is one. ident: it has one; its uid is made when these are zeros. fresh: the settings of the writer say what may be done with it */
-typedef struct { uint8_t flags, state, may; int stamped; uint8_t stamp[VCOL_STAMP_LEN]; int ident, fresh; uint8_t uid[VCOL_UID_LEN]; int history; uint8_t hist[VCOL_HDR_PREFIX_LEN]; } VHead;      /* history: hist holds a prefix whose own fields are kept */
+typedef struct { uint8_t flags, state, may; int stamped; uint8_t stamp[VCOL_STAMP_LEN]; int ident, fresh; uint8_t uid[VCOL_UID_LEN]; int history; uint8_t hist[VCOL_HDR_PREFIX_LEN], of[VCOL_UID_LEN]; } VHead;      /* history: hist holds a prefix whose own fields are kept */
 static const VHead hdr_plain = {.may = VCOL_MAY_ALL}, hdr_whole = {.may = VCOL_MAY_ALL, .ident = 1, .fresh = 1};      /* whole: a new file, not a part of one */
 /* the fields that only a history has, from one prefix into another */
 static void hdr_history_copy(uint8_t *h, const uint8_t *from) {
@@ -127,10 +133,10 @@ static const char *hdr_history_wrong(const uint8_t *h) {
     for (int k = VCOL_HIST_END; k < VCOL_OFF_HDR_ECC; k++) if (h[k]) return "bad header of a history";
     return hdr_g64(h + VCOL_OFF_SIZE) ? "bad header: a file that grows gives no size" : NULL;
 }
-/* prefix and block of a new file into h (VCOL_HDR_FIRST bytes, with an identity VCOL_HDR_BLOCK), everything else in them zero. -> B */
+/* prefix and block of a new file into h (VCOL_HDR_FIRST bytes, with an identity VCOL_HDR_BLOCK, a history with one VCOL_HDR_SIDE), everything else in them zero. -> B */
 static uint32_t hdr_new(uint8_t *h, const VHead *k) {
     if (!k) k = &hdr_plain;
-    memset(h, 0, k->ident ? VCOL_HDR_BLOCK : VCOL_HDR_FIRST);
+    memset(h, 0, !k->ident ? VCOL_HDR_FIRST : k->history ? VCOL_HDR_SIDE : VCOL_HDR_BLOCK);
     memcpy(h, VCOL_HDR_MAGIC, VCOL_HDR_MAGIC_LEN);
     memcpy(h + VCOL_HDR_MAGIC_LEN, VCOL_HDR_VERSION, VCOL_HDR_VERSION_LEN);
     h[VCOL_OFF_FLAGS] = k->flags & (VCOL_F_PARTITION | VCOL_F_ARCHIVE | VCOL_F_FS | VCOL_F_DB | VCOL_F_LOG | VCOL_F_CHECKPOINT);
@@ -138,7 +144,7 @@ static uint32_t hdr_new(uint8_t *h, const VHead *k) {
     h[VCOL_OFF_MAY] = k->may;
     if (k->history) { h[VCOL_OFF_STATE] |= VCOL_S_GROWS; hdr_history_copy(h, k->hist); }
     if (vcol_hdr_stamped(h)) memcpy(h + VCOL_OFF_SALT, k->stamp, VCOL_STAMP_LEN);
-    else if (k->ident && !k->history) { h[VCOL_OFF_STATE] |= VCOL_S_IDENT; memcpy(h + VCOL_OFF_UID, k->uid, VCOL_UID_LEN); }      /* sets and families of versions still have salt and id */
+    else if (k->ident) { h[VCOL_OFF_STATE] |= VCOL_S_IDENT; memcpy(h + VCOL_OFF_UID, k->uid, VCOL_UID_LEN); if (k->history) memcpy(h + VCOL_OFF_OF, k->of, VCOL_UID_LEN); }      /* sets and families of versions still have salt and id */
     return vcol_hdr_at(h);
 }
 /* no repair bytes: the rule for the size holds all the same */
@@ -190,10 +196,12 @@ static int hdr_get(int fd, uint8_t h[HDR_READ]) {
     if (hdr_rd(fd, h, (uint64_t)st.st_size < HDR_READ ? (uint64_t)st.st_size : HDR_READ, 0)) return -1;
     return vcol_hdr_prefix_ok(h) && (uint64_t)st.st_size >= vcol_hdr_at(h);
 }
+/* files with a list of objects: where the list begins */
+static inline uint32_t hdr_first(const uint8_t *h) { return vcol_hdr_ident(h) ? VCOL_HDR_SIDE : VCOL_HDR_FIRST; }
 /* the same, but a file with a list of objects has a right prefix too: for what only looks after size and repair bytes */
 static int hdr_get_any(int fd, uint8_t h[HDR_READ]) {
     const int is = hdr_get(fd, h); V9Stat st;
-    return is || !vcol_hdr_listed(h) ? is : v9_fstat(fd, &st) ? -1 : (uint64_t)st.st_size >= VCOL_HDR_FIRST;
+    return is || !vcol_hdr_listed(h) ? is : v9_fstat(fd, &st) ? -1 : (uint64_t)st.st_size >= hdr_first(h);
 }
 /* how many bytes the digest covers, 0: H cannot be right */
 static uint64_t hdr_span(const uint8_t h[HDR_READ]) {
@@ -241,6 +249,7 @@ static int hdr_head_fd(int fd, VHead *o) {
     o->flags = h[VCOL_OFF_FLAGS]; o->state = h[VCOL_OFF_STATE]; o->may = h[VCOL_OFF_MAY];
     o->history = vcol_hdr_history(h); if (o->history) memcpy(o->hist, h, VCOL_HDR_PREFIX_LEN);
     o->stamped = vcol_hdr_stamped(h); o->ident = vcol_hdr_ident(h);
+    memset(o->of, 0, VCOL_UID_LEN); if (o->ident && o->history) memcpy(o->of, h + VCOL_OFF_OF, VCOL_UID_LEN);
     if (o->ident) memcpy(o->uid, h + VCOL_OFF_UID, VCOL_UID_LEN); else memset(o->uid, 0, VCOL_UID_LEN);
     if (o->stamped) memcpy(o->stamp, h + VCOL_OFF_SALT, VCOL_STAMP_LEN); else memset(o->stamp, 0, VCOL_STAMP_LEN);
     return 1;
@@ -253,6 +262,35 @@ static int hdr_head(const char *path, VHead *o) {
     errno = e;
     return is;
 }
+/* ================================================================ files beside the data */
+
+/* which data a .qvcol or a .dvcol is about. uid zeros: the older form, for data without a uid, with the id of the database. Else id is a short name for the uid */
+typedef struct { uint8_t id[16], uid[VCOL_UID_LEN]; } HdrOf;
+typedef struct { HdrOf of; uint8_t own[VCOL_UID_LEN]; uint64_t rev, at, n; int64_t ms; } HdrBeside;      /* at, n: the contents */
+static int hdr_of_is(const HdrOf *o) { for (int k = 0; k < VCOL_UID_LEN; k++) if (o->uid[k]) return 1; return 0; }
+static void hdr_of_set(HdrOf *o, const uint8_t uid[VCOL_UID_LEN]) { uint8_t d[32]; v9_sha256(uid, VCOL_UID_LEN, d); memcpy(o->uid, uid, VCOL_UID_LEN); memcpy(o->id, d, 16); }
+/* that of the data file at path. 0: it has no uid, or is not there */
+static int hdr_of_path(const char *path, HdrOf *o) { VHead k; if (hdr_head(path, &k) <= 0 || !k.ident || k.history) return 0; hdr_of_set(o, k.uid); return 1; }
+/* b: a whole file that the reader in Rust has taken */
+static void hdr_beside_get(const uint8_t *b, HdrBeside *o) {
+    memset(o, 0, sizeof *o); const int is = vcol_hdr_ident(b); const uint8_t *p = b + (is ? VCOL_OFF_SIDE : VCOL_HDR_PREFIX_LEN + 16);
+    if (is) { hdr_of_set(&o->of, b + VCOL_OFF_OF); memcpy(o->own, b + VCOL_OFF_UID, VCOL_UID_LEN); } else memcpy(o->of.id, b + VCOL_HDR_PREFIX_LEN, 16);
+    o->rev = hdr_g64(p); o->ms = (int64_t)hdr_g64(p + 8); o->at = hdr_g64(p + 32); o->n = hdr_g64(p + 40);
+}
+/* The first bytes of a new one, zeros but for what it is. -> how many. hdr_beside_put does the rest when the prefix has all of its own fields: list bytes behind them, then the contents up to end */
+static uint32_t hdr_beside_new(uint8_t h[VCOL_HDR_SIDE], int sort, const HdrBeside *o) {
+    const int is = hdr_of_is(&o->of); memset(h, 0, VCOL_HDR_SIDE); hdr_new(h, NULL); h[VCOL_OFF_SORT] = (uint8_t)sort; if (is) h[VCOL_OFF_STATE] |= VCOL_S_IDENT;
+    return hdr_first(h);
+}
+static int hdr_beside_put(uint8_t h[VCOL_HDR_SIDE], HdrBeside *o, uint64_t list, uint64_t end, uint8_t hash[32]) {
+    const uint32_t first = hdr_first(h); uint8_t *p = h + (first == VCOL_HDR_SIDE ? VCOL_OFF_SIDE : VCOL_HDR_PREFIX_LEN + 16);
+    if (first == VCOL_HDR_SIDE) { memcpy(h + VCOL_OFF_OF, o->of.uid, VCOL_UID_LEN); memcpy(h + VCOL_OFF_UID, o->own, VCOL_UID_LEN); } else memcpy(h + VCOL_HDR_PREFIX_LEN, o->of.id, 16);
+    hdr_p64(p, o->rev); hdr_p64(p + 8, (uint64_t)o->ms); hdr_p64(p + 16, first); hdr_p64(p + 24, list); hdr_p64(p + 32, first + list); hdr_p64(p + 40, end - first - list);
+    if (hdr_uid_make(h, first)) return -1;
+    if (first == VCOL_HDR_SIDE) memcpy(o->own, h + VCOL_OFF_UID, VCOL_UID_LEN);      /* it keeps the uid with every change */
+    hdr_digest(h, first, hash); memcpy(h + VCOL_OFF_HDR_SHA, hash, 32); hdr_size_put(h, end); return 0;
+}
+
 /* the types of these files too. 0, or -1 and errno (EINVAL: one of them is no file of ours) */
 static int hdr_types_of(const char *const *files, uint32_t n, uint8_t bits[VCOL_TYPES_LEN]) {
     for (uint32_t k = 0; k < n; k++) {

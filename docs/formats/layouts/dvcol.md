@@ -11,21 +11,21 @@ What the file is for: [`.dvcol`: datasets and pages](../dvcol.md). "Reported" me
 ## Diagram
 
 ```text
-| header 320 | list, 64 bytes an object | contents: name, text (JSON) | repair bytes |
+| header 512 | list, 64 bytes an object | contents: name, text (JSON) | repair bytes |
 ```
 
 ## Bytes
 
 Little-endian. Four parts that touch: header, list, contents, repair bytes.
 
-### Header, 320 bytes
+### Header, 512 bytes
 
 | at | bytes | content | otherwise |
 |---|---|---|---|
 | 0 | 34 | `volumetric columnar storage format` | refused |
 | 34 | 16 | version text, [Header](header.md#header) | refused |
 | 50 | 1 | 0 | refused |
-| 51 | 1 | 1 | refused |
+| 51 | 1 | 33; 1 in the older form | refused |
 | 52 | 1 | 0xFF | refused |
 | 53 | 1 | **3** | another kind of file |
 | 54 | 2 | 0 | refused |
@@ -37,11 +37,16 @@ Little-endian. Four parts that touch: header, list, contents, repair bytes.
 | 144 | 32 | SHA-256 of the list | refused |
 | 176 | 32 | SHA-256 of `02`, digest of object 0, digest of object 1, .. | refused |
 | 208 | 3 x (8+8) | start and size of the repair bytes of header, list and contents ([Header](header.md#header)). Without repair bytes: `0, 0, 0, 0, size, 0` | refused |
-| 256 | 16 | id of the data file, or zeros | [Which file it belongs to](#which-file-it-belongs-to) |
-| 272 | 8 | revision, from 1, one more with every change | 0 is refused |
-| 280 | 8 | time of the change, ms since 1970 | |
-| 288 | 8+8 | start of the list: 320; its size: `64 n` | refused |
-| 304 | 8+8 | start of the contents: `320 + 64 n`; their size | refused |
+| 256 | 64 | own uid, not zero. It stays the same with every change | refused |
+| 320 | 64 | 0 | refused |
+| 384 | 64 | uid of the data file, not zero | [Which file it belongs to](#which-file-it-belongs-to) |
+| 448 | 8 | revision, from 1, one more with every change | 0 is refused |
+| 456 | 8 | time of the change, ms since 1970 | |
+| 464 | 8+8 | start of the list: 512; its size: `64 n` | refused |
+| 480 | 8+8 | start of the contents: `512 + 64 n`; their size | refused |
+| 496 | 16 | 0 | refused |
+
+**The older form**, for data without a uid: 1 at 51, and behind byte 256: id of the database or zeros (16), revision, time (8+8), start (320) and size of the list, start (`320 + 64 n`) and size of the contents (4 x 8). The list begins at 320. It is still read.
 
 Values 0, 1 and 2 at 53 are data, `.qvcol` and history. Programs that do not know this file refuse it as data.
 
@@ -68,7 +73,7 @@ In the order of the list, each: name, text, zeros up to a multiple of 8. The fir
 
 ### Digest of the header
 
-SHA-256 of bytes 0 .. 319, with 88 .. 95, 112 .. 143 and 208 .. 255 as zero. It covers the digests of list and contents, so **it stands for the whole state**. Size and places are left out because repair bytes change them; they are compared with the real file instead.
+SHA-256 of bytes 0 .. 511 (0 .. 319 in the older form), with 88 .. 95, 112 .. 143 and 208 .. 255 as zero. It covers the digests of list and contents, so **it stands for the whole state**. Size and places are left out because repair bytes change them; they are compared with the real file instead.
 
 ### Repair bytes
 
@@ -235,7 +240,7 @@ Line by line. The value of each is a parameter for those below. A line that fail
 
 ## Which file it belongs to
 
-`I`: id at 256. `D`: id of the data file, zeros when it has none (a plain file).
+`I`: uid at 384, `D`: uid of the data file. In the older form `I` is the id at 256 and `D` the id of the database, zeros when it has none (a plain file). Of a plain file (one table, no database) it always belongs.
 
 | | |
 |---|---|

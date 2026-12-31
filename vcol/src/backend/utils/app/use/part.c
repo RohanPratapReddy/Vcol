@@ -312,7 +312,7 @@ static int wu_part(const WuAsk *q, WJBuf *out) {
         }
         rc = wu_land_end(&l, rc);
         if (!rc) {                                                    /* its pages, with the numbers that they have here */
-            DvFile f; memset(&f, 0, sizeof f); f.next = v->f.next; f.o = (DvObj *)dv_get(v, (v->f.n + r.nl + 1ull) * sizeof *f.o); there = dv_path(to); W5Lock lock = {-1, -1};
+            DvFile f; memset(&f, 0, sizeof f); f.next = v->f.next; hdr_of_path(to, &f.of); f.o = (DvObj *)dv_get(v, (v->f.n + r.nl + 1ull) * sizeof *f.o); there = dv_path(to); W5Lock lock = {-1, -1};
             for (uint32_t k = 0; k < v->f.n; k++) {
                 const DvObj *x = &v->f.o[k]; const char *text = NULL; const int t = x->kind == DV_TABLE ? wpt_tab(&p, x->name) : -1; if (x->form != 1 || !dv_seen(v, x, NULL)) continue;
                 if (x->kind == DV_TABLE) text = t >= 0 && p.t[t].used ? wpt_table(&p, x, t) : NULL; else if (x->kind == DV_INPUT) text = x->text; else if (x->kind == DV_DATASET) text = wpt_dataset(&p, x);

@@ -321,7 +321,7 @@ static void dr_see(DvWalk *w, int what, int64_t x) {
 
 /* ================================================================ the question */
 
-typedef struct { Dv v; DvFile old; const WJDoc *j; const char *path; char *file, *err; size_t errlen; uint8_t id[16]; int other; WJBuf *out; } DvQ;
+typedef struct { Dv v; DvFile old; const WJDoc *j; const char *path; char *file, *err; size_t errlen; HdrOf of; int other; WJBuf *out; } DvQ;
 #define DQ_NO(q_, ...) vu_fail((q_)->err, (q_)->errlen, __VA_ARGS__)
 
 static void dq_obj(WJBuf *o, const char *lead, uint32_t no, int kind, const char *name) { vu_f(o, "%s\"number\":%u,\"kind\":", lead, no); if (kind < DV_KINDS && kind) vu_q(o, dv_kind[kind]); else vu_f(o, "%d", kind); vu_s(o, ",\"name\":"); vu_q(o, name); }
@@ -383,14 +383,14 @@ static void dq_fresh(DvQ *q) {
     }
 }
 static int dq_same(const DvObj *a, const DvObj *b) { return a->kind == b->kind && a->nname == b->nname && a->ntext == b->ntext && !memcmp(a->name, b->name, a->nname) && !memcmp(a->text, b->text, a->ntext); }
-static int dq_write(DvQ *q) { dq_fresh(q); memcpy(q->v.f.id, q->id, 16); return dv_save(q->file, &q->v.f, q->err, q->errlen); }
+static int dq_write(DvQ *q) { dq_fresh(q); q->v.f.of = q->of; return dv_save(q->file, &q->v.f, q->err, q->errlen); }
 /* the state gets a list of its own; the texts stay those of q->old, and new ones belong to the memory of the question */
 static void dq_edit(DvQ *q, uint64_t more) { DvObj *o = (DvObj *)dv_get(&q->v, (q->old.n + more + 1) * sizeof *o); if (q->old.n) memcpy(o, q->old.o, q->old.n * sizeof *o); q->v.f = q->old; q->v.f.o = o; if (!q->v.f.next) q->v.f.next = 1; }
 
 static int dq_save(DvQ *q, int64_t l) {
     const WJDoc *j = q->j; Dv *v = &q->v; if (l >= 0 && j->node[l].t != WJ_ARR) return DQ_NO(q, VU_E_ARG, "'objects' is a list");
     const uint64_t n = l < 0 ? 0 : j->node[l].n; if (n > DV_OBJECTS) return DQ_NO(q, VU_E_LIMIT, "at most %u objects belong to one file", DV_OBJECTS);
-    dq_edit(q, n); DvFile *f = &v->f; uint32_t *no = (uint32_t *)dv_get(v, (n + 1) * sizeof *no); uint8_t *changed = (uint8_t *)dv_get(v, n + 1); uint64_t at = (uint64_t)l + 1; int rc = VU_OK, any = memcmp(q->id, q->old.id, 16) != 0 && q->old.have; char *e = NULL;
+    dq_edit(q, n); DvFile *f = &v->f; uint32_t *no = (uint32_t *)dv_get(v, (n + 1) * sizeof *no); uint8_t *changed = (uint8_t *)dv_get(v, n + 1); uint64_t at = (uint64_t)l + 1; int rc = VU_OK, any = q->other; char *e = NULL;
     static const char *const known[] = {"number", "kind", "name", "text", "table"};
     for (uint64_t k = 0; k < n; k++, at = wj_next(j, at)) {
         const int64_t x = (int64_t)at; if (j->node[x].t != WJ_OBJ) return DQ_NO(q, VU_E_ARG, "an object to save is {\"number\", \"kind\", \"name\", \"text\"}");
@@ -521,12 +521,12 @@ static int dq_go(DvQ *q, int guard) {
     if (change && may_go(d->file, VCOL_MAY_WRITE, q->err, q->errlen)) return VU_E_PERM;
     if (change && !d->plain && (rc = vrep_may_write(d->file, q->err, q->errlen))) return rc;      /* a replica gets them from the primary */
     if ((rc = dv_closed(d->file, q->err, q->errlen)) || (rc = rg_need(d, NULL, NULL, RG_ANY, q->err, q->errlen))) return rc;
-    if (!d->plain && (rc = qv_id(d, q->id, q->err, q->errlen))) return rc;
     W5Lock l = {-1, -1}; q->file = dv_path(d->file); char *was = NULL;
-    if (change && lock_name(q->file, &l, q->err, q->errlen)) { free(q->file); return vu_classify(0, q->err); }
-    V9Stat st; if (change && v9_stat(d->file, &st)) rc = vu_fail(q->err, q->errlen, VU_E_CONFLICT, "%s: it got another name meanwhile, or is gone", d->file);      /* nothing is left where nobody looks for it */
+    if (change && (rc = vcf_lock(q->file, &l, q->err, q->errlen))) { free(q->file); return rc; }
+    if (!d->plain) rc = qv_of(d, &q->of, q->err, q->errlen); else hdr_of_path(d->file, &q->of);      /* behind the lock: a copy has its own uid only now */
+    V9Stat st; if (!rc && change && v9_stat(d->file, &st)) rc = vu_fail(q->err, q->errlen, VU_E_CONFLICT, "%s: it got another name meanwhile, or is gone", d->file);      /* nothing is left where nobody looks for it */
     if (!rc && !(rc = dv_read(q->file, change, &q->old, q->err, q->errlen))) {
-        static const uint8_t zero[16]; v->f = q->old; q->other = q->old.have && memcmp(q->old.id, zero, 16) && memcmp(q->id, zero, 16) && memcmp(q->old.id, q->id, 16);
+        static const uint8_t zero[16]; v->f = q->old; const int fits = !q->old.have || d->plain || !memcmp(q->old.of.id, zero, 16) ? 1 : qv_fits(d, &q->old.of, q->err, q->errlen); if (fits < 0) rc = fits; q->other = !fits;
         for (uint32_t z = 0; z < v->f.n; z++) if (v->f.o[z].kind == DV_DATASET && v->f.o[z].form == 1 && !d->plain) {      /* it says which database it is about */
             WJDoc i; wj_init(&i); const int64_t r = wj_parse(&i, (const uint8_t *)v->f.o[z].text, v->f.o[z].ntext); char *db = r < 0 ? NULL : dv_member(v, &i, r, "database"); wj_free(&i);
             if (db && (!d->use || strcmp(db, d->use))) { was = v9_strdup(d->use ? d->use : ""); rc = vdb_use(d, db, q->err, q->errlen); }

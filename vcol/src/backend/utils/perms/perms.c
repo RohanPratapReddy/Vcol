@@ -125,7 +125,7 @@ static int id_new(const char *path, char *err, size_t errlen) {
     if (!rc) { perm_pass++; rc = prm_store(path, fd, h, 1, err, errlen); perm_pass--; }
     if (fd >= 0) v9_close_fd(fd);
     w5box_unlock(&l);
-    if (!rc) { char *cfg = vcf_of(path); if (vcf_share(cfg, was, path)) rc = VU_SYS(cfg); free(cfg); }
+    if (!rc) { char *cfg = vcf_of(path); vt_code = 0; if (vcf_share(cfg, was, path)) rc = VU_SYS(cfg); else vt_code = 0; free(cfg); }
     if (vlog_audit_on()) vaud_call("file.uid", VCOL_SUB_UTILS, path, 0, rc);
     return rc;
 }

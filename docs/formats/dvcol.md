@@ -20,12 +20,12 @@ The data file holds the numbers. The `.dvcol` says how people want to see them: 
 ## Order in the file
 
 ```text
-| header 320 | list, 64 bytes an object | contents: name and JSON | repair bytes |
+| header 512 | list, 64 bytes an object | contents: name and JSON | repair bytes |
 ```
 
 ## Header
 
-The usual first bytes, the id of the data file, a revision, the next free number, and digests. Bytes: [`.dvcol`](layouts/dvcol.md).
+The usual first bytes, the uid of the data file, a revision, the next free number, and digests. Bytes: [`.dvcol`](layouts/dvcol.md).
 
 ## Kinds of objects
 

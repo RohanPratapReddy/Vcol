@@ -293,16 +293,16 @@ static int tx_block(TxRun *r, uint32_t k, uint32_t *to) {
 }
 /* commands about the .qvcol, one after the other, and their being done: one change of it. What stands before a mistake is saved */
 static int tx_code(TxRun *r, uint32_t k, uint32_t *to) {
-    Vdb *d = r->d; char *p = qv_path(d->file); W5Lock l = {-1, -1}; QvCache *c = NULL; uint8_t was[32]; int had = 0; uint64_t rev = 0; uint32_t at = k;
-    int rc = lock_name(p, &l, r->err, r->errlen) ? vu_classify(0, r->err) : qv_may_run(d, &c, r->err, r->errlen);
+    Vdb *d = r->d; char *p = qv_path(d->file); W5Lock l = {-1, -1}; QvCache *c = NULL; uint8_t was[32]; HdrOf was_of = {{0}, {0}}; int had = 0; uint64_t rev = 0; uint32_t at = k;
+    int rc = vcf_lock(p, &l, r->err, r->errlen); if (!rc) rc = qv_may_run(d, &c, r->err, r->errlen);
     if (!rc) {
-        had = c->have; rev = had ? c->f.rev : 0; if (had) memcpy(was, c->f.hash, 32);
+        had = c->have; rev = had ? c->f.rev : 0; if (had) { memcpy(was, c->f.hash, 32); was_of = c->f.of; }
         c->held = 1;
         while (at < r->n && r->c[at].how == TX_CODE && !tx_skip(r, at) && !(at > k && st_slow(d)) && !(rc = tx_one(r, at))) at++;
         if (rc) r->bad = at + 1;
         if (at > k) {
             char e[1000] = "", *err = r->err; const size_t errlen = r->errlen; r->err = e; r->errlen = sizeof e; tx_did(&r->now, r->c[k].from, r->c[at - 1].next);      /* the mistake of the command counts more */
-            int no = tx_put(d, r->name, &r->now, -1, e, sizeof e); if (!no && c->held == 2) { c->f.rev = rev; no = qv_save(p, &c->f, had ? was : NULL, e, sizeof e); }
+            int no = tx_put(d, r->name, &r->now, -1, e, sizeof e); if (!no && c->held == 2) { c->f.rev = rev; no = qv_save(p, &c->f, &was_of, had ? was : NULL, e, sizeof e); }
             r->err = err; r->errlen = errlen;
             if (no) { snprintf(err, errlen, "%s", e); rc = no; r->bad = 0; for (uint32_t z = k; z <= at && z < r->n; z++) { r->c[z].state = SC_WAIT; r->c[z].said.n = 0; } }      /* none of it is in the file */
         }

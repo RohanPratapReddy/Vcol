@@ -302,10 +302,10 @@ int vdb_code_rights(Vdb *d, const char *text, int64_t revision, char *err, size_
     if (d->o.read_only) return vd_only_read(d, err, errlen);
     const uint64_t n = strnlen(text, QV_MAX + 1); if (n > QV_MAX) return vu_fail(err, errlen, VU_E_LIMIT, "a text of commands can have 64 MiB");
     TlCmds a; int rc = tl_split(text, n, 0, &a, err, errlen); if (rc) return rc;
-    char *p = qv_path(d->file); W5Lock l = {-1, -1}; QvCache *c = NULL; uint8_t was[32]; int had = 0; uint64_t rev = 0;
+    char *p = qv_path(d->file); W5Lock l = {-1, -1}; QvCache *c = NULL; uint8_t was[32]; HdrOf was_of = {{0}, {0}}; int had = 0; uint64_t rev = 0;
     if (!a.n) rc = vu_fail(err, errlen, VU_E_ARG, "there is no GRANT and no REVOKE in this text");
-    if (!rc) rc = lock_name(p, &l, err, errlen) ? vu_classify(0, err) : qv_may_run(d, &c, err, errlen);
-    if (!rc) { had = c->have; rev = had ? c->f.rev : 0; if (had) memcpy(was, c->f.hash, 32); if (revision >= 0 && (uint64_t)revision != rev) rc = vu_fail(err, errlen, VU_E_CONFLICT, "the rights were changed meanwhile: they are at revision %llu, not %lld", VU_U(rev), (long long)revision); }
+    if (!rc && !(rc = vcf_lock(p, &l, err, errlen))) rc = qv_may_run(d, &c, err, errlen);
+    if (!rc) { had = c->have; rev = had ? c->f.rev : 0; if (had) { memcpy(was, c->f.hash, 32); was_of = c->f.of; } if (revision >= 0 && (uint64_t)revision != rev) rc = vu_fail(err, errlen, VU_E_CONFLICT, "the rights were changed meanwhile: they are at revision %llu, not %lld", VU_U(rev), (long long)revision); }
     if (!rc) {
         c->held = 1;
         for (uint32_t k = 0; k < a.n && !rc; k++) {
@@ -315,7 +315,7 @@ int vdb_code_rights(Vdb *d, const char *text, int64_t revision, char *err, size_
             xm_free(&m); if (rc > 0) rc = VU_E_OTHER;
             if (rc) { uint32_t line, col; char *w = v9_strdup(err); pg_place(text, x->from, &line, &col); rc = vu_fail(err, errlen, rc, "command %u, at line %u: %s", k + 1, line, w); free(w); }
         }
-        if (!rc && c->held == 2) { c->f.rev = rev; rc = qv_save(p, &c->f, had ? was : NULL, err, errlen); }
+        if (!rc && c->held == 2) { c->f.rev = rev; rc = qv_save(p, &c->f, &was_of, had ? was : NULL, err, errlen); }
         c->held = 0; qv_free(&c->f); c->have = 0;                     /* read again, from the file */
     }
     w5box_unlock(&l); free(p); tl_cmds_free(&a); vt_code = 0;
@@ -351,7 +351,7 @@ int vdb_code_uses(Vdb *d, const char *kind, const char *name, WJBuf *o, char *er
 /* {"known": is there a copy of the state approved last,"approved","revision","was_revision","objects":[{"kind","name","database","table","off","text","state":"new"|"changed"|"gone","was": text,"was_off"}]}, only what is different */
 int vdb_code_changes(Vdb *d, WJBuf *o, char *err, size_t errlen) {
     VD_BEGIN(d); QvCache *c; int rc = rg_need(d, NULL, NULL, RG_GRANT, err, errlen); if (rc || (rc = qv_look(d, &c, err, errlen))) return rc;
-    QvFile f; memset(&f, 0, sizeof f); const int known = c->have && !qv_seen(c->f.id, &f); uint32_t some = 0;
+    QvFile f; memset(&f, 0, sizeof f); const int known = c->have && !qv_seen(c->f.of.id, &f); uint32_t some = 0;
     vu_f(o, "{\"known\":%s,\"approved\":%s,\"revision\":%llu,\"was_revision\":", known ? "true" : "false", !c->have || c->trusted ? "true" : "false", VU_U(c->have ? c->f.rev : 0)); if (known) vu_f(o, "%llu", VU_U(f.rev)); else vu_s(o, "null");
     vu_s(o, ",\"objects\":[");
     for (int pass = 0; pass < 2 && c->have; pass++) {

@@ -11,7 +11,7 @@ What the file is for: [`.qvcol`: programs of a database](../qvcol.md).
 ## Diagram
 
 ```text
-| header 320 | list, 64 bytes an object | contents: name, head, text | repair bytes |
+| header 512 | list, 64 bytes an object | contents: name, head, text | repair bytes |
 ```
 
 ## Rules
@@ -23,19 +23,20 @@ Beside `<name>.vcol` (or `<file>.qvcol` when the file does not end in `.vcol`), 
 | at | bytes | |
 |---|---|---|
 | 0 | 34+16 | magic and version text, as in a `.vcol` |
-| 50 | 1+1+1 | flags 0; state 1; permissions 0xFF. Anything else is refused |
+| 50 | 1+1+1 | flags 0; state 33 (1 in the older form); permissions 0xFF. Anything else is refused |
 | 53 | 1+2 | **1: a file of programs** (0 in a file of data, whose readers refuse this one); zero |
 | 56 | 32 | kinds of the objects in it, bit `kind`: exactly those that are there |
 | 88 | 8+8+8 | size of the file; number of objects; 0 |
-| 112 | 32 | SHA-256 of bytes 0 .. 320, with 88 .. 95, 112 .. 143 and 208 .. 255 as zero: **the digest of this state**, it stands for every byte but the repair bytes |
+| 112 | 32 | SHA-256 of bytes 0 .. 512, with 88 .. 95, 112 .. 143 and 208 .. 255 as zero: **the digest of this state**, it stands for every byte but the repair bytes |
 | 144 | 32 | SHA-256 of the list |
 | 176 | 32 | digest of the contents: SHA-256(02, digest of object 0, digest of object 1, ..) |
 | 208 | 3 x (8+8) | repair bytes of header, list and contents, as [Header](header.md#header) |
-| 256 | 16+8+8 | id of the data file (not zero; the programs of another file are refused); revision u64, one more with every change; time, ms since 1970 |
-| 288 | 8+8+8+8 | start (320) and size of the list; start and size of the contents. They touch |
-| 320 | 64 x n | the list |
+| 256 | 256 | own uid, uid of the data file (the programs of another file are refused), revision, time, start and size of list and contents: [files beside the data](header.md#header). The parts touch |
+| 512 | 64 x n | the list |
 | .. | .. | the contents, each object padded with zeros to a multiple of 8, in the order of the list, touching; all up to here at most 64 MiB |
 | .. | .. | repair bytes `FEC5` ([Repair bytes](partitions.md#repair-bytes)), 20 percent |
+
+*The older form*, for a database without a uid: state 1, the digest covers 0 .. 320, and at 256 stand the id of the database (16, not zero), revision, time (8+8), start (320) and size of the list, start and size of the contents (4 x 8); the list begins at 320. It is still read. It fits a database with that id, also when the file has got a uid since.
 
 An entry of the list: kind u8, language u8 (0 or 1: Vcol), flags u16 (1: switched off, only a trigger), number of the database u32 and of the table u32 (0xFFFFFFFF: none), lengths u32 of name (1..1000), head and text, place u64, SHA-256(00, contents). Contents: name, head (a JSON object), text (UTF-8, no zero byte). Kinds: 1 trigger, 2 function, 3 procedure, 4 script, 5 user, 6 role, 7 grant, 8 setting, 9 the map of a cluster, 10 a search index (reserved), 11 a sheet, 12 a text of commands. The text of a program is the command that makes it.
 
@@ -45,7 +46,7 @@ An entry of the list: kind u8, language u8 (0 or 1: Vcol), flags u16 (1: switche
 
 **Flag 4 in the block of a table** ([The `vcol.db` block](database.md#the-vcoldb-block)): it has triggers. Who does not know them must not write the table, neither at its address; whoever knows them writes only when `.qvcol` is there and approved.
 
-**Approval.** A line `<id of the data file> <hash>` (32 and 64 hex digits, one space, a line feed) in `approved` in the settings folder of the account, mode 0600; a file there that belongs to somebody else, or that others may write, is refused. A change through Vcol of an approved state approves the new state, first the line, then the file. Without the line nothing of `.qvcol` runs, and what depends on it (flag 4) is refused with `VU_E_PERM`.
+**Approval.** A line `<uid of the data file> <hash>` (128 and 64 hex digits, one space, a line feed; for the older form the id of the database, 32 hex digits) in `approved` in the settings folder of the account, mode 0600; a file there that belongs to somebody else, or that others may write, is refused. A change through Vcol of an approved state approves the new state, first the line, then the file. A copy of the data with a uid of its own (`vcol cp`, or a copy by hand at its first change) gets the same programs with that uid; they are approved when those of the first file were. Without the line nothing of `.qvcol` runs, and what depends on it (flag 4) is refused with `VU_E_PERM`.
 
 **When triggers run.** `BEFORE` within the change, row by row, in the order in which they were made: they see defaults filled in, may set columns of `NEW` or refuse; computed columns follow. `AFTER` when the command is through, in the same transaction. `AFTER COMMIT` in a transaction of its own; its failure is told and changes nothing. A row that an upsert finds counts as an update. Cascades of foreign keys run no triggers. Triggers of the table of keys are `AFTER COMMIT` only.
 

@@ -1088,6 +1088,7 @@ int vrep_leave(const char *path, char *err, size_t errlen) {
         }
     }
     rp_disown(own);
+    if (!rc) { char e[400]; if (id_new(path, e, sizeof e)) vt_code = 0; }      /* a uid of its own as well. Not every file has one, and a sealed one keeps it */
     return rc;
 }
 

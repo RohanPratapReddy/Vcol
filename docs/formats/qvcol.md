@@ -19,14 +19,14 @@ A data file holds data and rules that can be tested, never programs. What can ru
 ## Order in the file
 
 ```text
-| header 320 | list, 64 bytes an object | contents | repair bytes |
+| header 512 | list, 64 bytes an object | contents | repair bytes |
 ```
 
 It is always written as a whole. Every byte is covered by one digest, the *digest of the state*.
 
 ## Header
 
-The usual first bytes, the id of the data file it belongs to, a revision that rises with every change, and the digest. Bytes: [`.qvcol`](layouts/qvcol.md).
+The usual first bytes, the uid of the data file it belongs to, a revision that rises with every change, and the digest. Bytes: [`.qvcol`](layouts/qvcol.md).
 
 ## Contents
 

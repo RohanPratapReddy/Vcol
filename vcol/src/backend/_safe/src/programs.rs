@@ -1,8 +1,8 @@
 //! `NAME.qvcol`: the code and the instructions that belong to a database file: triggers, functions, procedures, scripts, users, roles, rights, settings, the map of a cluster, sheets, and texts of
 //! commands that wait to be run (SPEC 20.12). What is in there runs, or says who may do what, so nothing in it is guessed, skipped or repaired here: one odd bit, and the file is refused.
 //!
-//! Its first 256 bytes are those of every Vcol file, with 1 in byte 53. 64 bytes stand behind them: id of the data file, revision, time, places of the list and of the contents. Then the list, 64
-//! bytes for each object, and the contents. Repair bytes may follow.
+//! Its first 256 bytes are those of every Vcol file, with 1 in byte 53. 256 bytes stand behind them: its own uid, that of the data file, revision, time, places of the list and of the contents. (In the
+//! older form 64: id of the database, revision, time, places.) Then the list, 64 bytes for each object, and the contents. Repair bytes may follow.
 use crate::error::{bad, extent, need, unsupported, Error, Result};
 use crate::format::{is_zero, slice, u16_at, u32_at, u64_at, up, zero};
 use crate::integrity::{hash, sha256, Hash};
@@ -12,7 +12,6 @@ use std::collections::HashSet;
 
 /// All of it, without repair bytes.
 pub const MAX_BYTES: u64 = 64 << 20;
-const START: u64 = 320;
 const ENTRY: u64 = 64;
 /// A number of a database or of a table that is none.
 const NONE: u32 = u32::MAX;
@@ -58,8 +57,8 @@ pub struct Object<'a> {
 /// A whole file that is right.
 #[derive(Debug, Clone)]
 pub struct Programs<'a> {
-    /// The data file they belong to.
-    pub id: [u8; 16],
+    /// The uid of the data file they belong to. In the older form the id of the database, and zeros behind it.
+    pub of: [u8; 64],
     pub revision: u64,
     /// Milliseconds since 1970.
     pub time: u64,
@@ -79,25 +78,22 @@ fn number(n: u32) -> Option<u32> {
 impl<'a> Programs<'a> {
     /// `b`: the file as it lies on the disk.
     pub fn open(b: &'a [u8]) -> Result<Programs<'a>> {
-        need!(b.len() as u64 >= START, Error::Truncated { needed: START, available: b.len() as u64 });
         prefix::objects(b, prefix::PROGRAMS)?;
         let end = repair::whole_objects(b)?;
         need!(end <= MAX_BYTES, Error::LimitExceeded { limit: "bytes of programs", value: end, max: MAX_BYTES });
         let file = slice(b, 0, end)?;
         // the header: everything below is read from what this digest covers
-        let digest = prefix::digest(slice(file, 0, START)?);
-        need!(digest[..] == file[112..144], Error::DigestMismatch { region: "header" });
+        let head = prefix::beside(file)?;
+        let digest = prefix::digest(slice(file, 0, head.first)?);
         let odd = |d: &str| bad("programs", d);
-        let (list_at, list_len, data_at, data_len) = (u64_at(file, 288)?, u64_at(file, 296)?, u64_at(file, 304)?, u64_at(file, 312)?);
+        let [list_at, list_len, data_at, data_len] = head.places;
         let n = u64_at(file, 96)?;
-        need!(list_at == START && n.checked_mul(ENTRY) == Some(list_len) && list_at.checked_add(list_len) == Some(data_at) && data_at.checked_add(data_len) == Some(end), extent("the parts do not touch"));
+        need!(list_at == head.first && n.checked_mul(ENTRY) == Some(list_len) && list_at.checked_add(list_len) == Some(data_at) && data_at.checked_add(data_len) == Some(end), extent("the parts do not touch"));
         need!(u64_at(file, 104)? == 0, odd("it gives a number of columns"));
         let list = slice(file, list_at, list_len)?;
         need!(sha256(list)[..] == file[144..176], Error::DigestMismatch { region: "list" });
         need!(contents(list)[..] == file[176..208], Error::DigestMismatch { region: "contents" });
-        let mut id = [0; 16];
-        id.copy_from_slice(slice(file, 256, 16)?);
-        need!(!is_zero(&id), odd("without the id of a data file"));
+        need!(!is_zero(&head.of), odd("without the id of a data file"));
         let mut objects = Vec::new();
         let (mut at, mut kinds, mut names) = (data_at, [0u8; 32], HashSet::new());
         for e in list.chunks_exact(ENTRY as usize) {
@@ -131,15 +127,15 @@ impl<'a> Programs<'a> {
         }
         need!(at == end, extent("something stands behind the last object"));
         need!(file[56..88] == kinds, odd("the header names other kinds of objects than there are"));
-        Ok(Programs { id, revision: u64_at(file, 272)?, time: u64_at(file, 280)?, digest, objects })
+        Ok(Programs { of: head.of, revision: head.revision, time: head.time, digest, objects })
     }
 }
 
 /// The bytes of such a file, for tests: nothing is looked at.
 #[cfg(any(test, feature = "writer"))]
-pub fn write(id: [u8; 16], revision: u64, time: u64, objects: &[Object<'_>]) -> Vec<u8> {
+pub fn write(of: [u8; 64], revision: u64, time: u64, objects: &[Object<'_>]) -> Vec<u8> {
     let (mut list, mut data, mut kinds) = (Vec::new(), Vec::new(), [0u8; 32]);
-    let at = START + ENTRY * objects.len() as u64;
+    let at = if is_zero(&of[16..]) { 320 } else { 512 } + ENTRY * objects.len() as u64;
     for o in objects {
         let own = [o.name, o.head, o.text].concat();
         list.extend([o.kind as u8, 1, u8::from(o.off), 0]);
@@ -152,15 +148,8 @@ pub fn write(id: [u8; 16], revision: u64, time: u64, objects: &[Object<'_>]) -> 
         crate::integrity::pad8(&mut data);
         kinds[o.kind as usize / 8] |= 1 << (o.kind as u8 % 8);
     }
-    let mut h = prefix::new_objects(prefix::PROGRAMS, objects.len() as u64, &kinds, &sha256(&list), &contents(&list));
-    h.extend(id);
-    for n in [revision, time, START, list.len() as u64, at, data.len() as u64] {
-        h.extend(n.to_le_bytes());
-    }
-    let d = prefix::digest(&h);
-    h[112..144].copy_from_slice(&d);
-    let size = at + data.len() as u64;
-    prefix::size_of(&mut h, size);
+    let h = prefix::new_objects(prefix::PROGRAMS, objects.len() as u64, &kinds, &sha256(&list), &contents(&list));
+    let h = prefix::new_beside(h, &of, revision, time, list.len() as u64, data.len() as u64);
     [h, list, data].concat()
 }
 
@@ -178,13 +167,13 @@ mod tests {
         ]
     }
     fn file(o: &[Object<'_>]) -> Vec<u8> {
-        write([7; 16], 5, 6, o)
+        write([7; 64], 5, 6, o)
     }
     #[test]
     fn whole() {
         let b = file(&some());
         let p = Programs::open(&b).unwrap();
-        assert_eq!((p.id, p.revision, p.time, &p.objects), ([7; 16], 5, 6, &some()));
+        assert_eq!((p.of, p.revision, p.time, &p.objects), ([7; 64], 5, 6, &some()));
         assert_eq!(p.digest[..], b[112..144]);
         assert!(Programs::open(&file(&[])).unwrap().objects.is_empty());
     }
@@ -235,7 +224,7 @@ mod tests {
         assert!(Programs::open(&file(&o)).is_err(), "a sheet that is off");
         o[1] = Object { text: "[]", off: false, ..o[1].clone() };
         assert!(Programs::open(&file(&o)).is_err(), "a sheet that is a list");
-        assert!(Programs::open(&write([0; 16], 1, 1, &some())).is_err(), "no id");
+        assert!(Programs::open(&write([0; 64], 1, 1, &some())).is_err(), "no id");
     }
     /// A `.vcol` is no `.qvcol`, and the other way round.
     #[test]
@@ -245,5 +234,22 @@ mod tests {
         b[53] = 0;
         assert!(Programs::open(&b).is_err());
         assert!(crate::SafeFile::open_buf(&file(&some())[..], &Default::default()).unwrap_err().to_string().contains(".qvcol"));
+    }
+
+    /// The older form: 320 first bytes, and the id of the database instead of a uid.
+    #[test]
+    fn older() {
+        let mut of = [0; 64];
+        of[..16].fill(9);
+        let good = write(of, 5, 6, &some());
+        let p = Programs::open(&good).unwrap();
+        assert_eq!((p.of, p.revision, p.time, p.objects), (of, 5, 6, some()));
+        assert!(good[51] == 1 && file(&some())[51] == 33);
+        let mut b = good.clone();
+        for k in 0..b.len() * 8 {
+            b[k / 8] ^= 1 << (k % 8);
+            assert!(Programs::open(&b).is_err(), "bit {k}");
+            b[k / 8] ^= 1 << (k % 8);
+        }
     }
 }

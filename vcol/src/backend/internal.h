@@ -166,6 +166,8 @@ enum { MAY_INNER = 256, MAY_ENTRY = 512 };                            /* beside 
 static int may_go(const char *path, uint32_t need, char *err, size_t errlen);      /* 0, -1: not allowed. The file of a table counts for the table */
 static int hdr_id_put(const char *path, const uint8_t id[VCOL_PART_ID_LEN], char *err, size_t errlen);
 static int hdr_perms_put(const char *path, uint8_t perms, char *err, size_t errlen);
+static int id_new(const char *path, char *err, size_t errlen);        /* utils/perms/perms.c */
+static int side_moved(int kind, int fd, uint64_t n, const uint8_t uid[VCOL_UID_LEN], const char *tmp, char *err, size_t errlen);      /* utils/dataset/file.c */
 static int rp_twin(const char *file);                                 /* utils/replication/replication.c: it has the uid of another file */
 static int id_beside(const char *a, const char *b);                   /* utils/perms/perms.c: both in one folder */
 static int id_other(const char *src, const char *tmp, char *err, size_t errlen);

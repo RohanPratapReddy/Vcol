@@ -39,6 +39,10 @@ const GROWS: u8 = 2;
 const VERSION: u8 = 4;
 const DIFF: u8 = 8;
 const IDENT: u8 = 32;
+/// How many bytes stand between the prefix and the list, or the first block, of a file beside the data (.qvcol, .dvcol, .vcol.hist): its own uid, the uid of the data, revision, time and places.
+pub(crate) const SIDE_LEN: usize = 256;
+const OF: usize = 384;
+const SIDE: usize = 448;
 
 /// Its form, and that its bits go together.
 pub(crate) fn check(h: &[u8]) -> Result<()> {
@@ -53,7 +57,7 @@ pub(crate) fn check(h: &[u8]) -> Result<()> {
     need!(p[SORT] != 4, unsupported("a file of settings (Config.vcol), not one of data"));
     need!(p[SORT] != 5 && p[SORT] != 6, unsupported("a package or a part of one (.pkg.vcol), not a file of data"));
     if p[SORT] == HISTORY {
-        need!(f == DATABASE && s == ALWAYS | GROWS, bad("header", "a history is a database file that grows, and nothing else"));
+        need!(f == DATABASE && s & !IDENT == ALWAYS | GROWS, bad("header", "a history is a database file that grows, and nothing else"));
         return history(p);
     }
     zero(&p[53..56], "S16: header")?;
@@ -84,16 +88,47 @@ pub(crate) fn objects(h: &[u8], sort: u8) -> Result<()> {
     need!(&p[..34] == HDR_MAGIC, Error::BadMagic { expected: "the first line of a vcol file" });
     need!(&p[34..50] == HDR_VERSION, Error::BadVersion { found: printable(&String::from_utf8_lossy(&p[34..50])) });
     let what = if sort == PROGRAMS { "it does not say that this is a file of programs" } else { "it does not say that this is a file of summaries and pages" };
-    need!(p[50..56] == [0, ALWAYS, 0xFF, sort, 0, 0], bad("header", what));
+    need!(p[KIND] == 0 && p[STATE] & !IDENT == ALWAYS && p[52..56] == [0xFF, sort, 0, 0], bad("header", what));
     Ok(())
+}
+/// What the first bytes of a .qvcol or a .dvcol say behind the prefix.
+pub(crate) struct Beside {
+    /// The uid of the data it is about; in the older form the id of the database, and zeros behind it.
+    pub(crate) of: [u8; 64],
+    /// How many first bytes there are.
+    pub(crate) first: u64,
+    pub(crate) revision: u64,
+    pub(crate) time: u64,
+    /// Place and size of the list, then of the contents.
+    pub(crate) places: [u64; 4],
+}
+/// `h` is what `objects` has taken: is there enough of it, does its digest fit, and is nothing in it that has no meaning?
+pub(crate) fn beside(h: &[u8]) -> Result<Beside> {
+    let old = h[STATE] & IDENT == 0;
+    let (first, at) = if old { (LEN + STAMP_LEN, LEN + 16) } else { (LEN + SIDE_LEN, SIDE) };
+    need!(h.len() >= first, Error::Truncated { needed: first as u64, available: h.len() as u64 });
+    let own = &h[..first];
+    need!(digest(own)[..] == own[DIGEST..DIGEST + 32], Error::DigestMismatch { region: "header" });
+    let mut of = [0; 64];
+    if old {
+        of[..16].copy_from_slice(&own[LEN..LEN + 16]);
+    } else {
+        of.copy_from_slice(&own[OF..SIDE]);
+        need!(!is_zero(&own[LEN..LEN + 64]), bad("header", "a file with an identity that has no uid"));
+        need!(!is_zero(&of), bad("header", "it does not say which data it is about"));
+        zero(&own[LEN + 64..OF], "header")?;
+        zero(&own[at + 48..], "header")?;
+    }
+    let n = |k: usize| u64_at(own, (at + 8 * k) as u64);
+    Ok(Beside { of, first: first as u64, revision: n(0)?, time: n(1)?, places: [n(2)?, n(3)?, n(4)?, n(5)?] })
 }
 /// Whether these are the first bytes of a Vcol file.
 pub(crate) fn is(h: &[u8]) -> bool {
     check(h).is_ok()
 }
-/// `h` is a prefix: 128 when an identity stands behind it, 64 when salt and id do, else 0.
+/// `h` is a prefix: 128 when an identity stands behind it, 256 in a file beside the data, 64 when salt and id do, else 0.
 pub(crate) fn more(h: &[u8]) -> usize {
-    if h[STATE] & IDENT != 0 { IDENT_LEN } else if stamped(h) { STAMP_LEN } else { 0 }
+    if h[STATE] & IDENT != 0 { if (PROGRAMS..=DATASET).contains(&h[SORT]) { SIDE_LEN } else { IDENT_LEN } } else if stamped(h) { STAMP_LEN } else { 0 }
 }
 fn stamped(h: &[u8]) -> bool {
     h[STATE] & IDENT == 0 && (h[KIND] & PARTITION != 0 || h[STATE] & VERSION != 0)
@@ -150,9 +185,13 @@ fn vague(h: &[u8]) -> Result<()> {
 /// What stands between the prefix and the rest: nothing, salt and id of a file of the kind `kind`, or an identity, whose uid is never all zeros.
 fn behind(h: &[u8], kind: u8) -> Result<()> {
     if h[STATE] & IDENT != 0 {
-        let b = slice(h, LEN as u64, IDENT_LEN as u64)?;
+        let b = slice(h, LEN as u64, more(h) as u64)?;
         need!(!is_zero(&b[..64]), bad("header", "a file with an identity that has no uid"));
-        return zero(&b[64..], "S16: header");
+        if b.len() == SIDE_LEN {
+            need!(!is_zero(&b[128..192]), bad("header", "it does not say which data it is about"));
+            zero(&b[192..], "S16: header")?;
+        }
+        return zero(&b[64..128], "S16: header");
     }
     if stamped(h) { stamp(h, kind) } else { Ok(()) }
 }
@@ -257,6 +296,30 @@ pub(crate) fn new_objects(sort: u8, objects: u64, kinds: &[u8; 32], list: &[u8],
     h[96..104].copy_from_slice(&objects.to_le_bytes());
     h[144..176].copy_from_slice(list);
     h[176..208].copy_from_slice(contents);
+    h
+}
+/// The first bytes of a new file beside the data, all of them: `h` is what [`new_objects`] gave. `of` zeros behind its first 16 bytes: the older form. `size`: of the whole file.
+#[cfg(any(test, feature = "writer"))]
+pub(crate) fn new_beside(mut h: Vec<u8>, of: &[u8; 64], revision: u64, time: u64, list: u64, contents: u64) -> Vec<u8> {
+    let old = is_zero(&of[16..]);
+    if old {
+        h.extend(&of[..16]);
+    } else {
+        h[STATE] |= IDENT;
+        h.extend(sha256(&h));
+        h.extend([0u8; 31]);
+        h.push(1);                                                     // a uid as good as any other
+        h.extend([0u8; 64]);
+        h.extend(of);
+    }
+    let first = if old { LEN + STAMP_LEN } else { LEN + SIDE_LEN } as u64;
+    for n in [revision, time, first, list, first + list, contents] {
+        h.extend(n.to_le_bytes());
+    }
+    h.resize(first as usize, 0);
+    let d = digest(&h);
+    h[DIGEST..DIGEST + 32].copy_from_slice(&d);
+    size_of(&mut h, first + list + contents);
     h
 }
 /// What a file of `size` bytes without repair bytes says: for one whose repair bytes, seal or signature were taken off. Nothing changes in one that grows.
@@ -392,5 +455,26 @@ mod tests {
         h[HIST_EVER] = 9;
         assert!(database(&h).is_err());
         assert!(database(&signed(h)).is_ok());
+    }
+
+    /// A history with an identity: 256 bytes more, with the uid of the data; everything else in them is zero.
+    #[test]
+    fn histories_of_data() {
+        let full = |edit: &dyn Fn(&mut Vec<u8>)| {
+            let mut h = history(300, 2);
+            h[STATE] |= IDENT;
+            h.resize(LEN + SIDE_LEN, 0);
+            h[LEN..LEN + 64].fill(7);
+            h[OF..SIDE].fill(9);
+            edit(&mut h);
+            database(&signed(h)).ok()
+        };
+        assert_eq!(full(&|_| ()), Some(LEN + SIDE_LEN));
+        assert!(full(&|h| h[LEN..LEN + 64].fill(0)).is_none(), "no uid");
+        assert!(full(&|h| h[OF..SIDE].fill(0)).is_none(), "of what?");
+        assert!(full(&|h| h.truncate(LEN + 128)).is_none(), "cut off");
+        for at in (LEN + 64..OF).chain(SIDE..LEN + SIDE_LEN) {
+            assert!(full(&|h| h[at] = 1).is_none(), "byte {at}");
+        }
     }
 }

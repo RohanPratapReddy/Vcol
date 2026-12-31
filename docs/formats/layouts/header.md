@@ -64,9 +64,23 @@ A file begins with a **prefix** of 256 bytes, which speaks about the file. Behin
 | 168 | 32 | SHA-256 of the master table |
 | 200 | | column table, stage flags (1 byte per column), partition table, padding to `H` |
 
-*SHA-256 of the header:* bytes 0 .. `H`, with 88 .. 95 (size), 112 .. 143 (itself), 208 .. 255 (repair bytes) and the salt as zero. In a database file, a log and an encrypted file: bytes 0 .. 256, 0 .. 320 with salt and id, 0 .. 384 with an identity.
+*SHA-256 of the header:* bytes 0 .. `H`, with 88 .. 95 (size), 112 .. 143 (itself), 208 .. 255 (repair bytes) and the salt as zero. In a database file, a log and an encrypted file: bytes 0 .. 256, 0 .. 320 with salt and id, 0 .. 384 with an identity (0 .. 512 in a file beside the data).
 
 *Size and repair bytes.* Always: start + size of the third part = size of the file. Without `FEC5`: `0, 0, 0, 0, size, 0`. With it the parts touch: start + size of one is the start of the next. A size that is not the real one means that the file was cut off, or that something was put behind it. In a small file one stripe of repair bytes covers several parts; then an earlier part has size 0 or reaches up to the next one.
+
+*Files beside the data* (`.qvcol`, `.dvcol`, `.vcol.hist`: 1, 3 and 2 at 53) have **512 bytes** before their content, when the data they are about have a uid. Bit 5 of byte 51 is set, and the digest covers bytes 0 .. 512:
+
+| at | bytes | |
+|---|---|---|
+| 256 | 64 | own uid, not zero. It stays the same with every change |
+| 320 | 64 | 0 |
+| 384 | 64 | **uid of the data file**, not zero |
+| 448 | 8+8 | revision, from 1, one more with every change; time of the change, ms since 1970 |
+| 464 | 8+8 | start (512) and size of the list |
+| 480 | 8+8 | start and size of the contents |
+| 496 | 16 | 0 |
+
+In a history 448 .. 511 are 0. For data without a uid (from before there were uids) these files have the older form, with 320 bytes (256 in a history) and the id of the database; the page of each file says which. When data get a uid, the next change writes the new form.
 
 *A file that grows* (bit 1 of byte 51): a table with changes behind it, a database file, a log that is being written. Bytes 88 .. 111, 144 .. 207 and 208 .. 255 are 0. A writer sets the bit, in one write of 256 bytes, and flushes, before the first append; writing the file anew clears it. A database file always has it.
 

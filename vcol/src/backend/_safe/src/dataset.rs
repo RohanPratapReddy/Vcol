@@ -17,7 +17,6 @@ pub const MAX_OBJECTS: u64 = 10_000;
 pub const MAX_TEXT: u64 = 1 << 20;
 /// Objects and lists within each other.
 pub const MAX_DEPTH: u32 = 32;
-const START: u64 = 320;
 const ENTRY: u64 = 64;
 /// A number of a table that is none.
 const NONE: u32 = u32::MAX;
@@ -43,8 +42,8 @@ pub struct Object<'a> {
 /// A whole file that is right.
 #[derive(Debug, Clone)]
 pub struct Dataset<'a> {
-    /// The data file it belongs to, zeros: not said.
-    pub id: [u8; 16],
+    /// The uid of the data file it belongs to. In the older form the id of the database and zeros behind it; all zeros: not said.
+    pub of: [u8; 64],
     pub revision: u64,
     /// Milliseconds since 1970.
     pub time: u64,
@@ -74,25 +73,22 @@ fn plain(v: &Json, deep: u32) -> bool {
 impl<'a> Dataset<'a> {
     /// `b`: the file as it lies on the disk.
     pub fn open(b: &'a [u8]) -> Result<Dataset<'a>> {
-        need!(b.len() as u64 >= START, Error::Truncated { needed: START, available: b.len() as u64 });
         prefix::objects(b, prefix::DATASET)?;
         let end = repair::whole_objects(b)?;
         need!(end <= MAX_BYTES, Error::LimitExceeded { limit: "bytes of summaries and pages", value: end, max: MAX_BYTES });
         let file = slice(b, 0, end)?;
         // the header: everything below is read from what this digest covers
-        let digest = prefix::digest(slice(file, 0, START)?);
-        need!(digest[..] == file[112..144], Error::DigestMismatch { region: "header" });
+        let head = prefix::beside(file)?;
+        let digest = prefix::digest(slice(file, 0, head.first)?);
         let odd = |d: &str| bad("dataset", d);
-        let (n, next, revision) = (u64_at(file, 96)?, u64_at(file, 104)?, u64_at(file, 272)?);
-        let (list_at, list_len, data_at, data_len) = (u64_at(file, 288)?, u64_at(file, 296)?, u64_at(file, 304)?, u64_at(file, 312)?);
+        let (n, next, revision) = (u64_at(file, 96)?, u64_at(file, 104)?, head.revision);
+        let [list_at, list_len, data_at, data_len] = head.places;
         need!(n <= MAX_OBJECTS, Error::LimitExceeded { limit: "objects", value: n, max: MAX_OBJECTS });
-        need!(list_at == START && list_len == n * ENTRY && data_at == START + list_len && data_at.checked_add(data_len) == Some(end), extent("the parts do not touch"));
+        need!(list_at == head.first && list_len == n * ENTRY && data_at == head.first + list_len && data_at.checked_add(data_len) == Some(end), extent("the parts do not touch"));
         need!(next >= 1 && revision >= 1, odd("without a revision or a next number"));
         let list = slice(file, list_at, list_len)?;
         need!(sha256(list)[..] == file[144..176], Error::DigestMismatch { region: "list" });
         need!(contents(list)[..] == file[176..208], Error::DigestMismatch { region: "contents" });
-        let mut id = [0; 16];
-        id.copy_from_slice(slice(file, 256, 16)?);
         let mut objects = Vec::new();
         let (mut at, mut last, mut newer, mut kinds, mut names) = (data_at, 0, false, [0u8; 32], HashSet::new());
         for e in list.chunks_exact(ENTRY as usize) {
@@ -128,15 +124,15 @@ impl<'a> Dataset<'a> {
         }
         need!(at == end, extent("something stands behind the last object"));
         need!(file[56..88] == kinds, odd("the header names other kinds of objects than there are"));
-        Ok(Dataset { id, revision, time: u64_at(file, 280)?, next, digest, newer, objects })
+        Ok(Dataset { of: head.of, revision, time: head.time, next, digest, newer, objects })
     }
 }
 
 /// The bytes of such a file, for tests: nothing is looked at. `next` 0: the one behind the largest.
 #[cfg(any(test, feature = "writer"))]
-pub fn write(id: [u8; 16], revision: u64, time: u64, next: u64, objects: &[Object<'_>]) -> Vec<u8> {
+pub fn write(of: [u8; 64], revision: u64, time: u64, next: u64, objects: &[Object<'_>]) -> Vec<u8> {
     let (mut list, mut data, mut kinds) = (Vec::new(), Vec::new(), [0u8; 32]);
-    let at = START + ENTRY * objects.len() as u64;
+    let at = if crate::format::is_zero(&of[16..]) { 320 } else { 512 } + ENTRY * objects.len() as u64;
     for o in objects {
         let own = [o.name, o.text].concat();
         list.extend([o.kind, o.form, 0, 0]);
@@ -152,14 +148,7 @@ pub fn write(id: [u8; 16], revision: u64, time: u64, next: u64, objects: &[Objec
     let mut h = prefix::new_objects(prefix::DATASET, objects.len() as u64, &kinds, &sha256(&list), &contents(&list));
     let next = if next > 0 { next } else { objects.iter().map(|o| u64::from(o.number)).max().unwrap_or(0) + 1 };
     h[104..112].copy_from_slice(&next.to_le_bytes());
-    h.extend(id);
-    for n in [revision, time, START, list.len() as u64, at, data.len() as u64] {
-        h.extend(n.to_le_bytes());
-    }
-    let d = prefix::digest(&h);
-    h[112..144].copy_from_slice(&d);
-    let size = at + data.len() as u64;
-    prefix::size_of(&mut h, size);
+    let h = prefix::new_beside(h, &of, revision, time, list.len() as u64, data.len() as u64);
     [h, list, data].concat()
 }
 
@@ -182,7 +171,7 @@ mod tests {
         ]
     }
     fn file(o: &[Object<'_>]) -> Vec<u8> {
-        write([7; 16], 5, 6, 0, o)
+        write([7; 64], 5, 6, 0, o)
     }
     fn why(o: &[Object<'_>]) -> Option<String> {
         Dataset::open(&file(o)).err().map(|e| e.to_string())
@@ -191,10 +180,10 @@ mod tests {
     fn whole() {
         let b = file(&some());
         let d = Dataset::open(&b).unwrap();
-        assert_eq!((d.id, d.revision, d.time, d.next, d.newer, &d.objects), ([7; 16], 5, 6, 10, false, &some()));
+        assert_eq!((d.of, d.revision, d.time, d.next, d.newer, &d.objects), ([7; 64], 5, 6, 10, false, &some()));
         assert_eq!(d.digest[..], b[112..144]);
         assert!(Dataset::open(&file(&[])).unwrap().objects.is_empty());
-        assert!(Dataset::open(&write([0; 16], 1, 0, 0, &some())).is_ok(), "a plain file has no id");
+        assert!(Dataset::open(&write([0; 64], 1, 0, 0, &some())).is_ok(), "a plain file has no id");
     }
     /// Every single bit of the file counts.
     #[test]
@@ -256,9 +245,9 @@ mod tests {
         for right in [vec![o(1, 6, "x", &ok)], vec![o(1, 4, &name100, "{}")], vec![o(1, 6, "x", "{}"), o(2, 7, "x", "{}"), o(3, 4, "x", "{}")], vec![o(1, 6, "x", "{}"), o(2, 6, "X", "{}")], vec![o(NONE - 1, 6, "x", "{}")]] {
             assert_eq!(why(&right), None, "{right:?}");
         }
-        assert!(Dataset::open(&write([0; 16], 1, 1, 9, &some())).is_err(), "the next number is one that is there");
-        assert!(Dataset::open(&write([0; 16], 1, 1, 99, &some())).is_ok(), "objects behind the last one are gone");
-        assert!(Dataset::open(&write([0; 16], 0, 1, 0, &some())).is_err(), "no revision");
+        assert!(Dataset::open(&write([0; 64], 1, 1, 9, &some())).is_err(), "the next number is one that is there");
+        assert!(Dataset::open(&write([0; 64], 1, 1, 99, &some())).is_ok(), "objects behind the last one are gone");
+        assert!(Dataset::open(&write([0; 64], 0, 1, 0, &some())).is_err(), "no revision");
     }
     /// Kinds, forms and members of a later release.
     #[test]
@@ -296,5 +285,22 @@ mod tests {
         }
         assert!(crate::Programs::open(&b).is_err());
         assert!(crate::SafeFile::open_buf(&b[..], &Default::default()).unwrap_err().to_string().contains(".dvcol"));
+    }
+
+    /// The older form: 320 first bytes, and the id of the database instead of a uid.
+    #[test]
+    fn older() {
+        let mut of = [0; 64];
+        of[..16].fill(9);
+        let good = write(of, 5, 6, 0, &some());
+        let p = Dataset::open(&good).unwrap();
+        assert_eq!((p.of, p.revision, p.time, p.objects), (of, 5, 6, some()));
+        assert!(good[51] == 1 && file(&some())[51] == 33);
+        let mut b = good.clone();
+        for k in 0..b.len() * 8 {
+            b[k / 8] ^= 1 << (k % 8);
+            assert!(Dataset::open(&b).is_err(), "bit {k}");
+            b[k / 8] ^= 1 << (k % 8);
+        }
     }
 }
