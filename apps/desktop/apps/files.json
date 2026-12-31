@@ -1,0 +1,20 @@
+{
+  "productName": "Vcol Files",
+  "mainBinaryName": "vcol-files",
+  "identifier": "io.github.rohanpratapreddy.vcol.files",
+  "build": {
+    "frontendDist": "../dist/files/browser",
+    "beforeDevCommand": "npm start -- files"
+  },
+  "bundle": {
+    "shortDescription": "Folders with people and rights in one file",
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/share/mime/packages/vcol-hub.xml": null,
+          "/usr/share/mime/packages/vcol-files.xml": "../database/src-tauri/vcol.xml"
+        }
+      }
+    }
+  }
+}

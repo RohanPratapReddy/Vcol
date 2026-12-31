@@ -21,4 +21,4 @@ all = ["numpy>=1.24", "pandas>=2.0", "pyarrow>=14.0", "torch>=2.0", "duckdb>=1.0
 packages = ["vcol"]
 
 [tool.setuptools.package-dir]
-vcol = "vcol/src/py"
+vcol = "sdks/python"

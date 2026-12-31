@@ -26,12 +26,12 @@ The whole library is one unit for the compiler, so every change compiles all of 
 | Python | `pip install .` |
 | Rust | `cargo build -p vcol` |
 | Go | install the library, then `go build ./...` in `go/` |
-| Java | install the library, then `mvn install` in `vcol/src/backend/porting/java` |
-| JavaScript | install the library, then `npm ci` in `vcol/src/backend/porting/javascript` |
+| Java | install the library, then `mvn install` in `sdks/java` |
+| JavaScript | install the library, then `npm ci` in `sdks/js` |
 
 ## Program and app
 
-`make .. cli` builds the program. The page of the app is built in `vcol/src/frontend/schema-viewer` with `npm ci` and `npm run build`. Always `npm ci`, never `npm install`: it takes exactly the packages of the lock file.
+`make .. cli` builds the program. The pages are built in two places, each with `npm ci` and `npm run build`: `apps/database` for the app for databases, `apps` for all others. They are inside of the program when it is built after them. Always `npm ci`, never `npm install`: it takes exactly the packages of the lock file.
 
 ## Windows and macOS
 

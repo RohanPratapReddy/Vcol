@@ -18,7 +18,7 @@ PYTHON = {"eval", "exec", "compile", "__import__", "marshal", "pickle", "cPickle
 OTHER = {".rs": re.compile(r"\bprocess::Command\b|\bCommand::new\b|\blibc::(?:exec\w+|fork|system|popen|posix_spawn\w*|mprotect)\b"), ".go": re.compile(r'"os/exec"|"plugin"|\bsyscall\.(?:Exec|ForkExec|Mprotect)\b'),
          ".java": re.compile(r"\bProcessBuilder\b|\bRuntime\.getRuntime\(\)\.exec|\bdefineClass\b|\bObjectInputStream\b"), ".js": re.compile(r"\bchild_process\b|(?<![\w.])eval\s*\(|\bnew\s+Function\b|require\(['\"]vm['\"]\)")}
 # exact places that may, with the reason
-MAY = {("backend", "docker.c"): "a program of its own, no part of the library: starts the program vcol in a container", ("crates", "build.rs"): "compiles the library when the crate is built", ("py", "setup.py"): "builds the package", ("py", "libzstd.py"): "builds zstd for wheels"}
+MAY = {("backend", "docker.c"): "a program of its own, no part of the library: starts the program vcol in a container", ("crates", "build.rs"): "compiles the library when the crate is built", ("sdks", "setup.py"): "builds the package", ("sdks", "libzstd.py"): "builds zstd for wheels"}
 # exact names in exact files: the locked process that unpacks files from others (SPEC-SAFE) is the program vcol itself, which the caller names; the other is what its filter forbids
 # and vcol app opens the browser with the address it has just made (the user, 2026-12-28: the ban is on running what is stored in a file). That is in the program, not in the library
 # add-ons (the user, 2026-12-29): decoders that the owner of the account has registered by hand, never anything that a file names. The port in Rust starts only the program vcol; that one sets the locks
@@ -44,7 +44,7 @@ def without_text(s):
 
 def main():
     found, files = [], 0
-    for top in (os.path.join(SRC, "backend"), os.path.join(SRC, "py"), os.path.join(REPO, "crates")):
+    for top in (os.path.join(SRC, "backend"), os.path.join(REPO, "sdks"), os.path.join(REPO, "crates")):
         for folder, inside, names in os.walk(top):
             inside[:] = [d for d in inside if d not in ("target", "node_modules", "__pycache__", "tests", "test", "fuzz", "examples", "benches")]
             for name in names:

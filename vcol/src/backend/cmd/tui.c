@@ -1,4 +1,4 @@
-/* tui.c: vcol tui: the interface for the terminal. It is a program of its own (src/frontend/tui), which does everything through commands of this one. Part of cmd.c */
+/* tui.c: vcol tui: the interface for the terminal. It is a program of its own (apps/terminal), which does everything through commands of this one. Part of cmd.c */
 
 static char *c_here(void) {                                           /* the full path of this program. NULL: the system does not say it */
 #if defined(_WIN32)
@@ -65,6 +65,6 @@ static int c_tui(CArgs *a) {
     free(beside); free(me);
     errno = e;
 #endif
-    if (errno == ENOENT) return c_say(VU_E_NOTFOUND, "%s is not there. It is a program of its own (vcol/src/frontend/tui): put it beside vcol, or into a folder of PATH", C_TUI);
+    if (errno == ENOENT) return c_say(VU_E_NOTFOUND, "%s is not there. It is a program of its own (apps/terminal): put it beside vcol, or into a folder of PATH", C_TUI);
     return c_say(VU_E_IO, "%s cannot be started: %s", C_TUI, strerror(errno));
 }

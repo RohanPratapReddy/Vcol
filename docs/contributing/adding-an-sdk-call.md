@@ -16,7 +16,7 @@ Work that takes long, or has many options, becomes a task in `workers/workport.c
 
 ## Python
 
-`vcol/src/backend/porting/python/pyport.c` turns the values, `vcol/src/py/vcol.py` has the method with its text. Release the lock of Python around work in C.
+`vcol/src/backend/porting/python/pyport.c` turns the values, `sdks/python/vcol.py` has the method with its text. Release the lock of Python around work in C.
 
 ## Rust
 
@@ -28,7 +28,7 @@ The call goes into `go/`. Pointers of Go must not be kept in C after the call.
 
 ## Java
 
-The native half is in `porting/java`. Errors are a `VcolException`. What has to be closed is `AutoCloseable`.
+The native half is in `sdks/java`. Errors are a `VcolException`. What has to be closed is `AutoCloseable`.
 
 ## JavaScript
 

@@ -5,7 +5,7 @@
 setuptools>=68.0
 wheel
 
-# Optional integrations (lazy-imported by vcol/src/py/vcol.py and pyport.c)
+# Optional integrations (lazy-imported by sdks/python/vcol.py and pyport.c)
 numpy>=1.24
 pandas>=2.0
 pyarrow>=14.0

@@ -9,7 +9,7 @@ The Java binding.
 Java 17 or newer, Maven, a C compiler, and the [installed library](../getting-started/installation.md#building-from-source). From the folder of the repository:
 
 ```bash
-cd vcol/src/backend/porting/java
+cd sdks/java
 mvn install
 ```
 

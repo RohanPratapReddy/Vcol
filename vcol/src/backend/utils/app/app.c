@@ -10,12 +10,12 @@ typedef struct { const char *path, *type; const uint8_t *p; uint32_t n; int gz; 
 typedef struct { const char *of; const WapPage *pages; uint32_t n; } WapApp;
 #if defined(__has_include)
 #if __has_include("apps.h")
-#include "apps.h"                                                     /* written by vcol/src/frontend/tools/pack.mjs: static const WapApp wap_apps[], WAP_NAPPS */
+#include "apps.h"                                                     /* written by apps/tools/pack.mjs: static const WapApp wap_apps[], WAP_NAPPS */
 #endif
 #endif
 #if defined(__has_include)
 #if __has_include("pages.h")
-#include "pages.h"                                                    /* written by `npm run build` in vcol/src/frontend/schema-viewer: static const WapPage wap_pages[], NPAGES */
+#include "pages.h"                                                    /* written by `npm run build` in apps/database: static const WapPage wap_pages[], NPAGES */
 #define WAP_REAL 1
 #endif
 #endif

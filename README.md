@@ -389,7 +389,10 @@ cargo test
 ```text
 vcol/src/backend/       vcol.h, vcol.c (the C11 library: one unit that includes core/ codec/ parse/ write/ read/ table/ safe/ utils/ logging/ db/ porting/), utils/checks/check.c (independent reader), porting/python/pyport.c (Python bridge)
 vcol/src/backend/utils/ utils.h, utils.c (schemas, batches, atomic files, datasets, masking; part of vcol.c)
-vcol/src/py/            Python package (vcol.py, setup.py, libzstd.py)
+sdks/python/            Python package (vcol.py, setup.py, libzstd.py)
+sdks/js, sdks/java/     Node.js and Java packages
+apps/                   apps with pages (Angular), apps/terminal (vcol tui, Rust), apps/desktop (Tauri)
+packages/common/        what the apps share
 vcol/src/tests/         C test suite (test.c), cross-checker (cross.c), vector generator (make_vectors.c), locks.c, sys.c, cli.py, smoke.py, fuzz/
 vcol/Makefile           C library build & test targets (vcol-ver: only the versions beside a file; vcol-docker: the main process of a container)
 CMakeLists.txt          CMake build/install (shared + static + CMake config + pkg-config)

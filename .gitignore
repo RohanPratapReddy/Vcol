@@ -264,11 +264,13 @@ npm-debug.log*
 .npm/
 
 # desktop programs (Tauri): what it writes beside the source
-vcol/src/frontend/**/src-tauri/gen/
-vcol/src/frontend/**/src-tauri/licences.txt
+apps/desktop/gen/
+apps/**/src-tauri/gen/
+apps/desktop/licences.txt
+apps/**/src-tauri/licences.txt
 
 # made by the frontend build from other files of this repository
-vcol/src/frontend/hub/database.css
+apps/hub/database.css
 vcol/src/backend/utils/app/apps.h
 vcol/src/backend/utils/app/pages.h
 

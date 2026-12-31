@@ -1,5 +1,5 @@
 include README.md LICENSE NOTICE requirements.txt pyproject.toml setup.py
-include vcol/src/py/setup.py
+recursive-include sdks/python *.py
 recursive-include vcol/src *.c *.h *.py
 recursive-include vcol/src/backend/utils/seal *.inc LICENSE
 recursive-include vcol/src/tests *.py

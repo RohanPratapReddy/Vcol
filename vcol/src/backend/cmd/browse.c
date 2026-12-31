@@ -89,7 +89,7 @@ static int c_browse(const char *url, const char *without, int tab) {
     return c_tab(tab ? url : without) ? CB_NONE : CB_TAB;
 }
 
-/* ---- the desktop program (vcol/src/frontend/schema-viewer/src-tauri), when it lies beside this one. The images for Docker have none: there the browser shows the pages. macOS: Vcol.app is opened by itself */
+/* ---- the desktop program (apps/database/src-tauri), when it lies beside this one. The images for Docker have none: there the browser shows the pages. macOS: Vcol.app is opened by itself */
 #ifdef _WIN32
 #define C_DESK L"vcol-desktop.exe"
 static int c_desk_path(wchar_t *out, size_t chars) {                  /* 0: it is there */

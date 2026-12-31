@@ -1,4 +1,4 @@
-/* page.h: a bare page that shows files, tables and rows, to try the service with (app.h). The real pages are made in vcol/src/frontend and take its place when they are there: pages.h */
+/* page.h: a bare page that shows files, tables and rows, to try the service with (app.h). The real pages are made in apps/ and take its place when they are there: pages.h */
 static const char wap_html[] =
 "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width'><title>Vcol</title><link rel=stylesheet href=/app.css>"
 "<header><b>Vcol</b> <select id=files aria-label=File></select> <select id=tables aria-label=Table></select> <span id=said role=status></span> <span id=me></span> <button id=people type=button hidden>Users</button> <button id=link type=button hidden>Link</button> <button id=out type=button hidden>Sign out</button></header>"

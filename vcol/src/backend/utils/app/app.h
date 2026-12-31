@@ -31,6 +31,6 @@ typedef struct {
     void (*said)(void *ctx, const char *text);                        /* NULL, or: something for the person at the terminal, such as how long work has ended that no page listens to */
     void *ctx;
 } WapServe;
-int wap_real(const char *of);                                                    /* 0: built without the pages of the app (vcol/src/frontend/schema-viewer: npm run build), so a bare page to try the service is there */
+int wap_real(const char *of);                                                    /* 0: built without the pages of the app (apps/database: npm run build), so a bare page to try the service is there */
 int wap_serve(const WapServe *o, char *err, size_t errlen);           /* until *stop, or nobody is there any more. At once when a service for these folders still has work: ready then got the address of a page of that one */
 #endif

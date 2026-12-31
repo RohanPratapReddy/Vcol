@@ -1,0 +1,35 @@
+{
+  "name": "vcol-database",
+  "version": "0.0.0",
+  "description": "The database app of Vcol: files, tables and programs in a window of its own (src-tauri), or in the browser, served by `vcol app`",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^22.22.3 || ^24.15.0 || >=26.0.0"
+  },
+  "scripts": {
+    "ng": "ng",
+    "start": "ng serve",
+    "build": "ng build && node tools/pack.mjs",
+    "desktop": "npm run build && node tools/licences.mjs && tauri build",
+    "desktop:dev": "tauri dev"
+  },
+  "dependencies": {
+    "@angular/common": "22.3.4",
+    "@angular/compiler": "22.3.4",
+    "@angular/core": "22.3.4",
+    "@angular/platform-browser": "22.3.4",
+    "@fontsource/azeret-mono": "6.0.1",
+    "@fontsource/ibm-plex-sans": "6.0.1",
+    "@tauri-apps/api": "2.13.0",
+    "rxjs": "7.8.2",
+    "tslib": "2.9.1"
+  },
+  "devDependencies": {
+    "@angular/build": "22.3.2",
+    "@angular/cli": "22.3.2",
+    "@angular/compiler-cli": "22.3.4",
+    "@tauri-apps/cli": "2.13.1",
+    "typescript": "6.0.3"
+  }
+}

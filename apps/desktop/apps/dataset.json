@@ -1,0 +1,20 @@
+{
+  "productName": "Vcol Dataset",
+  "mainBinaryName": "vcol-dataset",
+  "identifier": "io.github.rohanpratapreddy.vcol.dataset",
+  "build": {
+    "frontendDist": "../dist/dataset/browser",
+    "beforeDevCommand": "npm start -- dataset"
+  },
+  "bundle": {
+    "shortDescription": "Tables, sheets and pages in one file",
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/share/mime/packages/vcol-hub.xml": null,
+          "/usr/share/mime/packages/vcol-dataset.xml": "../database/src-tauri/vcol.xml"
+        }
+      }
+    }
+  }
+}

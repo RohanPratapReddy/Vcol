@@ -1,0 +1,376 @@
+{
+  "$schema": "./node_modules/@angular/cli/lib/config/schema.json",
+  "version": 1,
+  "cli": {
+    "packageManager": "npm",
+    "analytics": false
+  },
+  "newProjectRoot": "",
+  "projects": {
+    "hub": {
+      "root": "hub",
+      "sourceRoot": "hub",
+      "projectType": "application",
+      "prefix": "v",
+      "schematics": {},
+      "targets": {
+        "build": {
+          "builder": "@angular/build:application",
+          "defaultConfiguration": "production",
+          "options": {
+            "outputPath": "dist/hub",
+            "index": "hub/index.html",
+            "browser": "hub/main.ts",
+            "tsConfig": "hub/tsconfig.app.json",
+            "assets": [
+              {
+                "glob": "**/*",
+                "input": "public"
+              },
+              {
+                "glob": "vcol-watermark-*.svg",
+                "input": "database/public"
+              }
+            ],
+            "styles": [
+              "hub/styles.css"
+            ]
+          },
+          "configurations": {
+            "production": {
+              "optimization": {
+                "scripts": true,
+                "styles": {
+                  "minify": true,
+                  "inlineCritical": false
+                },
+                "fonts": false
+              },
+              "budgets": [
+                {
+                  "type": "initial",
+                  "maximumWarning": "2600kB",
+                  "maximumError": "3000kB"
+                }
+              ],
+              "outputHashing": "all"
+            },
+            "development": {
+              "optimization": false,
+              "extractLicenses": false,
+              "sourceMap": true
+            }
+          }
+        },
+        "serve": {
+          "builder": "@angular/build:dev-server",
+          "defaultConfiguration": "development",
+          "options": {
+            "host": "127.0.0.1",
+            "proxyConfig": "proxy.conf.mjs"
+          },
+          "configurations": {
+            "production": {
+              "buildTarget": "hub:build:production"
+            },
+            "development": {
+              "buildTarget": "hub:build:development"
+            }
+          }
+        }
+      }
+    },
+    "archive": {
+      "root": "archive",
+      "sourceRoot": "archive",
+      "projectType": "application",
+      "prefix": "v",
+      "schematics": {},
+      "targets": {
+        "build": {
+          "builder": "@angular/build:application",
+          "defaultConfiguration": "production",
+          "options": {
+            "outputPath": "dist/archive",
+            "index": "archive/index.html",
+            "browser": "archive/main.ts",
+            "tsConfig": "archive/tsconfig.app.json",
+            "assets": [
+              {
+                "glob": "**/*",
+                "input": "public"
+              }
+            ],
+            "styles": [
+              "@fontsource/ibm-plex-sans/500.css",
+              "@fontsource/ibm-plex-sans/600.css",
+              "@fontsource/ibm-plex-sans/700.css",
+              "@fontsource/azeret-mono/600.css",
+              "../packages/common/styles/index.css"
+            ]
+          },
+          "configurations": {
+            "production": {
+              "optimization": {
+                "scripts": true,
+                "styles": {
+                  "minify": true,
+                  "inlineCritical": false
+                },
+                "fonts": false
+              },
+              "budgets": [
+                {
+                  "type": "initial",
+                  "maximumWarning": "900kB",
+                  "maximumError": "1000kB"
+                }
+              ],
+              "outputHashing": "all"
+            },
+            "development": {
+              "optimization": false,
+              "extractLicenses": false,
+              "sourceMap": true
+            }
+          }
+        },
+        "serve": {
+          "builder": "@angular/build:dev-server",
+          "defaultConfiguration": "development",
+          "options": {
+            "host": "127.0.0.1",
+            "proxyConfig": "proxy.conf.mjs"
+          },
+          "configurations": {
+            "production": {
+              "buildTarget": "archive:build:production"
+            },
+            "development": {
+              "buildTarget": "archive:build:development"
+            }
+          }
+        }
+      }
+    },
+    "files": {
+      "root": "files",
+      "sourceRoot": "files",
+      "projectType": "application",
+      "prefix": "v",
+      "schematics": {},
+      "targets": {
+        "build": {
+          "builder": "@angular/build:application",
+          "defaultConfiguration": "production",
+          "options": {
+            "outputPath": "dist/files",
+            "index": "files/index.html",
+            "browser": "files/main.ts",
+            "tsConfig": "files/tsconfig.app.json",
+            "assets": [
+              {
+                "glob": "**/*",
+                "input": "public"
+              }
+            ],
+            "styles": [
+              "@fontsource/ibm-plex-sans/500.css",
+              "@fontsource/ibm-plex-sans/600.css",
+              "@fontsource/ibm-plex-sans/700.css",
+              "@fontsource/azeret-mono/600.css",
+              "../packages/common/styles/index.css"
+            ]
+          },
+          "configurations": {
+            "production": {
+              "optimization": {
+                "scripts": true,
+                "styles": {
+                  "minify": true,
+                  "inlineCritical": false
+                },
+                "fonts": false
+              },
+              "budgets": [
+                {
+                  "type": "initial",
+                  "maximumWarning": "900kB",
+                  "maximumError": "1000kB"
+                }
+              ],
+              "outputHashing": "all"
+            },
+            "development": {
+              "optimization": false,
+              "extractLicenses": false,
+              "sourceMap": true
+            }
+          }
+        },
+        "serve": {
+          "builder": "@angular/build:dev-server",
+          "defaultConfiguration": "development",
+          "options": {
+            "host": "127.0.0.1",
+            "proxyConfig": "proxy.conf.mjs"
+          },
+          "configurations": {
+            "production": {
+              "buildTarget": "files:build:production"
+            },
+            "development": {
+              "buildTarget": "files:build:development"
+            }
+          }
+        }
+      }
+    },
+    "versions": {
+      "root": "versions",
+      "sourceRoot": "versions",
+      "projectType": "application",
+      "prefix": "v",
+      "schematics": {},
+      "targets": {
+        "build": {
+          "builder": "@angular/build:application",
+          "defaultConfiguration": "production",
+          "options": {
+            "outputPath": "dist/versions",
+            "index": "versions/index.html",
+            "browser": "versions/main.ts",
+            "tsConfig": "versions/tsconfig.app.json",
+            "assets": [
+              {
+                "glob": "**/*",
+                "input": "public"
+              }
+            ],
+            "styles": [
+              "@fontsource/ibm-plex-sans/500.css",
+              "@fontsource/ibm-plex-sans/600.css",
+              "@fontsource/ibm-plex-sans/700.css",
+              "@fontsource/azeret-mono/600.css",
+              "../packages/common/styles/index.css"
+            ]
+          },
+          "configurations": {
+            "production": {
+              "optimization": {
+                "scripts": true,
+                "styles": {
+                  "minify": true,
+                  "inlineCritical": false
+                },
+                "fonts": false
+              },
+              "budgets": [
+                {
+                  "type": "initial",
+                  "maximumWarning": "900kB",
+                  "maximumError": "1000kB"
+                }
+              ],
+              "outputHashing": "all"
+            },
+            "development": {
+              "optimization": false,
+              "extractLicenses": false,
+              "sourceMap": true
+            }
+          }
+        },
+        "serve": {
+          "builder": "@angular/build:dev-server",
+          "defaultConfiguration": "development",
+          "options": {
+            "host": "127.0.0.1",
+            "proxyConfig": "proxy.conf.mjs"
+          },
+          "configurations": {
+            "production": {
+              "buildTarget": "versions:build:production"
+            },
+            "development": {
+              "buildTarget": "versions:build:development"
+            }
+          }
+        }
+      }
+    },
+    "dataset": {
+      "root": "dataset",
+      "sourceRoot": "dataset",
+      "projectType": "application",
+      "prefix": "v",
+      "schematics": {},
+      "targets": {
+        "build": {
+          "builder": "@angular/build:application",
+          "defaultConfiguration": "production",
+          "options": {
+            "outputPath": "dist/dataset",
+            "index": "dataset/index.html",
+            "browser": "dataset/main.ts",
+            "tsConfig": "dataset/tsconfig.app.json",
+            "assets": [
+              {
+                "glob": "**/*",
+                "input": "public"
+              }
+            ],
+            "styles": [
+              "@fontsource/ibm-plex-sans/500.css",
+              "@fontsource/ibm-plex-sans/600.css",
+              "@fontsource/ibm-plex-sans/700.css",
+              "@fontsource/azeret-mono/600.css",
+              "../packages/common/styles/index.css"
+            ]
+          },
+          "configurations": {
+            "production": {
+              "optimization": {
+                "scripts": true,
+                "styles": {
+                  "minify": true,
+                  "inlineCritical": false
+                },
+                "fonts": false
+              },
+              "budgets": [
+                {
+                  "type": "initial",
+                  "maximumWarning": "1300kB",
+                  "maximumError": "1500kB"
+                }
+              ],
+              "outputHashing": "all"
+            },
+            "development": {
+              "optimization": false,
+              "extractLicenses": false,
+              "sourceMap": true
+            }
+          }
+        },
+        "serve": {
+          "builder": "@angular/build:dev-server",
+          "defaultConfiguration": "development",
+          "options": {
+            "host": "127.0.0.1",
+            "proxyConfig": "proxy.conf.mjs"
+          },
+          "configurations": {
+            "production": {
+              "buildTarget": "dataset:build:production"
+            },
+            "development": {
+              "buildTarget": "dataset:build:development"
+            }
+          }
+        }
+      }
+    }
+  }
+}

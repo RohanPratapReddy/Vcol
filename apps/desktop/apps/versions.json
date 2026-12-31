@@ -1,0 +1,20 @@
+{
+  "productName": "Vcol Versions",
+  "mainBinaryName": "vcol-versions",
+  "identifier": "io.github.rohanpratapreddy.vcol.versions",
+  "build": {
+    "frontendDist": "../dist/versions/browser",
+    "beforeDevCommand": "npm start -- versions"
+  },
+  "bundle": {
+    "shortDescription": "The versions of every kind of file",
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/share/mime/packages/vcol-hub.xml": null,
+          "/usr/share/mime/packages/vcol-versions.xml": "../database/src-tauri/vcol.xml"
+        }
+      }
+    }
+  }
+}

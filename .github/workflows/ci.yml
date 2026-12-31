@@ -64,9 +64,9 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then
             MSYS2_ROOT="$(cygpath -u "$MSYS2_LOC")"
             export PATH="$MSYS2_ROOT/ucrt64/bin:$MSYS2_ROOT/usr/bin:$PATH"
-            CC=gcc python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+            CC=gcc python3 sdks/python/libzstd.py "$RUNNER_TEMP/zstd-static"
           else
-            python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+            python3 sdks/python/libzstd.py "$RUNNER_TEMP/zstd-static"
           fi
       - name: build, check, install
         shell: bash
@@ -140,9 +140,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           export PKG_CONFIG_PATH="${{ runner.temp }}/vcol-inst/lib/pkgconfig" LD_LIBRARY_PATH="${{ runner.temp }}/vcol-inst/lib"
-          cp -r vcol/src/backend/porting/javascript "$RUNNER_TEMP/js"
+          cp -r sdks/js "$RUNNER_TEMP/js"
           (cd "$RUNNER_TEMP/js" && npm install --no-audit --no-fund && node "$GITHUB_WORKSPACE/vcol/src/tests/smoke_js.js" .)
-          cp -r vcol/src/backend/porting/java "$RUNNER_TEMP/java"
+          cp -r sdks/java "$RUNNER_TEMP/java"
           (cd "$RUNNER_TEMP/java" && mvn -q -B package && java -cp target/classes "$GITHUB_WORKSPACE/vcol/src/tests/SmokeJava.java")
 
   sanitizers-and-fuzz:
@@ -164,7 +164,7 @@ jobs:
           git log --oneline -1
       - run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev libssl-dev
       - name: build static zstd
-        run: python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+        run: python3 sdks/python/libzstd.py "$RUNNER_TEMP/zstd-static"
       - name: ASan + UBSan (tests and cross-check)
         run: |
           make -f vcol/Makefile asan \
@@ -286,7 +286,7 @@ jobs:
       - name: build static zstd
         shell: bash
         run: |
-          python vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+          python sdks/python/libzstd.py "$RUNNER_TEMP/zstd-static"
           echo "VCOL_STATIC_ZSTD=1" >> "$GITHUB_ENV"
           echo "VCOL_ZSTD_PREFIX=$RUNNER_TEMP/zstd-static" >> "$GITHUB_ENV"
           if [ "$RUNNER_OS" = "macOS" ]; then
@@ -296,7 +296,7 @@ jobs:
         shell: bash
         run: |
           python -m pip install -U pip
-          test -f vcol/src/py/setup.py
+          test -f sdks/python/setup.py
           python -m pip install .
           python -c "import vcol, vcol._vcol; import importlib.util; assert importlib.util.find_spec('vcol.setup') is None"
           python vcol/src/tests/smoke.py
@@ -339,8 +339,8 @@ jobs:
       - name: build a wheel with static zstd and install it in a clean venv
         run: |
           python -m pip install -U pip build
-          test -f vcol/src/py/setup.py
-          python vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+          test -f sdks/python/setup.py
+          python sdks/python/libzstd.py "$RUNNER_TEMP/zstd-static"
           VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX="$RUNNER_TEMP/zstd-static" python -m build --wheel --outdir dist
           python -m venv /tmp/wheel-venv
           /tmp/wheel-venv/bin/pip install dist/*.whl
@@ -368,7 +368,7 @@ jobs:
           git log --oneline -1
       - run: sudo apt-get update && sudo apt-get install -y zlib1g-dev libssl-dev python3 python3-pip python3-venv
       - name: build static zstd
-        run: python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+        run: python3 sdks/python/libzstd.py "$RUNNER_TEMP/zstd-static"
       - name: generated vectors are deterministic and readable
         run: |
           make -f vcol/Makefile all vectors \

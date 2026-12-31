@@ -9,7 +9,7 @@ The Node.js binding.
 Node.js 18.17 or newer, a C compiler, Python (for `node-gyp`), and the [installed library](../getting-started/installation.md#building-from-source). The package is not in the npm registry; install it from the folder of the repository:
 
 ```bash
-npm install /path/to/Vcol/vcol/src/backend/porting/javascript
+npm install /path/to/Vcol/sdks/js
 ```
 
 pnpm runs no build unasked: `pnpm approve-builds` allows it.

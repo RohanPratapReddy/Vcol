@@ -1,4 +1,4 @@
-/* desk.h: the service of app.h inside the program that shows the pages, for the desktop app (vcol/src/frontend/schema-viewer/src-tauri). Internal, not installed.
+/* desk.h: the service of app.h inside the program that shows the pages, for the desktop app (apps/database/src-tauri). Internal, not installed.
  * There is no port, no address and no code: the page hands its questions (app.proto) to vdk_ask, and the answers come to say. Other programs cannot reach it.
  * What app.h says about files, users and rights is the same here. Only the folders are not named at the start: a folder is there from when the person has chosen it, or a file in it, in a window of the system.
  * They are remembered for the next time, in the state folder of this account. */

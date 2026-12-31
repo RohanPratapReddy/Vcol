@@ -59,7 +59,7 @@ jobs:
           print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])
           PY
           )
-          i=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' vcol/src/py/__init__.py)
+          i=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' sdks/python/__init__.py)
           echo "event=$EVENT tag=$TAG pyproject=$v __version__=$i"
           if [ "$EVENT" = "workflow_dispatch" ]; then
             [ "$v" = "$i" ]
@@ -91,15 +91,15 @@ jobs:
       - name: build the sdist
         run: |
           python -m pip install -U build twine
-          test -f vcol/src/py/setup.py
+          test -f sdks/python/setup.py
           python -m build --sdist --outdir dist
           python -m twine check dist/*
-          tar -tzf dist/*.tar.gz | grep -F 'vcol/src/py/setup.py'
+          tar -tzf dist/*.tar.gz | grep -F 'sdks/python/setup.py'
       - name: the sdist builds and works on its own
         run: |
-          # The sdist compiles the C extension via vcol/src/py/setup.py, so the runner needs zlib and OpenSSL development files plus a static zstd prefix.
+          # The sdist compiles the C extension via sdks/python/setup.py, so the runner needs zlib and OpenSSL development files plus a static zstd prefix.
           sudo apt-get update && sudo apt-get install -y zlib1g-dev libssl-dev
-          python vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+          python sdks/python/libzstd.py "$RUNNER_TEMP/zstd-static"
           python -m venv /tmp/sdist-venv
           VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX="$RUNNER_TEMP/zstd-static" /tmp/sdist-venv/bin/pip install dist/*.tar.gz
           /tmp/sdist-venv/bin/python -c "import vcol, vcol._vcol; import importlib.util; assert importlib.util.find_spec('vcol.setup') is None"
@@ -134,7 +134,7 @@ jobs:
           git log --oneline -1
       - uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93  # v4.4.0 (composite)
         with:
-          # project root: pyproject.toml lives here; the extension is built by vcol/src/py/setup.py
+          # project root: pyproject.toml lives here; the extension is built by sdks/python/setup.py
           package-dir: .
           output-dir: wheelhouse
         env:
@@ -146,10 +146,10 @@ jobs:
           CIBW_SKIP: "*-musllinux_*  *-win32  *_i686"
           CIBW_ARCHS_MACOS: "arm64"
           CIBW_ARCHS_WINDOWS: "AMD64"
-          # release wheels link libzstd statically (pinned, checksum-verified source built by vcol/src/py/libzstd.py)
-          CIBW_BEFORE_ALL_LINUX: "(dnf install -y zlib-devel openssl-devel || yum install -y zlib-devel openssl-devel) && python3 vcol/src/py/libzstd.py /opt/zstd-static && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
+          # release wheels link libzstd statically (pinned, checksum-verified source built by sdks/python/libzstd.py)
+          CIBW_BEFORE_ALL_LINUX: "(dnf install -y zlib-devel openssl-devel || yum install -y zlib-devel openssl-devel) && python3 sdks/python/libzstd.py /opt/zstd-static && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
           CIBW_ENVIRONMENT_LINUX: "VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX=/opt/zstd-static PATH=$HOME/.cargo/bin:$PATH"
-          CIBW_BEFORE_ALL_MACOS: 'brew install openssl@3 && python3 "$GITHUB_WORKSPACE/vcol/src/py/libzstd.py" "$HOME/zstd-static"'
+          CIBW_BEFORE_ALL_MACOS: 'brew install openssl@3 && python3 "$GITHUB_WORKSPACE/sdks/python/libzstd.py" "$HOME/zstd-static"'
           CIBW_ENVIRONMENT_MACOS: 'VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX="$HOME/zstd-static" VCOL_OPENSSL_PREFIX="/opt/homebrew/opt/openssl@3"'
           CIBW_BEFORE_ALL_WINDOWS: 'vcpkg install zlib:x64-windows-static-md openssl:x64-windows-static-md --x-install-root=C:\vcpkg_deps && python vcol\src\py\libzstd.py C:\zstd-static'
           CIBW_ENVIRONMENT_WINDOWS: 'VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX=C:/zstd-static VCOL_ZLIB_PREFIX=C:/vcpkg_deps/x64-windows-static-md VCOL_OPENSSL_PREFIX=C:/vcpkg_deps/x64-windows-static-md PATH=C:\Program Files\LLVM\bin;%PATH%'
@@ -293,9 +293,9 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then
             MSYS2_ROOT="$(cygpath -u "$MSYS2_LOC")"
             export PATH="$MSYS2_ROOT/ucrt64/bin:$MSYS2_ROOT/usr/bin:$PATH"
-            CC=gcc python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+            CC=gcc python3 sdks/python/libzstd.py "$RUNNER_TEMP/zstd-static"
           else
-            python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+            python3 sdks/python/libzstd.py "$RUNNER_TEMP/zstd-static"
           fi
       - name: configure, build, and package
         shell: bash
