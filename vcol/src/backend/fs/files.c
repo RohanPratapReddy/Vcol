@@ -132,3 +132,14 @@ static void fsd_rollback(Vfs *v) {
     for (uint32_t k = 0; k < FST_FILES; k++) { FsData *f = &v->file_of[k]; if (f->in && f->d->in) vdb_rollback(f->d, NULL, NULL, 0); f->in = 0; }
 }
 #endif
+
+/* is there a file system at path that has data files now? For the versions, which copy one file */
+static int vfs_beside(const char *path) {
+    char at[4200]; V9Stat st; char e[300]; Vfs *v = NULL; VfsOpt o; int is = 0;
+    if (snprintf(at, sizeof at, "%s.data", path) >= (int)sizeof at || v9_stat(at, &st) || !V9_ISDIR(st.st_mode)) return 0;
+    memset(&o, 0, sizeof o); o.read_only = 1;
+    if (vfs_open(path, &o, &v, e, sizeof e)) return 0;                /* another file that is called so */
+    for (uint64_t k = v->st.s[FSS_FILE]; k && !is; k--) is = snprintf(at, sizeof at, "%s.data/%llu.vcol", path, VU_U(k)) < (int)sizeof at && !v9_stat(at, &st);
+    (void)vfs_close(v, e, sizeof e);
+    return is;
+}

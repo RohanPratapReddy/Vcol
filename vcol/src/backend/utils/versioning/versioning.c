@@ -463,6 +463,11 @@ static int vvr_path_go(Vvr *v, const char *name, char **path, int *temporary, ch
 
 /* ================================================================ init */
 
+static int vfs_beside(const char *path);                              /* fs/files.c */
+/* a version is one file: bytes that lie beside a file system would be missing in it, and nobody would see it before they are needed */
+static int vvr_whole(const char *path, char *err, size_t errlen) {
+    return vfs_beside(path) ? vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a file system with data files beside it (%s.data) cannot have versions as files yet: they would not hold what lies there. It keeps versions of its files itself: vcol fs FILE keep N", path, path) : VU_OK;
+}
 int vvr_init(const char *path, const VvrInit *o, Vvr **out, char *err, size_t errlen) {
     VU_ERR;
     static const VvrInit none = {.ecc = UINT32_MAX};
@@ -478,7 +483,7 @@ int vvr_init(const char *path, const VvrInit *o, Vvr **out, char *err, size_t er
         uint8_t s[VCOL_STAMP_LEN];
         if (stamp_of(path, s) > 0) return vu_fail(err, errlen, VU_E_ARG, "%s is a partition file or a version itself: name the lookup file of its set, or the working file", path);
     }
-    if ((rc = vcol_may(path, VCOL_MAY_VERSION, err, errlen))) return rc;
+    if ((rc = vcol_may(path, VCOL_MAY_VERSION, err, errlen)) || (kind == VVR_DATABASE && (rc = vvr_whole(path, err, errlen)))) return rc;
     char *lku = vvr_lku_of(path);
     if (vu_exists(lku) == 1) { rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: this dataset has versions already", lku); free(lku); return rc; }
     /* the same names as vvr_new makes them */
@@ -905,7 +910,7 @@ int vvr_commit(Vvr *v, const VvrCommit *o, uint64_t *version, char *err, size_t 
     const uint64_t w = vvl_branches(v->p, NULL)[b].work;
     if (vvm_waits(v, (uint32_t)b)) rc = vu_fail(err, errlen, VU_E_CONFLICT, "a merge into this branch waits for decisions: finish or stop it first");
     else if (w == VVL_NONE) rc = 1;                                   /* nobody has changed anything */
-    else if (!(rc = vvr_file(v, w, &path, err, errlen)) && !(rc = vcol_may(path, VCOL_MAY_VERSION, err, errlen)) && !vvr_fresh(v, path) && !(rc = vvr_hold(v, path, &h, err, errlen))) {
+    else if (!(rc = vvr_file(v, w, &path, err, errlen)) && !(rc = vcol_may(path, VCOL_MAY_VERSION, err, errlen)) && !(v->kind == VVR_DATABASE && (rc = vvr_whole(path, err, errlen))) && !vvr_fresh(v, path) && !(rc = vvr_hold(v, path, &h, err, errlen))) {
         if (vvr_same_state(&h.f, &vvl_files(v->p, NULL)[w]) && !(o->flags & VVR_FULL)) rc = 1;
         else {
             const VvrSave s = {.branch = (uint32_t)b, .content = path, .d = h.d, .parent = VVL_NONE, .second = VVL_NONE, .again = VVL_NONE, .note = o->note, .author = o->author, .flags = o->flags, .work = &h.f};

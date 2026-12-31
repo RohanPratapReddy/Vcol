@@ -12,7 +12,7 @@ A file system in a file holds folders and files with rights and versions. It is 
 vcol fs docs.vcol make
 ```
 
-`--mode mask16` uses finer rights than Linux knows. `data-files 4G` puts further bytes into files of this size beside it.
+`--mode mask16` uses finer rights than Linux knows. `data-files 4G` puts further bytes into files of this size beside it. Copy and move them together with the main file. `vcol ver` refuses such a file system, because a version is one file.
 
 ## Files and folders
 

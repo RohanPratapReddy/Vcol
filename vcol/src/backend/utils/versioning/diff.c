@@ -42,6 +42,7 @@ typedef struct {
     char *was_db, *was_name;                                          /* in the version below; NULL: it is new */
     char *uid;                                                        /* of a table in a database file: stays when it is renamed */
     char *rules, *storage;                                            /* JSON, or NULL */
+    char *fields;                                                     /* the columns with their types as JSON, for a table that has no rows to show them; NULL: not known */
     int form, outer, inner, how, parts;                               /* parts: it is partitioned; its rows are in the tables "name#.." that stand behind it */
     uint64_t rows;
     VvdCol *col; uint32_t ncol;
@@ -51,7 +52,7 @@ typedef struct { VvdTab *t; uint32_t n; char **db; uint32_t ndb; } VvdState;
 
 static void vvd_tab_free(VvdTab *t) {
     for (uint32_t c = 0; c < t->ncol; c++) free(t->col[c].name);
-    free(t->col); free(t->db); free(t->name); free(t->was_db); free(t->was_name); free(t->uid); free(t->rules); free(t->storage);
+    free(t->col); free(t->db); free(t->name); free(t->was_db); free(t->was_name); free(t->uid); free(t->rules); free(t->storage); free(t->fields);
     memset(t, 0, sizeof *t);
 }
 static void vvd_state_free(VvdState *s) {
@@ -101,6 +102,7 @@ static void vvd_note_put(const VvdState *s, WJBuf *o) {
         if (t->parts) vu_s(o, ",\"parts\":true");
         if (t->rules) { vu_s(o, ",\"rules\":"); vu_s(o, t->rules); }
         if (t->storage) { vu_s(o, ",\"storage\":"); vu_s(o, t->storage); }
+        if (t->fields && !t->rows) { vu_s(o, ",\"fields\":"); vu_s(o, t->fields); }
         vu_f(o, ",\"changed\":[%llu,%llu,%llu,%u,%u,%u],\"columns\":[", VVD_U(t->rows_in), VVD_U(t->rows_out), VVD_U(t->cells), t->cols_in, t->cols_out, t->flags);
         for (uint32_t c = 0; c < t->ncol; c++) {
             vu_s(o, c ? ",[" : "["); vu_q(o, t->col[c].name); vu_f(o, ",%u", t->col[c].dtype);
@@ -129,7 +131,7 @@ static int vvd_note_get(const uint8_t *p, uint64_t n, VvdState *s, char *err, si
         const int64_t o = (int64_t)c, was = ov_get(&d, o, "was"), cols = ov_get(&d, o, "columns"), ch = ov_get(&d, o, "changed"), sh = ov_get(&d, o, "shape");
         uint64_t how = 0;
         t->db = vj_dup(&d, ov_get(&d, o, "db")); t->name = vj_dup(&d, ov_get(&d, o, "name")); t->uid = vj_dup(&d, ov_get(&d, o, "uid"));
-        t->rules = vvd_json_dup(&d, ov_get(&d, o, "rules")); t->storage = vvd_json_dup(&d, ov_get(&d, o, "storage"));
+        t->rules = vvd_json_dup(&d, ov_get(&d, o, "rules")); t->storage = vvd_json_dup(&d, ov_get(&d, o, "storage")); t->fields = vvd_json_dup(&d, ov_get(&d, o, "fields"));
         t->parts = ov_get(&d, o, "parts") >= 0;
         if (was >= 0 && d.node[was].t == WJ_ARR && d.node[was].n == 2) { t->was_db = vj_dup(&d, (int64_t)vvd_at(&d, (uint64_t)was, 0)); t->was_name = vj_dup(&d, (int64_t)vvd_at(&d, (uint64_t)was, 1)); }
         if (sh >= 0 && d.node[sh].t == WJ_ARR && d.node[sh].n == 3) { uint64_t q[3] = {0}; for (uint32_t j = 0; j < 3; j++) if (vvd_u64(&d, (int64_t)vvd_at(&d, (uint64_t)sh, j), &q[j]) || q[j] > 3) rc = -1; t->form = (int)q[0]; t->outer = (int)q[1]; t->inner = (int)q[2]; }
@@ -206,9 +208,10 @@ static int vvd_state_read(const char *path, Vdb *d, VvdState *s, char *err, size
             VvdTab *t = vvd_tab_add(s);
             t->db = v9_strdup(db); t->name = vj_dup(&e, ov_get(&e, o, "name")); t->uid = vj_dup(&e, ov_get(&e, o, "id"));
             t->rules = vvd_json_dup(&e, ov_get(&e, o, "rules")); t->storage = vvd_json_dup(&e, ov_get(&e, o, "storage"));
+            { const int64_t f = ov_get(&e, o, "columns"); if (f >= 0 && e.node[f].t == WJ_ARR && e.node[f].n) t->fields = vvd_json_dup(&e, f); }
             t->form = vvd_word(&e, ov_get(&e, o, "form"), forms, 3); t->outer = vvd_word(&e, ov_get(&e, o, "outer"), outers, 3); t->inner = vvd_word(&e, ov_get(&e, o, "inner"), inners, 4);
             if (!t->name) { rc = VVD_BAD("%s: a table without a name", path); break; }
-            if (ov_int(&e, o, "partitions")) {
+            if (ov_int(&e, o, "partitions") || ov_is(&e, ov_get(&e, ov_get(&e, o, "storage"), "layout"), "partitioned")) {      /* also one that has no partition yet, or none any more */
                 t->parts = 1; t->rows = 0;
                 vvd_cols_json(&e, ov_get(&e, o, "columns"), t);
                 char *name = v9_strdup(t->name);                      /* t moves when tables are added */
@@ -1289,6 +1292,7 @@ static int vvd_make(const VvdChain *a, const VvdChain *b, const char *path, cons
         t->db = v9_strdup(y->db); t->name = v9_strdup(y->name);
         if (y->uid) t->uid = v9_strdup(y->uid);
         if (y->rules) t->rules = v9_strdup(y->rules);
+        if (y->fields) t->fields = v9_strdup(y->fields);
         if (y->storage) t->storage = v9_strdup(y->storage);
         t->form = y->form; t->outer = y->outer; t->inner = y->inner; t->parts = y->parts; t->rows = y->rows;
         if (x) {
@@ -1464,8 +1468,9 @@ static int vvd_shell(Vdb *d, const VvdTab *t, const char *name, const VvdSrc *x,
     int hex = t->uid && strlen(t->uid) == 32;
     for (int k = 0; hex && k < 16; k++) { unsigned b; if (sscanf(t->uid + 2 * k, "%2x", &b) != 1) hex = 0; else id[k] = (uint8_t)b; }
     if (hex) vr_give_id = id;
+    if (!y.ncols) vr_give_cols = t->fields;
     if (!rc) rc = vdb_create(d, &y, err, errlen);
-    vr_give_id = NULL;
+    vr_give_id = NULL; vr_give_cols = NULL;
     in_free(&first); free(rules);
     return rc;
 }
@@ -1531,7 +1536,9 @@ static int vvd_flatten_as(int kind, const VvdState *st, VvdOpen open, void *ctx,
         if (t->parts && !late[k]) {                                   /* no partition had rows */
             VdbTable y = {.name = t->name, .storage = t->storage};
             y.block.form = t->form ? t->form : VDB_SQL; y.block.outer = t->outer ? t->outer : VDB_TABLE; y.block.inner = t->inner ? t->inner : VDB_BOTH; y.block.body = t->rules; y.block.len = t->rules ? strlen(t->rules) : 0;
+            vr_give_cols = t->fields;
             if (!(rc = vdb_use(d, t->db, err, errlen))) rc = vdb_create(d, &y, err, errlen);
+            vr_give_cols = NULL;
         } else if (late[k] & 1) {
             VdbBlock y = {.form = t->form, .outer = t->outer, .inner = t->inner, .body = t->rules, .len = strlen(t->rules)};
             if (!(rc = vdb_use(d, t->db, err, errlen))) rc = vdb_alter(d, t->name, &y, 0, err, errlen);

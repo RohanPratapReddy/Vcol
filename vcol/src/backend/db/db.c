@@ -706,6 +706,7 @@ static void vr_touch(VReg *r, VrDb *d, VrTab *t) {
 }
 static __thread const uint8_t *vr_file_id;                             /* the next new file gets this id: that of the .qvcol which came without its .vcol */
 static __thread const uint8_t *vr_give_id;                            /* the next new table gets this id, not a random one: a copy of a table of another version (utils/versioning) */
+static __thread const char *vr_give_cols;                             /* the columns of the next table that is made without any, as vu_schema_json writes them: utils/versioning/diff.c */
 static VrTab *vr_new_tab(VReg *r, VrDb *d, const char *name) {
     uint32_t in_last = 0;
     for (uint32_t k = 0; k < d->nt; k++) in_last += d->t[k].page + 1 == d->npg;
@@ -4362,6 +4363,7 @@ static int vdb_create_go(Vdb *d, const VdbTable *t, char *err, size_t errlen) {
         VRules *r; VPart p = {0};
         x->touched = 1;
         vt_schema_in(t->cols, t->ncols, &c);
+        if (!t->ncols && vr_give_cols) { vu_schema_free(&c); rc = vu_schema_parse((const uint8_t *)vr_give_cols, strlen(vr_give_cols), &c, err, errlen); }
         vu_schema_json(&c, &s);
         vj_set_text((const uint8_t *)"{}", 2, "name", t->name, &j);
         if (c.n) { vj_set(j.p, j.n, "columns", (const char *)s.p, s.n, &a); free(j.p); j = a; memset(&a, 0, sizeof a); }

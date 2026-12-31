@@ -478,7 +478,7 @@ static VvdTab *vvm_add(VvmPlan *p, const VvdTab *t, int from, uint32_t k) {     
     p->from = (VvmFrom *)conv_xrealloc(p->from, (size_t)p->st.n * sizeof *p->from);
     p->from[p->st.n - 1] = (VvmFrom){t->rows && !t->parts ? from : 0, k, NULL};
     o->db = v9_strdup(t->db); o->name = v9_strdup(t->name);
-    vvm_set(&o->uid, t->uid); vvm_set(&o->rules, t->rules); vvm_set(&o->storage, t->storage);
+    vvm_set(&o->uid, t->uid); vvm_set(&o->rules, t->rules); vvm_set(&o->storage, t->storage); vvm_set(&o->fields, t->fields);
     o->form = t->form; o->outer = t->outer; o->inner = t->inner; o->parts = t->parts; o->rows = t->rows;
     for (uint32_t c = 0; c < t->ncol; c++) vvd_col_add(o, (const uint8_t *)t->col[c].name, (uint32_t)strlen(t->col[c].name), t->col[c].dtype, c);
     return o;

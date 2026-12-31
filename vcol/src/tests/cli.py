@@ -1404,6 +1404,46 @@ def parted_versions(v):
     names = [x.split("\t")[0] for x in v("archive", "e4.vcol", "list").splitlines()[1:]]
     assert sorted(names) == ["a.log", "m.log", "two", "two/b.log"], names
     assert v("archive", "e4.vcol", "cat", "m.log") == "four\n"
+    for n, want in ((1, ["a.log"]), (2, ["a.log", "two", "two/b.log"]), (3, ["a.log", "two", "two/b.log", "two/c.log"]), ("dev~1", ["a.log", "two", "two/b.log"])):
+        assert sorted(x.split("\t")[0] for x in v("archive", "b.vcol@%s" % n, "list").splitlines()[1:]) == want, n      # looked at without taking it out
+    assert v("archive", "b.vcol@2", "cat", "two/b.log") == "two\n"
+    v("archive", "b.vcol@2", "put", "one/m.log", code=4)
+    v("archive", "b.vcol@dev", "put", "one/m.log")
+    assert "m.log" in v("archive", "b.vcol@dev", "list")                         # the working file of the branch, as before
+    # emptied, and never filled: a partitioned table without a partition
+    v("archive", "b.vcol", "rm", "a.log", "m.log", "two", "-y")
+    v("archive", "b.vcol", "clean")
+    v("ver", "b.vcol", "commit", "main", "-m", "empty")
+    v("ver", "b.vcol", "export", "@5", "e5.vcol")
+    v("archive", "e5.vcol", "put", "one/m.log")
+    assert v("archive", "e5.vcol", "cat", "m.log") == "four\n"
+    # a file system: each version as it was then
+    v("fs", "s.vcol", "make")
+    v("ver", "s.vcol", "init")
+    texts = [None, "one\n", "one\n" * 9000, "three\n"]
+    for n in (2, 3, 4):
+        v.write("x.txt", texts[n - 1])
+        v("fs", "s.vcol", "put", "x.txt", "/x.txt")
+        v("ver", "s.vcol", "commit", "-m", "x")
+    v("fs", "s.vcol", "rm", "/x.txt", "-y")
+    v("fs", "s.vcol", "clean")
+    v("ver", "s.vcol", "commit", "-m", "x")
+    for n in (1, 2, 3, 4, 5):
+        v("ver", "s.vcol", "export", "@%d" % n, "s%d.vcol" % n)
+        v("fs", "s%d.vcol" % n, "check")
+        if n in (2, 3, 4):
+            assert v("fs", "s%d.vcol" % n, "cat", "/x.txt") == texts[n - 1] == v("fs", "s.vcol@%d" % n, "cat", "/x.txt"), n
+        else:
+            v("fs", "s%d.vcol" % n, "put", "x.txt", "/new.txt")
+            assert v("fs", "s%d.vcol" % n, "cat", "/new.txt") == texts[3], n
+    # bytes in data files beside it would be missing in every version: refused, and said
+    v("fs", "s.vcol", "data-files", "16M")
+    with open(v.path("big"), "wb") as f:
+        f.write(os.urandom(40 << 20))
+    v("fs", "s.vcol", "put", "big", "/big")
+    assert os.path.isdir(v.path("s.vcol.data"))
+    v("ver", "s.vcol", "commit", "-m", "x", code=3)
+    assert "s.vcol.data" in v.err, v.err
     v("init", "d.vcol")
     v("sql", "d.vcol", "CREATE TABLE t (id int, day int, note text) PARTITION BY RANGE (day) STEP 40")
     note = lambda k: hashlib.sha256(b"%d" % k).hexdigest()
@@ -1418,6 +1458,20 @@ def parted_versions(v):
     assert open(v.path("d.versions/3.vcol"), "rb").read(256)[51] & 8
     ask = "SELECT count(*), sum(id), max(note) FROM t"
     assert v("sql", "f.vcol", ask, "--tsv").split()[-3:] == ["5002", str(sum(range(5002))), max(map(note, range(5002)))], v("sql", "f.vcol", ask, "--tsv")
+    # tables without a row keep their columns and types
+    v("init", "n.vcol")
+    v("sql", "n.vcol", "CREATE TABLE e (id int PRIMARY KEY, d date NOT NULL, x numeric(12,2), t text[]); CREATE TABLE p (id int, day int, note text) PARTITION BY RANGE (day) STEP 40; "
+      "CREATE TABLE full_ (a text, b timestamp); INSERT INTO p VALUES (1, 2, 'x'); INSERT INTO full_ SELECT md5(g::text), '2026-01-02' FROM generate_series(1, 30000) AS s(g)")
+    v("ver", "n.vcol", "init")
+    v("sql", "n.vcol", "DELETE FROM p; INSERT INTO full_ VALUES ('1', '2026-01-03')")
+    v("ver", "n.vcol", "commit", "-m", "x")
+    ask = "SELECT table_name, column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema = 'main' ORDER BY 1, 2"
+    want = v("sql", "n.vcol", ask, "--tsv")
+    for n in (1, 2):
+        v("ver", "n.vcol", "export", "@%d" % n, "n%d.vcol" % n)
+        assert v("sql", "n%d.vcol" % n, ask, "--tsv") == want, (n, v("sql", "n%d.vcol" % n, ask, "--tsv"), want)
+        v("sql", "n%d.vcol" % n, "INSERT INTO e VALUES (1, '2026-01-01', 1.5, ARRAY['a']); INSERT INTO p VALUES (3, 90, 'y')")
+    assert len(want.splitlines()) > 8 and open(v.path("n.versions/2.vcol"), "rb").read(256)[51] & 8
     v("verify", "f.vcol")
 
 

@@ -3,7 +3,7 @@
  * `vcol ver` IS the command line of the versions, ../utils/versioning/cli.c, which is also a program of its own (vcol-ver).
  *
  * A NAME WITH @ (c_ver_names, before a command runs): when no file is called so, and the part before the @ has versions,
- *   the file a command changes       stands for the working file of that branch. Only branches can be changed
+ *   the file a command changes       stands for the working file of that branch. Only branches can be changed. vcol archive that only reads: the same, or that version
  *   a file that is read              is that version. cat, head, grep .. open one table and read it through its diffs; nothing is unpacked. A command that needs a whole file (sql, doc,
  *                                    key, verify ..) gets the file of a complete version, and of a diff one that is laid together beside it and goes away when the command ends */
 #define VCOL_VER_INSIDE
@@ -42,6 +42,12 @@ static void c_ver_done(void) {
         memset(c, 0, sizeof *c);
     }
 }
+static int c_archive(CArgs *a);                                       /* archive.c */
+static int c_archive_writes(const CArgs *a) {
+    static const char *const w[] = {"pack", "put", "rm", "mv", "clean"};
+    for (size_t k = 0; a->n > 1 && k < sizeof w / sizeof *w; k++) if (!strcmp(a->pos[1], w[k])) return 1;
+    return a->n == 2 && !strcmp(a->pos[1], "repack");                  /* into itself */
+}
 static int c_ver_names(const CArgs *a) {
     const char *cmd = a->cmd->name;
     if (a->cmd->run == c_ver || !strcmp(cmd, "users")) return CX_OK;      /* users: an @ belongs to an e-mail address there */
@@ -58,12 +64,14 @@ static int c_ver_names(const CArgs *a) {
         c.name = c_dup(a->pos[k], strlen(a->pos[k])); c.file = file; c.version = c_dup(version, strlen(version));
         const size_t l = strlen(c.version);
         int reads = c_has(a, "read-only") || c_has(a, "dry-run");
+        const int looks = !k && a->cmd->run == c_archive && !c_archive_writes(a);      /* it only reads: a branch is its working file here too, anything else is that version */
         if ((((a->cmd->flags & CF_CHANGES) && !k) || perms) && !reads) {           /* a branch: its working file */
             Vvr *v = NULL;
             char *b = c_dup(c.version, l >= 5 && !strcmp(c.version + l - 5, ":work") ? l - 5 : l);
             int r = vvr_open(file, &v, err, sizeof err);
             if (!r) r = vvr_work(v, b, &c.path, err, sizeof err);
             vvr_close(v); free(b);
+            if (r == VU_E_NOTFOUND && looks) { free(c.path); c.path = NULL; r = 0; }
             if (r) {
                 const int rc = r == VU_E_NOTFOUND ? c_say(r, "%s: %s. Only branches can be changed: vcol ver %s branch NAME --from VERSION makes one", c.name, err, file) : c_say(r, "%s", err);
                 free(c.name); free(c.file); free(c.version);
