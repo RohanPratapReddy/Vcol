@@ -143,3 +143,35 @@ static int vfs_beside(const char *path) {
     (void)vfs_close(v, e, sizeof e);
     return is;
 }
+/* What lies beside a file system goes along with it. what 0: is there room for it under the new name? 1: copy it, 2: it gets the new name, 3: it goes away again. A copy: the main file first, then this. A blob that the main
+ * file names is in its data file before, and stays there until one vfs_clean after nobody names it; vfs_along_whole looks whether two of them came in between */
+static int fsd_number(const char *s) { size_t n = 0; while (s[n] >= '0' && s[n] <= '9') n++; return n && n < 20 && s[0] != '0' && !strcmp(s + n, ".vcol"); }
+static int fsd_rename(const char *a, const char *b) {                  /* a folder */
+#ifdef _WIN32
+    if (MoveFileExA(a, b, MOVEFILE_WRITE_THROUGH)) return 0;
+    errno = GetLastError() == ERROR_NOT_SAME_DEVICE ? EXDEV : EACCES; return -1;
+#else
+    return rename(a, b);
+#endif
+}
+static int vfs_along(const char *from, const char *to, int what, char *err, size_t errlen) {
+    char *a = vu_join(from, ".data"), *b = vu_join(to, ".data"), **name = NULL; V9Stat st, at; int rc = VU_OK, made = 0, some = 0;
+    const int64_t n = v9_stat(what == 3 ? b : a, &st) || !V9_ISDIR(st.st_mode) ? 0 : sys_names(what == 3 ? b : a, &name);
+    if (n < 0) rc = VU_SYS(a);
+    for (int64_t k = 0; k < n; k++) some |= fsd_number(name[k]);
+    if (some && what < 3 && !v9_stat(b, &at)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already, and what lies beside %s has to go there", b, from);
+    else if (some && sys_is_link(what == 3 ? b : a) == 1) rc = vu_fail(err, errlen, VU_E_PERM, "%s is a link: the data files have to lie beside the file", what == 3 ? b : a);
+    else if (some && what == 2) { if (fsd_rename(a, b)) rc = VU_SYS(b); }
+    else if (some && what == 1) {
+        if (sys_mkdir(b, 0700)) rc = VU_SYS(b); else made = 1;
+        for (int64_t k = 0; k < n && !rc; k++) if (fsd_number(name[k])) { char *p = vu_path(a, name[k]), *q = vu_path(b, name[k]); rc = vdb_backup_go(p, q, 0, err, errlen); free(p); free(q); }
+        if (!rc) { v9_fsync_dir(b); char *d = vu_dir_of(b); v9_fsync_dir(*d ? d : "."); free(d); }
+    }
+    if ((rc && made) || (some && what == 3)) {                        /* only names that this wrote */
+        for (int64_t k = 0; k < n; k++) if (fsd_number(name[k])) { char *q = vu_path(b, name[k]); v9_unlink(q); tmp_beside(q); free(q); }
+        (void)cv_rmdir(b);
+    }
+    for (int64_t k = 0; k < n; k++) free(name[k]);
+    if (n >= 0) free(name);
+    free(a); free(b); return rc ? rc : what == 1 ? some : VU_OK;      /* 1: there was something to copy */
+}

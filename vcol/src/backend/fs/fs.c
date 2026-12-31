@@ -1460,6 +1460,34 @@ int vfs_check(Vfs *v, int bytes, VfsReport *out, char *err, size_t errlen) {
     return fsk_end(v, NULL, "fs.check", NULL, 0, rc, err, errlen);
 }
 
+/* after a copy: is every blob that the new main file lists in the file where it says? Only names are compared, no bytes */
+static int fsk_parts(Vdb *d, FsIds *out, char *err, size_t errlen) {
+    const char *table = fst_tab[FST_DATA].name; const size_t n = strlen(table); WJBuf o = {0}; WJDoc j; wj_init(&j);
+    int rc = vdb_use(d, FST_DB, err, errlen); if (!rc && (rc = vdb_parts(d, table, &o, err, errlen)) > 0) rc = VU_E_OTHER;
+    const int64_t x = rc ? -1 : wj_parse(&j, o.p, o.n); if (!rc && (x < 0 || j.node[x].t != WJ_ARR)) rc = vu_fail(err, errlen, VU_E_OTHER, "the list of the blobs cannot be read");
+    uint64_t at = (uint64_t)x + 1;
+    for (uint32_t k = 0; !rc && k < j.node[x].n; k++, at = wj_next(&j, at)) { char *s = vj_dup(&j, ov_get(&j, (int64_t)at, "name")); if (s && !strncmp(s, table, n) && s[n] == '#') fsk_ids_add(out, strtoull(s + n + 1, NULL, 10)); free(s); }
+    wj_free(&j); free(o.p); fsk_ids_sort(out); return rc;
+}
+static int vfs_along_whole(const char *path, char *err, size_t errlen) {
+    Vfs *v = NULL; VfsOpt o; char e[300]; FsRead r; FsIds id = {0}, file = {0}; memset(&o, 0, sizeof o); o.read_only = 1;
+    int rc = vfs_open(path, &o, &v, err, errlen); if (rc) return rc;
+    if (!(rc = fsk_admin(v, 0, err, errlen))) rc = fst_read_begin(v, FST_BLOBS, 1u << FST_BL_ID | 1u << FST_BL_FILE, &r, err, errlen);
+    if (!rc) {
+        while (r.s && (rc = fst_read_next(&r, err, errlen)) > 0) { rc = 0; for (uint64_t i = 0; i < r.got; i++) { fsk_ids_add(&id, fst_u(&r, FST_BL_ID, i)); fsk_ids_add(&file, fst_u(&r, FST_BL_FILE, i)); } }
+        if (!rc) fst_read_drop(&r);
+    }
+    for (uint64_t no = 0; !rc && no <= v->st.s[FSS_FILE]; no++) {
+        FsData *f = NULL; FsIds have = {0}; int some = 0;
+        for (uint64_t k = 0; k < file.n && !some; k++) some = file.p[k] == no;
+        if (!some) continue;
+        if (!no || !(rc = fsd_open(v, no, &f, err, errlen))) rc = fsk_parts(no ? f->d : v->d, &have, err, errlen);
+        for (uint64_t k = 0; k < id.n && !rc; k++) if (file.p[k] == no && !fsk_ids_has(&have, id.p[k])) rc = vu_fail(err, errlen, VU_E_CONFLICT, "%s: bytes that it names (blob %llu) are not beside it: they are missing in the original too, or it was cleaned twice while it was copied. Try again", path, VU_U(id.p[k]));
+        free(have.p);
+    }
+    free(id.p); free(file.p); rc = fsk_end(v, NULL, "fs.check", NULL, 0, rc, err, errlen); (void)vfs_close(v, e, sizeof e); return rc;
+}
+
 /* the tables of blobs in d that neither `alive` nor `later` names go. next: numbers from here on belong to somebody who came later */
 static int fsk_drop_data(Vdb *d, const FsIds *alive, const FsIds *later, uint64_t next, char *err, size_t errlen) {
     const char *table = fst_tab[FST_DATA].name;

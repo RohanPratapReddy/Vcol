@@ -463,7 +463,6 @@ static int vvr_path_go(Vvr *v, const char *name, char **path, int *temporary, ch
 
 /* ================================================================ init */
 
-static int vfs_beside(const char *path);                              /* fs/files.c */
 /* a version is one file: bytes that lie beside a file system would be missing in it, and nobody would see it before they are needed */
 static int vvr_whole(const char *path, char *err, size_t errlen) {
     return vfs_beside(path) ? vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a file system with data files beside it (%s.data) cannot have versions as files yet: they would not hold what lies there. It keeps versions of its files itself: vcol fs FILE keep N", path, path) : VU_OK;

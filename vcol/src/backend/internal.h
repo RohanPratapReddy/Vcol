@@ -42,6 +42,10 @@ static int vr_is(const char *path);                                   /* 1: a da
 static int vr_plain(const char *file);                                /* 1: a file that is no database and that vdb_open reads like one */
 static char *vd_stem(const char *path);                               /* shop.vcol -> shop: the name of the table of a file without a table list. free() */
 static uint64_t vu_stamp(const char *path);                          /* another number after every change of a file */
+static int vfs_along(const char *from, const char *to, int what, char *err, size_t errlen);      /* fs/files.c: data files beside a file system */
+static int vfs_beside(const char *path);
+static int fsd_number(const char *name);
+static int vfs_along_whole(const char *path, char *err, size_t errlen);
 static int vu_copy_as(const char *src, const char *dst, int mode, int held, char *err, size_t errlen);      /* utils/utils.c: the file alone, without what belongs to it. held: the caller has its lock */
 static int vt_there(const char *path);                                /* 1: the table has rows, 0: none, -1: no such table or file (errno) */
 static int vt_declared(const char *path, VuSchema *out, char *err, size_t errlen);      /* the columns of a table without rows, as they were declared; none: n = 0 */

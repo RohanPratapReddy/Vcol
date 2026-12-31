@@ -164,7 +164,7 @@ static int mv_go(const char *path, const char *to, char *err, size_t errlen) {
             ready = !vt_tx->r->salt;
             if (!ready) { vd_leave(d, &l, VU_E_OTHER, e, sizeof e); if (k == 20) rc = vu_fail(err, errlen, VU_E_BUSY, "%s: others are writing it", path); }
         }
-        if (!rc) rc = mv_held(path, to, err, errlen);
+        if (!rc && !(rc = vfs_along(path, to, 0, err, errlen)) && !(rc = vfs_along(path, to, 2, err, errlen)) && (rc = mv_held(path, to, err, errlen))) (void)vfs_along(to, path, 2, NULL, 0);      /* what lies beside a file system */
         if (ready) vd_leave(d, &l, VU_E_OTHER, e, sizeof e);         /* nothing was changed in it */
         vdb_close(d, e, sizeof e);
     } else {

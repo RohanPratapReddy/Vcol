@@ -138,7 +138,7 @@ static int pk_mount(const char *path, char **folder, char **one, char *err, size
     st.st_mode = _S_IFDIR | _S_IREAD;
 #endif
     io.st = &st; const char *only = NULL, *set = NULL; int many = 0, sets = 0; VcfState *s = NULL; uint8_t *b = NULL; char no[300];
-    for (uint32_t k = 0; k < p->n; k++) if (p->e[k].kind == PK_DATA && !strstr(p->e[k].name, ".versions/")) { only = p->e[k].name; many++; }
+    for (uint32_t k = 0; k < p->n; k++) if (p->e[k].kind == PK_DATA && !strstr(p->e[k].name, ".versions/") && !strstr(p->e[k].name, ".vcol.data/")) { only = p->e[k].name; many++; }
     const PkEnt *c = pk_find(p, VCF_NAME); if (c && (s = pk_conf(p, c, &b, no, sizeof no))) for (uint32_t k = 0; k < s->n; k++) if (s->e[k].kind == VCF_PLK) { set = s->e[k].name; sets++; }
     __atomic_add_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
     if (vfi_mount(path, &io, folder)) { rc = VU_SYS(path); pk_let(p); }
@@ -223,6 +223,11 @@ static int pk_data(PkPack *k, PkOwns *o, const char *path, const char *in, int b
             free(deeper);
         }
         free(stem); free(vd); free(vp); free(vin);
+        char *bd = lock_path(base, ".data"), *bp = lock_path(dir, bd), *bin = lock_path(in, bd), *deep = lock_path(bin, "/"), **no = NULL;      /* data files of a file system, behind it: what it names is in them */
+        const int64_t m = !rc && !v9_stat(bp, &st) && V9_ISDIR(st.st_mode) ? sys_names(bp, &no) : 0; if (m < 0) rc = VU_SYS(bp);
+        for (int64_t z = 0; z < m; z++) { char *q = vu_path(bp, no[z]); if (!rc && fsd_number(no[z])) rc = pk_data(k, o, q, deep, 0); free(q); free(no[z]); }
+        if (m >= 0) free(no);
+        free(bd); free(bp); free(bin); free(deep);
     }
     free(dir); return rc;
 }
@@ -237,7 +242,7 @@ static int pk_folder(PkPack *k, const char *dir, const char *in, int deep, int *
     for (int64_t z = 0; z < n; z++) {
         char *q = vu_path(dir, name[z]), *rel = lock_path(in, name[z]); V9Stat st; const size_t w = strlen(name[z]); uint8_t h[HDR_READ];
         if (!rc && !vos_is_temp(name[z]) && !v9_stat(q, &st)) {      /* files of a writer hold what is not committed yet */
-            if (V9_ISDIR(st.st_mode)) { if (!(w > 9 && !strcmp(name[z] + w - 9, ".versions")) && strcmp(name[z], ".") && strcmp(name[z], "..")) { char *deeper = lock_path(rel, "/"); rc = pk_folder(k, q, deeper, deep + 1, some); free(deeper); } }
+            if (V9_ISDIR(st.st_mode)) { if (!(w > 9 && !strcmp(name[z] + w - 9, ".versions")) && !(w > 10 && !strcmp(name[z] + w - 10, ".vcol.data")) && strcmp(name[z], ".") && strcmp(name[z], "..")) { char *deeper = lock_path(rel, "/"); rc = pk_folder(k, q, deeper, deep + 1, some); free(deeper); } }
             else if (V9_ISREG(st.st_mode)) {
                 const int own = vcf_is(q), fd = own ? -1 : v9_open(q, (O_RDONLY | O_CLOEXEC) | O_BINARY), is = fd >= 0 && hdr_get(fd, h) == 1 && !vcol_hdr_history(h); if (fd >= 0) v9_close_fd(fd);
                 if (own) { if (k->history || vcf_kind(name[z], NULL) != VCF_HIST) pk_own(&o, name[z], q); }
@@ -436,7 +441,7 @@ static int pk_unpack(Pkg *p, const char *to, const char *as, int stranger, int *
         ) { char *q = lock_path(base, "/"); free(base); base = q; nb++; }
     if (as) {                                                         /* the only file of data gets another name, and everything beside it */
         const size_t z = strlen(as); if (z > 5 && !strcmp(as + z - 5, ".vcol")) as = own = vu_dup(as, z - 5);
-        int many = 0; for (uint32_t k = 0; k < p->n; k++) if (p->e[k].kind == PK_DATA && !strstr(p->e[k].name, ".versions/")) { stem = p->e[k].name; many++; }
+        int many = 0; for (uint32_t k = 0; k < p->n; k++) if (p->e[k].kind == PK_DATA && !strstr(p->e[k].name, ".versions/") && !strstr(p->e[k].name, ".vcol.data/")) { stem = p->e[k].name; many++; }
         if (many != 1 || strchr(stem, '/') || strpbrk(as, "/\\:") || !*as || *as == '.') rc = vu_fail(err, errlen, VU_E_ARG, "'as' is the new name of a package with one file");
     }
     const char *plain = stem ? stem : ""; const size_t ns = strlen(plain) > 5 && !strcmp(plain + strlen(plain) - 5, ".vcol") ? strlen(plain) - 5 : strlen(plain); char *work = NULL;

@@ -845,6 +845,7 @@ static int qv_copy(const char *from, const char *to, int what, char *err, size_t
 static void asv_along(const char *from, const char *to, int gone);    /* utils/autosave: when it is saved */
 int vu_copy(const char *src, const char *dst, int mode, char *err, size_t errlen) {
     VU_ERR; int rc = dv_copy(src, dst, 0, err, errlen);
+    if (!rc && vr_is(src) > 0 && vfs_beside(src)) return mode == VU_CREATE ? vdb_backup(src, dst, err, errlen) : vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a file system with data files beside it is copied under a new name only", src);
     if (!rc && !(rc = vu_copy_as(src, dst, mode, 0, err, errlen)) && !(rc = dv_copy(src, dst, 1, err, errlen))) asv_along(src, dst, 0);
     return rc;
 }

@@ -5878,14 +5878,18 @@ static int vdb_vacuum_go(Vdb *d, const char *into, char *err, size_t errlen) {
     }
     if (into) {
         if (may_go(d->file, VCOL_MAY_READ, err, errlen)) return VU_E_PERM;
-        int rfd = vt_readers(d->file);
+        if ((rc = vfs_along(d->file, into, 0, err, errlen))) return rc;
+        int rfd = vt_readers(d->file), beside = 0;
         VReg *r = vd_look(d, err, errlen);
         rc = r ? vu_stage_open(into, &g, err, errlen) : vu_classify(0, err);
         if (!rc) {
             if (v9_random_bytes(r->id, 16)) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
             r->other = 1;
             if (!rc) rc = vr_build(r, NULL, g.tmp, err, errlen);
+            if (!rc && (beside = vfs_along(d->file, into, 1, err, errlen)) < 0) { rc = beside; beside = 0; }
             if (rc) vu_stage_abort(&g); else rc = vu_stage_commit(&g, VU_CREATE, NULL, err, errlen);
+            if (!rc && beside && (rc = vfs_along_whole(into, err, errlen))) v9_unlink(into);
+            if (rc && beside) (void)vfs_along(d->file, into, 3, NULL, 0);
         }
         vr_free(r);
         if (rfd >= 0) v9_close_fd(rfd);
@@ -5933,14 +5937,18 @@ static int vdb_backup_go(const char *path, const char *dst, int with, char *err,
     if (!path || !dst || vt_is(path) || vt_is(dst)) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
     if (may_go(path, VCOL_MAY_READ, err, errlen)) return VU_E_PERM;
     VuStage g;
-    if (with && (qv_copy(path, dst, 0, err, errlen) || dv_copy(path, dst, 0, err, errlen))) return VU_E_EXISTS;
+    if (with && (qv_copy(path, dst, 0, err, errlen) || dv_copy(path, dst, 0, err, errlen) || vfs_along(path, dst, 0, err, errlen))) return VU_E_EXISTS;
+    int beside = 0;
     int rfd = vt_readers(path);                                      /* nothing that this state names is overwritten meanwhile */
     VReg *r = vr_load(path, 0, err, errlen);
     int rc = r ? vu_stage_open(dst, &g, err, errlen) : vu_classify(0, err);
     if (!rc) {
         rc = vr_build(r, NULL, g.tmp, err, errlen);
         if (!rc) rc = cln_stage(g.tmp, err, errlen);                 /* deleted and replaced values do not leave with a backup, whatever others do with the file meanwhile */
+        if (!rc && with && (beside = vfs_along(path, dst, 1, err, errlen)) < 0) { rc = beside; beside = 0; }      /* before the copy has its name: under that name it is whole */
         if (rc) vu_stage_abort(&g); else rc = vu_stage_commit(&g, VU_CREATE, NULL, err, errlen);
+        if (!rc && beside && (rc = vfs_along_whole(dst, err, errlen))) v9_unlink(dst);
+        if (rc && beside) (void)vfs_along(path, dst, 3, NULL, 0);
         if (!rc && with && !(rc = qv_copy(path, dst, 1, err, errlen)) && !(rc = dv_copy(path, dst, 1, err, errlen))) asv_along(path, dst, 0);
     }
     vr_free(r);

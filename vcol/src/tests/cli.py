@@ -1512,6 +1512,83 @@ def search(v):
     assert head("f.vcol")[50] & 0x38 == 0x30
 
 
+def data_files(v):
+    """a file system whose bytes lie in files beside it: copies, packages and another name take them along, or say that they cannot"""
+    v("fs", "g.vcol", "make")
+    v("fs", "g.vcol", "data-files", "16M")
+    want = {}
+    for k in range(4):
+        want["/z%d" % k] = os.urandom(9 << 20)
+        with open(v.path("z"), "wb") as f:
+            f.write(want["/z%d" % k])
+        v("fs", "g.vcol", "put", "z", "/z%d" % k)
+    parts = sorted(os.listdir(v.path("g.vcol.data")))
+    assert "2.vcol" in parts, parts
+
+    def whole(file):
+        v("fs", file, "check")
+        for name, x in want.items():
+            assert v("fs", file, "cat", name, raw=True) == x, (file, name)
+    v("cp", "g.vcol", "cp.vcol")
+    v("backup", "g.vcol", "bk.vcol")
+    v("vacuum", "g.vcol", "vac.vcol")
+    for file in "cp.vcol", "bk.vcol", "vac.vcol":
+        whole(file)
+    v("backup", "g.vcol", "bk.vcol", code=8)
+    os.unlink(v.path("bk.vcol"))
+    v("backup", "g.vcol", "bk.vcol", code=8)                                 # its data files are still there: nothing is written over
+    assert not os.path.exists(v.path("bk.vcol")) and len(os.listdir(v.path("bk.vcol.data"))) >= 2
+    v("mv", "cp.vcol", "bk.vcol", code=8)
+    whole("cp.vcol")
+    v("mv", "cp.vcol", "other.vcol")
+    whole("other.vcol")
+    assert not os.path.exists(v.path("cp.vcol.data"))
+    v("pkg", "g.vcol", "-o", "one.pkg.vcol")
+    v("pkg", "unpack", "one.pkg.vcol", "out")
+    whole("out/g.vcol")
+    os.makedirs(v.path("all"))
+    v("cp", "g.vcol", "all/g.vcol")
+    v("pkg", "all", "-o", "all.pkg.vcol")
+    v("pkg", "unpack", "all.pkg.vcol", "out2")
+    whole("out2/g.vcol")
+    v("fs", "g.vcol", "put", "z", "/new")                                    # a copy is on its own
+    whole("vac.vcol")
+    v("fs", "vac.vcol", "put", "z", "/new")
+    whole("g.vcol")
+    # while others write, delete and clean
+    busy = threading.Event()
+    wrong = []
+
+    def others():
+        k = 0
+        while not busy.is_set():
+            for a in (("put", "z", "/t%d" % (k % 3)), ("rm", "/t%d" % ((k + 1) % 3), "-y", "-f"), ("clean",)):
+                r = subprocess.run([*WRAP, VCOL, "fs", "g.vcol", *a], cwd=v.dir, capture_output=True, text=True, timeout=600)
+                if r.returncode and "rm" not in a:
+                    wrong.append(r.stderr)
+            k += 1
+    t = threading.Thread(target=others)
+    t.start()
+    try:
+        made = 0
+        for k in range(6):
+            r = subprocess.run([*WRAP, VCOL, "backup", "g.vcol", "b%d.vcol" % k], cwd=v.dir, capture_output=True, text=True, timeout=600)
+            if r.returncode:                                                  # cleaned twice in between: said, and nothing stays
+                assert not os.path.exists(v.path("b%d.vcol" % k)) and not os.path.exists(v.path("b%d.vcol.data" % k)), r.stderr
+            else:
+                made += 1
+                whole("b%d.vcol" % k)
+    finally:
+        busy.set()
+        t.join()
+    assert made and not wrong, (made, wrong[:2])
+    print("   %d of 6 backups beside writers" % made)
+    # one of them is lost: no copy that looks whole
+    os.unlink(v.path("other.vcol.data/1.vcol"))
+    v("backup", "other.vcol", "lost.vcol", code=4)
+    assert not os.path.exists(v.path("lost.vcol")) and not os.path.exists(v.path("lost.vcol.data"))
+
+
 def version_bytes(v):
     """what changed inside of long values is kept byte by byte: removals, additions, updates; all versions come back exactly"""
     import random
@@ -1929,7 +2006,8 @@ def main():
     os.environ["VCOL_CONFIG_DIR"] = os.path.join(base, "conf")  # what is approved here is no business of this account
     os.mkdir(os.environ["VCOL_CONFIG_DIR"], 0o700)
     only = os.environ.get("ONLY", "").split()
-    tests = [t for t in (usage, look, change, database, queries, autosave, unfinished, history, pages, config, packages, nested, texts, alone, convert, spreadsheet, looks, packed, several, options, documents, machines, replicas, trees_graphs, safety, rescue, together, work, archive, branches, viewers, version_bytes, search, app_of, parted_versions, permissions, network, network_users, sealed, users, terminal) if not only or t.__name__ in only]
+    tests = [t for t in (usage, look, change, database, queries, autosave, unfinished, history, pages, config, packages, nested, texts, alone, convert, spreadsheet, looks, packed, several, options, documents, machines, replicas, trees_graphs, safety, rescue, together, work, archive, branches, viewers, version_bytes, search, app_of, parted_versions, data_files, permissions, network, network_users, sealed, users, terminal) if not only or t.__name__ in only]
+    assert not set(only) - {t.__name__ for t in tests}, "there is no test %s" % (set(only) - {t.__name__ for t in tests})
     bad = 0
 
     def one(t):
