@@ -82,6 +82,9 @@ static int lw_calls(const LwAsk *a) {
         SYS_request_key, SYS_name_to_handle_at, SYS_open_by_handle_at, SYS_fanotify_init, SYS_setuid, SYS_setgid, SYS_setreuid, SYS_setregid, SYS_setresuid, SYS_setresgid, SYS_setgroups, SYS_capset, SYS_personality,
         SYS_shmget, SYS_shmat, SYS_shmctl, SYS_msgget, SYS_msgsnd, SYS_msgrcv, SYS_msgctl, SYS_semget, SYS_semop, SYS_semctl, SYS_mq_open, SYS_mq_unlink, SYS_quotactl, SYS_swapon, SYS_swapoff, SYS_reboot, SYS_init_module,
         SYS_finit_module, SYS_delete_module, SYS_kexec_load, SYS_acct, SYS_syslog, 428, 429, 430, 431, 432, 433 /* the newer ways to mount */, 438 /* pidfd_getfd */, 440 /* process_madvise */, 442 /* mount_setattr */};
+    /* posix_spawn of glibc sets the effective number to the own one when it is asked to (make 4.3 does): that changes nothing, and is let through */
+    const uint32_t own[2][2] = {{SYS_setresuid, (uint32_t)getuid()}, {SYS_setresgid, (uint32_t)getgid()}};
+    for (int k = 0; k < 2; k++) { lw_if(&r, BPF_JEQ, own[k][0], 0, 8); lw_load(&r, LW_ARG(0)); lw_if(&r, BPF_JEQ, ~0u, 0, 4); lw_load(&r, LW_ARG(1)); lw_if(&r, BPF_JEQ, own[k][1], 0, 2); lw_load(&r, LW_ARG(2)); lw_if(&r, BPF_JEQ, ~0u, 1, 0); lw_say(&r, EPERM); lw_let(&r); }
     for (size_t k = 0; k < sizeof never / sizeof *never; k++) lw_not(&r, never[k], EPERM);
     static const int unknown[] = {424, 434 /* signals by handles of processes */, 425, 426, 427 /* io_uring: it would go around this list */, 435 /* clone3 has its wishes in memory */};
     for (size_t k = 0; k < sizeof unknown / sizeof *unknown; k++) lw_not(&r, unknown[k], ENOSYS);
@@ -159,19 +162,18 @@ static void lw_end(pid_t it) {                                        /* until n
         const struct timespec t = {0, turn < 50 ? 1000000 : 10000000}; nanosleep(&t, NULL);
     }
 }
-static uint64_t lw_mine(void) {                                       /* threads of this account now: RLIMIT_NPROC counts all of them */
-    uint64_t all = 0;
 #ifdef __linux__
-    DIR *d = opendir("/proc"); struct dirent *e; struct stat st; const uid_t me = getuid();
+static uint64_t lw_mine(void) {                                       /* threads of this account now: RLIMIT_NPROC counts all of them */
+    uint64_t all = 0; DIR *d = opendir("/proc"); struct dirent *e; struct stat st; const uid_t me = getuid();
     while (d && (e = readdir(d))) {
         if (e->d_name[0] < '1' || e->d_name[0] > '9' || fstatat(dirfd(d), e->d_name, &st, 0) || st.st_uid != me) continue;
         char at[64], b[1024]; long threads = 1; snprintf(at, sizeof at, "/proc/%.20s/stat", e->d_name); const int fd = open(at, O_RDONLY | O_CLOEXEC); if (fd < 0) continue;
         const ssize_t k = read(fd, b, sizeof b - 1); close(fd); if (k > 0) { b[k] = 0; const char *s = strrchr(b, ')'); if (s) (void)!sscanf(s + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %ld", &threads); } all += (uint64_t)(threads > 0 ? threads : 1);
     }
     if (d) closedir(d);
-#endif
     return all;
 }
+#endif
 static void lw_limit(int what, uint64_t most) { struct rlimit r; if (getrlimit(what, &r)) return; if (r.rlim_max == RLIM_INFINITY || r.rlim_max > most) r.rlim_max = (rlim_t)most; r.rlim_cur = r.rlim_max; setrlimit(what, &r); }
 extern char **environ;
 static int lw_become(const LwAsk *a) {                                /* C */

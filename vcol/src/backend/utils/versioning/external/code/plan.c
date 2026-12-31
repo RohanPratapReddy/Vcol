@@ -84,13 +84,14 @@ static int lgx_sha_file(const char *path, char out[65], char *err, size_t errlen
 typedef struct { int fd; uint64_t at; int bad; } LgxTar;
 static int lgx_tar(void *ctx, const uint8_t *p, size_t n) { LgxTar *t = (LgxTar *)ctx; if (t->at + n > LGX_BYTES_MOST || wall(t->fd, p, n, t->at)) { t->bad = 1; return 1; } t->at += n; return 0; }
 /* the archives of Rust have each part in a folder of its own, and a script that puts them together. Its list ("file:PATH", "dir:PATH") is enough for that, and nothing has to run */
+static char *lgx_next(char **at) { char *s = *at; while (*s == '\n') s++; if (!*s) return NULL; char *e = s + strcspn(s, "\n"); if (*e) *e++ = 0; *at = e; return s; }      /* the next line that is not empty */
 static int lgx_rust_parts(const char *top, char *err, size_t errlen) {
     char *f = vu_path(top, "components"), no[100]; uint8_t *p = NULL; uint64_t n = 0; const int is = vu_exists(f) == 1 && !vu_get_file(f, 1u << 16, &p, &n, no, sizeof no); free(f); if (!is) { free(p); return VU_OK; }
-    char *t = vu_dup(p, (size_t)n), *save = NULL; int rc = VU_OK; free(p);
-    for (char *part = strtok_r(t, "\n", &save); part && !rc; part = strtok_r(NULL, "\n", &save)) {
+    char *t = vu_dup(p, (size_t)n), *next = t; int rc = VU_OK; free(p);
+    for (char *part; !rc && (part = lgx_next(&next));) {
         if (!lgx_in(part)) continue;
-        char *d = vu_path(top, part), *m = vu_path(d, "manifest.in"), *u = NULL; uint8_t *q = NULL; uint64_t k = 0; if (vu_exists(m) == 1 && !vu_get_file(m, 64u << 20, &q, &k, no, sizeof no)) {
-            char *z = vu_dup(q, (size_t)k); for (char *line = strtok_r(z, "\n", &u); line && !rc; line = strtok_r(NULL, "\n", &u)) {
+        char *d = vu_path(top, part), *m = vu_path(d, "manifest.in"), *u; uint8_t *q = NULL; uint64_t k = 0; if (vu_exists(m) == 1 && !vu_get_file(m, 64u << 20, &q, &k, no, sizeof no)) {
+            char *z = vu_dup(q, (size_t)k); u = z; for (char *line; !rc && (line = lgx_next(&u));) {
                 const char *rel = !strncmp(line, "file:", 5) ? line + 5 : !strncmp(line, "dir:", 4) ? line + 4 : NULL; if (!rel || !lgx_in(rel)) continue;
                 char *from = vu_path(d, rel), *to = vu_path(top, rel); if (lgx_dirs(top, rel, 1, 0) || (vu_exists(from) == 1 && rename(from, to))) rc = VU_SYS(to); free(from); free(to);
             }

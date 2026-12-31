@@ -45,6 +45,7 @@ static const char *lgx_user_home(void) {
     const char *h = getenv("HOME"); return h && *h == '/' ? h : NULL;
 #endif
 }
+#ifndef _WIN32
 static int lgx_newer(const char *a, const char *b) {                  /* v26.15.1 behind v9.2: numbers as numbers */
     for (;;) { while (*a && (*a < '0' || *a > '9')) a++; while (*b && (*b < '0' || *b > '9')) b++; if (!*a || !*b) return *a != 0; char *x, *y; const unsigned long long p = strtoull(a, &x, 10), q = strtoull(b, &y, 10); if (p != q) return p > q; a = x; b = y; }
 }
@@ -54,6 +55,7 @@ static char *lgx_newest(const char *home, const char *in, const char *file) {   
     if (n >= 0) free(l);
     free(d); free(best); return o;
 }
+#endif
 /* rustup puts a switch in the place of rustc, which may fetch another version. What it leads to now is taken. NULL: it is no switch; "": one that leads nowhere. Nothing is started */
 static char *lgx_rustup(const char *path) {
     char *dir = vu_dup(path, strlen(path)); dir[lgx_base(path) - path] = 0; char *up = vu_path(dir, "rustup"), *real = mde_real(path), *o = NULL; free(dir); const int is = vu_exists(up) == 1 || (real && !strncmp(lgx_base(real), "rustup", 6)); free(up); free(real); if (!is) return NULL;
