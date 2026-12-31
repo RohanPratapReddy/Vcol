@@ -215,7 +215,7 @@ static int wu_read(PbIn r, WuAsk *q) {
 }
 /* which questions take long: they have a thread of their own, so that nobody who only looks waits for them */
 static int wu_long(PbIn r) {
-    static const char *const many = " check tidy test clean repack pack unpack join alike verify rebuild purge squash complete export import copy part out mend merge revert finish bring bring_table bring_files count proof take check_table cell_out cell_put database commit init below find ";
+    static const char *const many = " check tidy test clean repack pack unpack join alike verify rebuild purge squash complete export import copy part out mend merge revert finish bring bring_table bring_files count proof take check_table cell_out cell_put database commit init below find fetch hold let ";
     int yes = 0; while (pb_next(&r)) if (r.f == 4 && r.w == 2) { WJDoc d; wj_init(&d); const int64_t x = wj_parse(&d, r.s, r.v); char *w = x >= 0 && d.node[x].t == WJ_OBJ ? vj_dup(&d, ov_get(&d, x, "do")) : NULL; yes = w && wu_in(many, w); free(w); wj_free(&d); }
     return yes;
 }
@@ -229,7 +229,7 @@ static int wu_run(WapConn *c, const WapAsked *j, const volatile int *stop, int64
         size_t k = 0; while (k < sizeof does / sizeof *does && strcmp(does[k].of, q.of)) k++;
         V9Work w = {stop, wu_tell, &q}, *was = v9_work; v9_work = &w;
         rc = k < sizeof does / sizeof *does ? does[k].does(&q, out) : vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: this service knows no such use", q.of);
-        v9_work = was;
+        v9_work = was; whb_lend(&q, NULL);
     }
     if (!rc && q.bytes) {
         const uint64_t all = out->n; uint64_t at = 0; *value = (int64_t)all;

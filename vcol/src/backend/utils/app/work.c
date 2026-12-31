@@ -5,7 +5,7 @@
 
 #define WAP_PIECES 100000                                             /* files of one folder that comes in */
 #define WAP_MEM (4ull << 30)                                          /* for the answer of one query that is written to a file */
-typedef struct { WapLane *l; WapWork *w; uint64_t at; const char *phase; int hush; } WapTell;      /* hush: the engine counts something else right now */
+typedef struct { WapLane *l; WapWork *w; uint64_t at; const char *phase; int hush; const volatile int *stop; } WapTell;      /* stop: end it. hush: the engine counts something else right now */
 static int wap_far_work(WapLane *l, const WapJob *job, WapTell *t, WapTake *k, const char *what, const char *json, const char *rel, uint64_t folder, WJBuf *out, WJBuf *faults, char *err, size_t errlen);
 
 /* ---- the list of work */
@@ -213,7 +213,7 @@ static void wap_say(WapTell *t, uint64_t done, uint64_t total) {
 }
 static void wap_told(void *ctx, uint64_t done, uint64_t total) { WapTell *t = (WapTell *)ctx; if (done && !t->hush && sys_mono_ms() - t->at >= 100) wap_say(t, done, total); }
 static int wap_next(WapTell *t, const char *phase, uint64_t total, char *err, size_t errlen) {      /* the next part of the work begins, unless it was stopped */
-    if (v9_told(&t->l->stop)) return vu_fail(err, errlen, VU_E_OTHER, "stopped");
+    if (v9_told(t->stop)) return vu_fail(err, errlen, VU_E_OTHER, "stopped");
     t->phase = phase; wap_say(t, 0, total); return VU_OK;
 }
 
@@ -467,7 +467,7 @@ static int64_t wap_import(WapTell *t, WapTake *k, const WJDoc *j, int64_t top, c
             else {
                 VFaults *const had = vf_begin(d); rc = wap_put(d, table, b.in, b.n, &key, parts, &pick, &npick, &mem, err, errlen); vf_leave(d, had, (int)rc, err);
                 if (rc) { if (!vdb_faults(d, faults)) faults->n = 0; else wap_given(faults, base, pick, npick); }
-                else { base += n; if (v9_told(&t->l->stop)) rc = vu_fail(e, sizeof e, VU_E_OTHER, "stopped"); else if (sys_mono_ms() - t->at >= 100) wap_say(t, base, rows); }
+                else { base += n; if (v9_told(t->stop)) rc = vu_fail(e, sizeof e, VU_E_OTHER, "stopped"); else if (sys_mono_ms() - t->at >= 100) wap_say(t, base, rows); }
                 if (*e) snprintf(err, errlen, "%s", e);
             }
         }
@@ -618,7 +618,7 @@ static void wap_work(WapLane *l, const WapJob *job) {
         if (r.f == 2) { free(what); bad |= !(what = wap_text(&r)); } else if (r.f == 3) no = r.v; else if (r.f == 4) { free(json); bad |= !(json = wap_text(&r)); } else if (r.f == 5) folder = r.v; else if (r.f == 6) { free(rel); bad |= !(rel = wap_text(&r)); }
     }
     WJDoc j; wj_init(&j); const int64_t top = json ? wj_parse(&j, (const uint8_t *)json, strlen(json)) : -1;
-    WapTell t; memset(&t, 0, sizeof t); t.l = l; t.w = job->w; t.phase = "read"; V9Work w = {&l->stop, wap_told, &t};
+    WapTell t; memset(&t, 0, sizeof t); t.l = l; t.stop = &l->stop; t.w = job->w; t.phase = "read"; V9Work w = {&l->stop, wap_told, &t};
     pthread_mutex_lock(&l->f->mu); WapTake *k = wap_take_of(l->f, no); const int whole = k && !k->f && k->got == k->size && k->at == k->npiece; pthread_mutex_unlock(&l->f->mu);
     const Wap *a = l->f->a;
     if (bad || r.bad || !what || (json && (top < 0 || j.node[top].t != WJ_OBJ))) rc = vu_fail(err, sizeof err, VU_E_ARG, "a broken question");

@@ -776,7 +776,7 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
     if (kind == 15 || kind == 16) { rc = wap_oauth(c, o, id, (int)kind, pb_in(p, n), err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }
     if (kind != 5 && kind != 9 && (rc = wap_allowed(c, kind >= 17 && kind <= 19, err, sizeof err))) return wap_fail(c, o, id, rc, err);      /* closing and stopping are always right */
     if (kind >= 17 && kind <= 19) { rc = wap_users(c, o, id, (int)kind, pb_in(p, n), err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }
-    if ((kind >= 33 && kind <= 36) || kind == 38) { rc = wap_view(c, id, kind, p, n, err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }      /* view.c */
+    if (kind >= 33 && kind <= 38) { rc = wap_view(c, id, kind, p, n, err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }      /* view.c */
     PbIn in = pb_in(p, n); uint64_t no = 0, change = 0, one = 0;
     if (!c->l) wap_far_sweep(c);
     if (c->a->o->users && !c->now.manage && wap_is_far(c, kind, in)) { char e[] = "servers are only for who may manage the users: the keys to them belong to this account"; return wap_fail(c, o, id, VU_E_PERM, e); }

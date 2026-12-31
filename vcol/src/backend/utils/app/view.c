@@ -19,7 +19,7 @@ typedef struct WapAsked { struct WapAsked *next; uint64_t id; int off, save; uin
 typedef struct { WapConn *c; int link, on, quit, busy; volatile int stop; uint64_t now; pthread_t t; pthread_mutex_t mu; pthread_cond_t some; WapAsked *first, *last; uint32_t n; } WapSide;
 typedef struct { uint64_t no; uint32_t folder; char *rel, *place; int change, copied; VcolView *v; } WapView;
 typedef struct { char id[17], *rel, *path; uint64_t folder; } WapCopy;      /* folder, rel: the file it was made of */
-typedef struct WapViews { WapSide side[WAP_SIDES]; WapView v[WAP_VIEWS]; pthread_mutex_t cmu; WapCopy copy[WAP_COPIES]; struct WuState *state; } WapViews;      /* link: 0 viewers, 1 programs, 2 short and 3 long work of LibreOffice and ffmpeg */
+typedef struct WapViews { WapSide side[WAP_SIDES]; WapView v[WAP_VIEWS]; pthread_mutex_t cmu; WapCopy copy[WAP_COPIES]; struct WuState *state; struct WapTerm *term[8]; } WapViews;      /* link: 0 viewers, 1 programs, 2 short and 3 long work of LibreOffice and ffmpeg */
 typedef struct { uint64_t view, what, folder; char *rel, *place, *kind, *as, *password, *json, *copy; int change, make; } WapLooks;
 
 static void wap_wipe(char *s);
@@ -261,14 +261,18 @@ static int wap_side_saves(PbIn r) {                                   /* does th
     if (what == WAPV_ASK && p) { WJDoc d; wj_init(&d); const int64_t x = wj_parse(&d, p, n); yes = x >= 0 && d.node[x].t == WJ_OBJ && ov_is(&d, ov_get(&d, x, "do"), "save"); wj_free(&d); }
     return yes;
 }
-/* kind 33 to 35; the thread of the connection only hands them on */
-static int wap_view(WapConn *c, uint64_t id, uint32_t kind, const uint8_t *p, uint64_t n, char *err, size_t errlen) {
-    if (c->l) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "only files on the computer of this service are opened this way");
-    if (kind != 33 && kind != 36 && kind != 38 && !(kind == 35 && wapx_what(pb_in(p, n)) == WAPX_GIT) && c->a->o->users && !c->now.manage) return vu_fail(err, errlen, VU_E_PERM, "other programs run as the account of this service: only who may manage the users starts them");
+static void wap_views(WapConn *c) {                                   /* only the thread of the connection comes here */
     if (!c->views) {
         c->views = (WapViews *)edit_xcalloc(sizeof *c->views); pthread_mutex_init(&c->views->cmu, NULL); c->views->state = wu_state_new();
         for (int k = 0; k < WAP_SIDES; k++) { WapSide *s = &c->views->side[k]; s->c = c; s->link = k; pthread_mutex_init(&s->mu, NULL); pthread_cond_init(&s->some, NULL); }
     }
+}
+/* kind 33 to 35; the thread of the connection only hands them on */
+static int wap_view(WapConn *c, uint64_t id, uint32_t kind, const uint8_t *p, uint64_t n, char *err, size_t errlen) {
+    if (c->l) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "only files on the computer of this service are opened this way");
+    if (kind == 37) { if (c->a->o->users && !c->now.manage) return vu_fail(err, errlen, VU_E_PERM, "a terminal works as the account of this service: only who may manage the users opens one"); wap_views(c); return wtm_ask(c, c->views->term, id, pb_in(p, n), err, errlen); }
+    if (kind != 33 && kind != 36 && kind != 38 && !(kind == 35 && wapx_what(pb_in(p, n)) == WAPX_GIT) && c->a->o->users && !c->now.manage) return vu_fail(err, errlen, VU_E_PERM, "other programs run as the account of this service: only who may manage the users starts them");
+    wap_views(c);
     WapSide *s = &c->views->side[kind == 36 ? wu_long(pb_in(p, n)) ? 7 : 6 : kind == 38 ? 5 : kind == 35 ? wapx_side(pb_in(p, n)) : kind == 34]; const char *text = wap_text_of(c); int rc = VU_OK;
     WapAsked *j = (WapAsked *)edit_xcalloc(sizeof *j); j->id = id; j->n = n; j->p = (uint8_t *)edit_xmalloc((size_t)n + 1); if (n) memcpy(j->p, p, (size_t)n); j->text = text ? vu_dup(text, strlen(text)) : NULL; if (c->a->o->users) { j->user = c->user; j->manage = c->now.manage; j->name = vu_dup(c->now.name, strlen(c->now.name)); } j->save = kind == 34 || (kind == 33 && wap_side_saves(pb_in(p, n)));
     pthread_mutex_lock(&s->mu);
@@ -287,6 +291,7 @@ static int wap_view_busy(WapConn *c) {
 }
 static void wap_view_end(WapConn *c) {
     if (!c->views) return;
+    wtm_end(c->views->term);
     for (int k = 0; k < WAP_SIDES; k++) { WapSide *s = &c->views->side[k]; pthread_mutex_lock(&s->mu); s->quit = 1; __atomic_store_n(&s->stop, 1, __ATOMIC_RELEASE); pthread_cond_signal(&s->some); pthread_mutex_unlock(&s->mu); }
     for (int k = 0; k < WAP_SIDES; k++) { WapSide *s = &c->views->side[k]; if (s->on) pthread_join(s->t, NULL); pthread_cond_destroy(&s->some); pthread_mutex_destroy(&s->mu); }
     wap_copies_end(c->views); pthread_mutex_destroy(&c->views->cmu); wu_state_free(c->views->state); free(c->views); c->views = NULL;

@@ -640,8 +640,11 @@ static void beside_away(const char *path) {
     if (!v9_stat(w, &st) && vt_wal_idle(path) && beside_ours(w)) v9_unlink(w);
     free(w);
 }
+/* a lock that a thread lends to what it calls: whoever takes the writers' lock of that file there gets this one, and gives it back to here. -1: none */
+static __thread int lock_lend = -1, lock_lent;
 /* the writers' lock is given back; if nobody here has the file open, with all that lies beside it */
 static void lock_drop(int fd) {
+    if (fd >= 0 && fd == lock_lend && lock_lent) { lock_lent = 0; return; }
     const int e = errno; int stays = 0; char *path = lock_take(fd, &stays);
     if (path && !beside_open(path)) {
         beside_away(path);
@@ -691,6 +694,7 @@ static void beside_end(void) {
 /* the writers' lock -> LK_. most 0: as good as one try; whoever only takes away a lock file is gone within that. LK_SYS: errno. First come, first served */
 static int lock_writers(const char *path, uint32_t most, int *out) {
     char *lp = lock_path(path, ".lock"), *np = lock_path(path, ".lock.next");
+    if (lock_lend >= 0 && !lock_lent && same_file(lock_lend, lp)) { lock_lent = 1; *out = lock_lend; free(lp); free(np); return LK_OK; }
     const double end = mono_now() + (most ? most : 2) / 1000.0;
     Line l;
     int fd = -1, rc = line_join(np, 0, end, &l);

@@ -601,7 +601,7 @@ static int wap_trip_bytes(WapTrip *s, PbIn r, char *err, size_t errlen) {
 }
 /* the end of question id -> VU_OK, *value and out, or the Fail. cut: it was the connection. stop: 1: a stop goes there as well, and the end is waited for; 2: it is waited for in any case */
 static int64_t wap_trip_end(WapTrip *s, uint64_t id, int stop, uint64_t *value, WJBuf *out, WJBuf *faults, int *cut, char *err, size_t errlen) {
-    VsoMsg m; int told = 0; volatile int *const flag = &s->t->l->stop; *cut = 0;
+    VsoMsg m; int told = 0; const volatile int *const flag = s->t->stop; *cut = 0;
     for (;;) {
         if (v9_told(flag) && !told && stop < 2) {
             if (!stop) return vu_fail(err, errlen, VU_E_OTHER, "stopped");
@@ -689,16 +689,16 @@ static int wap_far_work(WapLane *l, const WapJob *job, WapTell *t, WapTake *k, c
     }
     if (!rc && stays && (!rel || !*rel)) rc = vu_fail(err, errlen, VU_E_ARG, "under which name?");
     while (!rc && !over) {
-        if (v9_told(&l->stop) && (!began || looks)) { rc = vu_fail(err, errlen, VU_E_OTHER, "stopped"); break; }
+        if (v9_told(t->stop) && (!began || looks)) { rc = vu_fail(err, errlen, VU_E_OTHER, "stopped"); break; }
         if (!s.l) {
             char e[600]; const int d = wap_trip_dial(&s, e, sizeof e);
             if (d) {
                 const uint64_t now = sys_mono_ms(); if (!since) since = now;
-                if (d != VU_E_IO || now - since > (began ? WAP_KEEP_MS : tries ? 120000 : 5000) || (began && v9_told(&l->stop))) {
+                if (d != VU_E_IO || now - since > (began ? WAP_KEEP_MS : tries ? 120000 : 5000) || (began && v9_told(t->stop))) {
                     if (began && !looks) rc = vu_fail(err, errlen, VU_E_IO, "The connection to %s broke. Whether it was done is not known: look there before you do it again", s.w.name); else rc = vu_fail(err, errlen, d, "%s", e);
                     break;
                 }
-                t->phase = "wait"; wap_say(t, 0, 0); for (int z = 0; z < 10 && (began || !v9_told(&l->stop)); z++) v9_sleep_ms(100);
+                t->phase = "wait"; wap_say(t, 0, 0); for (int z = 0; z < 10 && (began || !v9_told(t->stop)); z++) v9_sleep_ms(100);
                 continue;
             }
             since = 0;

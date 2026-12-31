@@ -38,6 +38,8 @@ static const char *c_alias(const char *s) { const char *m = c_mounted(s); return
 #include "../utils/cmd/addon.c"
 #include "users.c"
 #include "../utils/cmd/fs.c"
+static char c_program[4096];                                          /* where this program is */
+#include "tui.c"
 #include "app.c"
 #include "icon.c"
 
@@ -122,6 +124,8 @@ static const COpt co_paste[] = {O_TABLE, {0, "from", CO_TEXT, "FORMAT", "csv or 
     co_sum[] = {{'c', "check", CO_FLAG, NULL, "the files are lists that this command wrote: are the sums still right?"}, O_END}, co_rules[] = {O_TABLE, {'f', "file", CO_TEXT, "FILE", "the new rules, - is standard input"}, O_END},
     co_note[] = {O_TABLE, {'f', "file", CO_TEXT, "FILE", "the new note, - is standard input"}, {0, "remove", CO_FLAG, NULL, "take the note away"}, O_END},
     co_scope[] = {O_TABLE, O_COLS, O_WHERE, {0, "row", CO_TEXT, "0,5,10-19", "these rows; the first one is 0"}, {0, "drop", CO_FLAG, NULL, "forget the scope"}, O_END},
+    co_tui[] = {{0, "ask", CO_FLAG, NULL, "begin with 'ask first': changes are shown before they are done"}, {0, "look", CO_FLAG, NULL, "begin with 'look only': nothing can be changed"},
+        {0, "plain", CO_FLAG, NULL, "lines of text without frames, for screen readers and pipes"}, O_END},
     co_dataset[] = {{0, "at", CO_NUM, "STATE", "list: an older state"}, {0, "id", CO_TEXT, "NAME", "add: a delivery that counts only once"}, {0, "digest", CO_FLAG, NULL, "add: with the SHA-256 of the files"}, {0, "size", CO_NUM, "BYTES", "compact: up to this size, like 256M"},
         {0, "states", CO_NUM, "N", "vacuum: keep the newest N (1)"}, {0, "older", CO_NUM, "HOURS", "vacuum: only what was replaced that long ago (24)"}, {0, "dry-run", CO_FLAG, NULL, "vacuum: only say what would go"}, O_END},
     co_step[] = {O_TABLE, {'c', "columns", CO_TEXT, "COLUMN", "the column of machines, when there are several"}, {0, "row", CO_TEXT, "N", "its row (0)"}, {0, "event", CO_TEXT, "NAME", "this event came"}, {0, "value", CO_TEXT, "JSON", "this value came"}, {0, "waited", CO_TEXT, "TIME", "so long in this state: 90, 1500ms, 2h"},
@@ -281,6 +285,7 @@ static const CCmd c_cmds[] = {
         "copies and backups still have it. repack: no other program may have the file open.\n"
         "--untrusted: for list, find, grep, cat, unpack, info and test of an archive from somebody else. A process that can do nothing\n"
         "else unpacks it (Linux); names that lead out of the folder are refused as always.", co_archive, 1, ANY, CF_CHANGES, c_archive},
+    {"tui", "Look", "[FOLDER|FILE]", "all of this on the whole terminal, with keys and the mouse", "It needs the program vcol-tui beside vcol or in a folder of PATH. F1 or ? shows its keys.", co_tui, 0, 1, 0, c_tui},
     {"app", "Databases", "[FOLDER|FILE ...]", "the files of these folders in a browser on this computer",
         "It opens the browser and shows the address, which works once, for 30 seconds, and only here. The variable BROWSER names another program.\nNobody else on the network can reach it. It ends 30 seconds after the last\npage was closed (--idle N: N seconds).\n"
         "When there is a file of users (vcol users), it asks for the password of that file here, and everybody who opens the page has to sign in and can do only what their permissions allow.\n"
@@ -557,6 +562,7 @@ static void c_self(const char *said) {
 #else
     (void)said;
 #endif
+    snprintf(c_program, sizeof c_program, "%s", p);
     if (p[0]) vcol_box_program(p);
 }
 int main(int argc, char **argv) {

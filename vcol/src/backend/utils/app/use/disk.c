@@ -7,9 +7,11 @@
 #define WU_TAKE (4u << 20)                                            /* bytes of one step from or to the disk */
 typedef struct { uint64_t folder, user; char *rel; } WuAs;
 typedef struct WuState WuState;
-struct WuState { pthread_mutex_t mu; WuAs as[WU_ASMANY]; uint32_t next; char *sums_of; uint64_t sums_at, sums[5]; };      /* of one connection; its two threads share it */
+struct WuState { pthread_mutex_t mu; WuAs as[WU_ASMANY]; uint32_t next; char *sums_of; uint64_t sums_at, sums[5];
+    struct WhbKnown *known; uint32_t nknown; struct WhbHeld *held; uint64_t holds; };      /* places.c */
+static void whb_state_free(WuState *s); static void whb_lend(const WuAsk *q, const char *path);      /* of one connection; its two threads share it */
 static WuState *wu_state_new(void) { WuState *s = (WuState *)edit_xcalloc(sizeof *s); pthread_mutex_init(&s->mu, NULL); return s; }
-static void wu_state_free(WuState *s) { if (!s) return; for (int k = 0; k < WU_ASMANY; k++) free(s->as[k].rel); free(s->sums_of); pthread_mutex_destroy(&s->mu); free(s); }
+static void wu_state_free(WuState *s) { if (!s) return; for (int k = 0; k < WU_ASMANY; k++) free(s->as[k].rel); free(s->sums_of); whb_state_free(s); pthread_mutex_destroy(&s->mu); free(s); }
 static uint64_t wu_as(const WuAsk *q, int set, uint64_t user) {       /* set: 1 it becomes user, 0: who is it */
     WuState *s = q->state; uint64_t was = 0; int at = -1; pthread_mutex_lock(&s->mu);
     for (int k = 0; k < WU_ASMANY; k++) if (s->as[k].rel && s->as[k].folder == q->folder && !strcmp(s->as[k].rel, q->rel)) { at = k; was = s->as[k].user; }

@@ -319,6 +319,7 @@ static int wu_older(WuAsk *q, WJBuf *out) {
     char *path = NULL, *other = NULL, *db = NULL, *table = NULL; Vvr *v = NULL; const int lim = wu_is(q, "limits"), set = lim && (wu_has(q, "most_diffs") || wu_has(q, "most_percent")), read = wu_in(reads, q->what), change = wu_in(changes, q->what) || wu_in(mine, q->what) || set;
     if (!read && !change && !lim && !wu_in(own, q->what)) return wu_unknown(q);
     int rc = wu_own(q, wu_is(q, "purge") ? RG_ALL : change ? WU_CHANGE : RG_SELECT, WU_THERE, &path); if (rc) return rc;
+    if (wu_is(q, "commit")) whb_lend(q, path);
     const int now = wu_yes(q, "now"); db = wu_text(q, "database"); table = wu_text(q, "table"); uint64_t version = 0;
     if (wu_is(q, "init") && wu_kind(path, NULL) == WU_DATASET) { W5FileTables t; memset(&t, 0, sizeof t); if (!w5file_tables(path, &t, WU_ERR(q)) && t.named) rc = vu_fail(WU_ERR(q), VU_E_UNSUPPORTED, "a plain file whose tables have names of their own cannot keep versions yet: make a database of it first"); w5file_tables_free(&t); }
     if (rc) {}

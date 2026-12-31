@@ -702,7 +702,175 @@ def pages_of(d):                         # a smaller file with only what some pa
     assert not left, left
 
 
-TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows, doubts, pages_of)}
+def places(d):                           # what the hub asks: all files together
+    os.mkdir(os.path.join(d, "own"), 0o700)
+    s, p, at = begin(d, data=os.path.join(d, "own"))      # what the hub keeps does not go among the settings of whoever runs this
+    run = lambda *a: subprocess.run([VCOL, *a], check=True, capture_output=True, text=True).stdout
+    q = Use(p, "places", "")
+    ask = lambda path, do, **k: Use(p, "places", path)(do, **k)
+    assert q("files")["files"] == [] and q("kept") is None and q("checked") is None
+    q("keep", text=json.dumps({"settings": {"days": 7}}))
+    assert q("kept") == {"settings": {"days": 7}}
+    refused(q, "keep", text="[1]")
+    ex = q("example")
+    assert ex == {"folder": 0, "path": "example.vcol"} == q("example")
+    k = ask("example.vcol", "what")
+    assert (k["what"], k["tables"], k["rows"], k["pages"], k["versions"], k["changed"]) == ("database", 2, 484, 1, 0, None), k
+    os.makedirs(at("trip"))
+    for n in range(6): put(at("trip", "note %d.txt" % n), b"line one\nthe zebra %d is here\n" % n)
+    put(at("trip", "boat.bin"), os.urandom(400000))
+    put(at("in.csv"), b"a,b\n1,2\n")
+    run("archive", at("trip.vcol"), "pack", at("trip"))
+    run("ver", at("trip.vcol"), "init", "-m", "the first trip")
+    run("archive", at("trip.vcol"), "put", at("in.csv"), "in.csv")
+    os.makedirs(at("copy"))
+    shutil.copy(at("trip.vcol"), at("copy", "trip.vcol"))
+    shutil.copy(at("in.csv"), at("copy", "other.csv"))
+    f = Use(p, "fs", "office.vcol")
+    f("make", mode="mask16", first="anna", keep=0)
+    f("folder", path="/Contracts")
+    f("write", path="/Contracts/lease.txt", data=b"the zebra begins in May")
+    f("user_add", name="bob")
+    all_ = {x["path"]: x for x in q("files")["files"]}
+    assert set(all_) == {"example.vcol", "trip.vcol", "in.csv", "copy/trip.vcol", "copy/other.csv", "office.vcol"} | {"trip/note %d.txt" % n for n in range(6)} | {"trip/boat.bin"}, sorted(all_)
+    t = all_["trip.vcol"]
+    assert t["what"] == "archive" and t["files"] == 8 and t["versions"] == 1 and t["changed"] == {"files": 1} and t["older"] > 0, t
+    assert all_["office.vcol"]["what"] == "fs" and all_["office.vcol"]["files"] == 1 and all_["office.vcol"]["people"] == 2, all_["office.vcol"]
+    assert all_["in.csv"]["what"] == "import" and all_["trip/note 1.txt"]["what"] == "other"
+    a = ask("trip.vcol", "about")
+    assert a["file"] == t and a["newest"]["note"] == "the first trip" and a["checked"] is None and a["rights"][0]["may"] == "all" and {(c["path"], c["same"]) for c in a["copies"]} == {("copy/trip.vcol", True)}, a
+    a = ask("in.csv", "also")
+    assert {(c["path"], c["where"], c["same"]) for c in a} == {("trip.vcol", "in it: in.csv", True), ("copy/trip.vcol", "in it: in.csv", True), ("copy/other.csv", "copy", True)}, a
+    h = q("find", text="ZEBRA", most=100)
+    assert h["all"] == {"archive": 12, "explorer": 1} and len(h["hits"]) == 13 and {x["inside"] for x in h["hits"] if x["use"] == "explorer"} == {"/Contracts/lease.txt"}, h
+    assert {x.get("inside") for x in h["hits"] if x["at"]["path"] == "trip.vcol"} == {"note %d.txt" % n for n in range(6)}, h
+    h = q("find", text="lyon")
+    assert [(x["name"], x["table"], x["use"]) for x in h["hits"]] == [("shops", "shops", "database")] and "row 2" in h["hits"][0]["note"], h
+    names = lambda w: {(x["use"], x["name"]) for x in q("find", text=w, most=100)["hits"]}
+    assert ("dataset", "Overview") in names("overv") and ("explorer", "bob") in names("bob") and ("versions", "the first trip") in names("first trip") and ("database", "sales") in names("sales")
+    assert len(q("find", text="zebra", most=2)["hits"]) == 2
+    c = q("check")
+    lines = {x["what"]: x for x in c["lines"]}
+    assert c["files"] == 13 and c["damaged"] == [] and all(x["files"] == x["whole"] for x in c["lines"]) and lines["versions"]["files"] == 1 and lines["archive"]["files"] == 2 and lines["archive"]["open"] == {"files": 1}, c
+    assert q("checked", all=True) == c and q("checked") == {"time": c["time"], "files": 13, "damaged": 0} and ask("trip.vcol", "about")["checked"] == {"time": c["time"], "whole": True}
+    # damage: some bytes of a packed file are others. The copy has it whole, and mends it
+    b = bytearray(open(at("trip.vcol"), "rb").read())
+    raw = open(at("trip", "boat.bin"), "rb").read()
+    where = next((bytes(b).find(raw[k:k + 24]) for k in range(150000, 250000, 4999) if bytes(b).find(raw[k:k + 24]) >= 0), -1)
+    assert where > 0
+    b[where + 3] ^= 0xFF
+    put(at("trip.vcol"), bytes(b))
+    c = q("check")
+    x = [x for x in c["damaged"] if x["path"] == "trip.vcol" and x["copy"]]
+    assert len(x) == 1 and x[0]["copy"] == {"folder": 0, "path": "copy/trip.vcol", "where": "copy"} and "boat.bin" in x[0]["parts"], c["damaged"]
+    m = Use(p, "file", "trip.vcol")("mend", to="copy/trip.vcol", names=x[0]["parts"])
+    assert m == {"taken": len(x[0]["parts"]), "missing": []}, m
+    assert not [y for y in q("check")["damaged"] if y["what"] == "archive" and y["copy"]]
+    # room that nothing needs
+    run("sql", at("example.vcol"), "CREATE TABLE big (t TEXT)")
+    Use(p, "pages", "example.vcol")("table_new", table="much", columns=[{"name": "t", "type": "text"}], data=json.dumps([[os.urandom(200).hex()] for _ in range(1000)]).encode())
+    run("sql", at("example.vcol"), "DROP TABLE much")
+    was = os.path.getsize(at("example.vcol"))
+    got = q("tidy")["bytes"]
+    assert got >= was - os.path.getsize(at("example.vcol")) > 100000, (got, was)
+    # people
+    w = q("people")
+    who = {x["who"]: x for x in w["files"]}
+    assert sorted(w["people"]) == ["anna", "bob"] and who["anna"]["may"] == "all" and who["bob"]["may"] == "nothing" and who["anna"]["parts"] == [["Contracts", "read and write"]] and w["same"] == [], w
+    ask("office.vcol", "stop", who="bob", on=True)
+    assert [x.get("stopped") for x in q("people")["files"] if x["who"] == "bob"] == [True]
+    ask("office.vcol", "stop", who="bob", on=False)
+    assert not [x for x in q("people")["files"] if x.get("stopped")]
+    refused(Use(p, "places", "office.vcol"), "stop", who="nobody", on=True)
+    q("same", who="bob")
+    assert [x["who"] for x in q("people")["same"]] == ["bob"]
+    # where a table comes from
+    run("ver", at("example.vcol"), "init", "-m", "from the shops", "--author", "anna")
+    o = ask("example.vcol", "origin", table="sales")
+    assert [x["proved"] for x in o] == [True, True, False] and o[0]["what"] == "480 rows" and o[2]["name"] == "from the shops" and o[2]["by"] == "anna", o
+    # nobody else writes while files are held; versions of them can be kept
+    held = q("hold", files=[{"folder": 0, "path": "example.vcol"}, {"folder": 0, "path": "trip.vcol"}])["hold"]
+    r = subprocess.Popen([VCOL, "sql", at("example.vcol"), "INSERT INTO shops VALUES (5, 'Kyiv', NULL)"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    assert r.poll() is None
+    Use(p, "versions", "example.vcol")("commit", note="together", author="")
+    Use(p, "versions", "trip.vcol")("commit", note="together", author="")
+    q("let", hold=held)
+    assert r.wait(20) == 0
+    refused(q, "let", hold=held)
+    assert ask("example.vcol", "what")["changed"] == {"rows": 1}, ask("example.vcol", "what")
+    ask("example.vcol", "fetch", to="here.vcol")
+    assert ask("here.vcol", "what")["rows"] == 485
+    refused(Use(p, "places", "example.vcol"), "fetch", to="here.vcol")
+    s.end()
+
+
+def terminal(d):                         # vcol tui in a page
+    s, p, at = begin(d)
+    put(at("a.csv"), b"n,name\n1,ann\n")
+    subprocess.run([VCOL, "import", at("a.csv"), at("a.vcol")], check=True, capture_output=True)
+    if not (shutil.which("vcol-tui") or os.path.exists(os.path.join(os.path.dirname(VCOL), "vcol-tui"))):
+        p.wait(p.send(37, (1, 1), (2, 1), (3, 100), (4, 30), (5, 0)))      # it says so, and ends
+        print("  no program vcol-tui: only that it is missing was tried")
+        return s.end()
+
+    def read(no, until, ends=False):       # what the terminal has written so far, until this word is there
+        b = b""
+        while True:
+            for m in p.got[no]:
+                f = one(m, 23)
+                b += one(f, 3) if f else b""
+                assert not one(m, 9), m
+                if one(m, 2):
+                    assert ends, b[-600:]
+                    p.got[no] = []
+                    return b
+            p.got[no] = []
+            if not ends and until in b:
+                return b
+            m = p.hear()
+            i = one(m[1], 1, 0)
+            if i in p.got:
+                p.got[i].append(m[1])
+    a = p.send(37, (1, 1), (2, 1), (3, 100), (4, 30), (5, 0))
+    read(a, b"a.vcol")
+    p.send(37, (1, 1), (2, 3), (3, 60), (4, 20))
+    read(a, b"a.vcol")                                                  # drawn once more, narrower
+    b = p.send(37, (1, 2), (2, 1), (3, 100), (4, 30), (5, 0), (6, "a.vcol"), (8, 1))
+    read(b, b"ann")
+    p.send(37, (1, 1), (2, 4))
+    read(a, None, ends=True)
+    p.send(37, (1, 2), (2, 2), (7, b"\x11"))                             # Ctrl-Q: it ends by itself
+    read(b, None, ends=True)
+    for f in [(5, 9)], [(5, 0), (6, "../x")], [(5, 0), (6, "none.vcol/..")]:
+        try:
+            p.wait(p.send(37, (1, 3), (2, 1), (3, 80), (4, 24), *f))
+        except Fail:
+            continue
+        raise AssertionError(f)
+    many = [p.send(37, (1, 10 + k), (2, 1), (3, 80), (4, 24), (5, 0)) for k in range(8)]
+    try:
+        p.wait(p.send(37, (1, 20), (2, 1), (3, 80), (4, 24), (5, 0)))
+        raise AssertionError("nine")
+    except Fail as e:
+        assert "8 terminals" in str(e), e
+    read(many[7], b"a.vcol")
+    p.s.close()                                                           # the page goes: so do they
+    out = 1
+    for _ in range(100):
+        out = subprocess.run(["pgrep", "-f", "vcol-tui.*" + re.escape(inside_of(at))], capture_output=True).stdout
+        if not out:
+            break
+        time.sleep(0.1)
+    assert not out, out
+    s.end()
+
+
+def inside_of(at):
+    return at("")
+
+
+TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows, doubts, pages_of, places, terminal)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:
