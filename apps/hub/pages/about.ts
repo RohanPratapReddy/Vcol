@@ -1,5 +1,5 @@
 import { Component, computed, effect, inject, input, resource } from '@angular/core';
-import { day, plural, said } from '../../../packages/common/data';
+import { copyText, day, plural, said } from '../../../packages/common/data';
 import { Shell } from '../../../packages/common/frame/shell';
 import { RowOf, Rows } from '../../../packages/common/ui/parts';
 import { Place, nameOf } from '../../../packages/common/wire/link';
@@ -54,6 +54,11 @@ export class AboutPage {
   readonly at = input.required<Place>();
   protected readonly name = computed(() => nameOf(this.at().path));
   protected readonly a = resource({ params: () => this.at(), loader: ({ params: at, abortSignal }) => this.u().hub.ask<About>({ do: 'about' }, at, abortSignal) });
+  /** What it is known by, whatever it is called: not asked for files that are none of Vcol. */
+  private readonly id = resource({
+    params: () => (this.own() ? this.at() : undefined),
+    loader: ({ params: at, abortSignal }) => this.u().link.use<{ readonly uid?: string | null }>('identity', at, { do: 'show' }, { stop: abortSignal }),
+  });
   protected readonly own = computed(() => (this.a.hasValue() ? this.u().joint.own(this.a.value().file) : null));
   constructor() {
     effect(() => {
@@ -70,8 +75,15 @@ export class AboutPage {
     return [
       ...x.in.map((r) => ({ icon: SIGN[x.file.what], name: r.name, value: r.value, note: this.words[r.use], go: true, run: () => this.u().joint.openIn(r.use, this.at()) })),
       { icon: c && !c.whole ? 'warn' : 'check', look: c && !c.whole ? 'amb' : '', name: 'Checked', value: c ? `${said(c.time)}, ${c.whole ? 'whole' : 'damaged'}` : 'not yet', go: true, run: () => this.u().checks() },
+      ...this.known(),
     ];
   });
+  private known(): readonly RowOf[] {
+    if (!this.id.hasValue()) return [];
+    const uid = this.id.value().uid;
+    if (!uid) return [{ icon: 'doc', name: 'Its ID', value: 'none yet', note: 'it gets one when it is written anew' }];
+    return [{ icon: 'doc', name: 'Its ID', value: `${uid.slice(0, 16)} ..`, note: 'copy', go: true, run: () => copyText(uid).then(() => this.u().status.set('The ID is copied, all of it'), (e: unknown) => this.shell.fail(e)) }];
+  }
   protected readonly versions = computed<readonly RowOf[]>(() => {
     const x = this.x();
     if (!x) return [];
