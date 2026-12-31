@@ -76,7 +76,7 @@ typedef struct {
     KV kv;                                      /* a scalar as made */
     uint32_t *ek, *ev; uint32_t ne;             /* a mapping as made: the dict's key nodes and value nodes */
 } YN;
-typedef struct { uint64_t a, n, pa, pn; } Handle;
+typedef struct { uint64_t a, n, pa, pn; } YamlHandle;
 typedef struct { uint64_t a, n; uint32_t node; } Anchor;
 
 typedef struct {
@@ -91,7 +91,7 @@ typedef struct {
     SKey *sk; uint64_t csk; int64_t skhi;
     YN *nd; uint64_t nn, cnd;
     Anchor *an; uint64_t nan_, can; uint32_t *atab; uint64_t asize;
-    Handle *hd; uint64_t nhd, chd;
+    YamlHandle *hd; uint64_t nhd, chd;
     int depth;
     uint32_t *queue; uint64_t nqueue, cqueue;     /* collections made but not filled yet */
     uint64_t expn, expt;
@@ -834,7 +834,7 @@ static inline void anchor_add(Y *y, uint64_t a, uint64_t n, uint32_t node) {
 }
 static inline uint32_t empty(Y *y) { return wy_scalar(y, y->na, 0, T_NULL); }
 static inline void handle_add(Y *y, uint64_t a, uint64_t n, uint64_t pa, uint64_t pn) {
-    y->hd = (Handle *)wy_grow(y->hd, &y->chd, y->nhd + 1, sizeof *y->hd);
+    y->hd = (YamlHandle *)wy_grow(y->hd, &y->chd, y->nhd + 1, sizeof *y->hd);
     y->hd[y->nhd].a = a; y->hd[y->nhd].n = n; y->hd[y->nhd].pa = pa; y->hd[y->nhd].pn = pn;
     y->nhd++;
 }

@@ -184,6 +184,9 @@ static int lka_open(const LkApp *a, const char *file, char *err, size_t errlen) 
 static char *lkm_text(CFStringRef s) { char t[1024]; return s && CFStringGetCString(s, t, sizeof t, kCFStringEncodingUTF8) ? vu_dup(t, strlen(t)) : NULL; }
 static char *lkm_path(CFURLRef u) { char t[PATH_MAX]; return u && CFURLGetFileSystemRepresentation(u, true, (UInt8 *)t, sizeof t) ? vu_dup(t, strlen(t)) : NULL; }
 static void lkm_add(LkApps *s, CFURLRef u, int usual) { char *p = lkm_path(u); if (!p) return; const char *cut = strrchr(p, '/'); char *n = vu_dup(cut ? cut + 1 : p, strlen(cut ? cut + 1 : p)); const size_t l = strlen(n); if (l > 4 && !strcmp(n + l - 4, ".app")) n[l - 4] = 0; LkApp *a = lka_add(s, p, n); if (a) a->usual = usual; free(p); free(n); }
+/* the newer way to the type of an ending is only there for Objective-C; this one still works */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 static void lka_find(const char *name, char **type, LkApps *s) {      /* Launch Services: the id of a program is where it lies */
     CFStringRef e = CFStringCreateWithCString(NULL, lkn_end(name), kCFStringEncodingUTF8), t = e ? UTTypeCreatePreferredIdentifierForTag(kUTTagClassFilenameExtension, e, NULL) : NULL; *type = lkm_text(t);
     CFArrayRef ids = t ? LSCopyAllRoleHandlersForContentType(t, kLSRolesViewer | kLSRolesEditor) : NULL; CFURLRef first = t ? LSCopyDefaultApplicationURLForContentType(t, kLSRolesAll, NULL) : NULL;
@@ -193,6 +196,7 @@ static void lka_find(const char *name, char **type, LkApps *s) {      /* Launch 
     if (t) CFRelease(t);
     if (e) CFRelease(e);
 }
+#pragma clang diagnostic pop
 static int lka_open(const LkApp *a, const char *file, char *err, size_t errlen) { const char *const v[] = {"/usr/bin/open", "-a", a->id, file, NULL}; const int bad = lka_start(v); return bad ? vu_fail(err, errlen, VU_E_NOTFOUND, "%s: it cannot be started: %s", a->name, strerror(bad)) : VU_OK; }
 #else
 static wchar_t *lkw_wide(const char *s) { const int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0); wchar_t *o = (wchar_t *)edit_xcalloc(((size_t)(n > 0 ? n : 0) + 1) * sizeof *o); if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s, -1, o, n); return o; }

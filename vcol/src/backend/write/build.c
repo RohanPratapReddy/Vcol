@@ -259,7 +259,7 @@ static inline Path *path_of(V5Shred *s, uint32_t node, int kind, uint32_t *no) {
     *no = NODE(s, node)->number[kind] - 1;
     return PATHS(s, *no);
 }
-static inline int decimal(mk_Buf *b, uint32_t v, char before, char after) {
+static inline int put_decimal(mk_Buf *b, uint32_t v, char before, char after) {
     uint8_t t[16]; int k = 16;
     t[--k] = (uint8_t)after; do t[--k] = (uint8_t)('0' + v % 10); while (v /= 10); if (before) t[--k] = (uint8_t)before;
     return mk_put(b, t + k, (uint64_t)(16 - k));
@@ -301,7 +301,7 @@ static inline int walk(V5Shred *s, uint32_t node) {
     int kind = scalar(s, &v, &str), rc = -1;
     if (kind < KINDS) {
         Path *q = path_of(s, node, kind, &no);
-        return !q || keep(s, q, kind, v, str) ? -1 : decimal(&s->skel, no, 1, ';');
+        return !q || keep(s, q, kind, v, str) ? -1 : put_decimal(&s->skel, no, 1, ';');
     }
     if (s->p == s->end || ++s->depth > 500) return -1;
     uint8_t tag = *s->p++;
@@ -326,7 +326,7 @@ static inline int walk(V5Shred *s, uint32_t node) {
         if (n && first < KINDS) {                                        /* plain values of one kind */
             uint32_t count, vals;
             Path *q = path_of(s, (uint32_t)items, KN, &count);
-            if (!q || keep(s, q, KN, n, NULL) || !path_of(s, (uint32_t)items, first, &vals) || decimal(&s->skel, count, 2, ',') || decimal(&s->skel, vals, 0, ';')) return -1;
+            if (!q || keep(s, q, KN, n, NULL) || !path_of(s, (uint32_t)items, first, &vals) || put_decimal(&s->skel, count, 2, ',') || put_decimal(&s->skel, vals, 0, ';')) return -1;
             for (uint32_t k = 0; k < n; k++) { scalar(s, &v, &str); if (keep(s, PATHS(s, vals), first, v, str)) return -1; }
             rc = 0;
         } else {
