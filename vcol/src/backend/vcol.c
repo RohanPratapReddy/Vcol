@@ -98,6 +98,7 @@ static int nested_right(const uint8_t *p, uint64_t n, char *err, size_t errlen);
 #include "utils/identity/identity.h"
 #include "utils/notes/notes.h"
 static int flg_check(const char *log, char *err, size_t errlen);      /* utils/filelog/filelog.c */
+#include "utils/settings/settings.h"
 #include "utils/autosave/autosave.h"
 #include "utils/package/package.h"
 #include "utils/nested/nested.h"
@@ -152,6 +153,7 @@ static int flg_check(const char *log, char *err, size_t errlen);      /* utils/f
 #include "utils/seal/seal.c"                        /* keys, proofs, the seal behind a file, .vcolx version 2 */
 #include "utils/users/ucred.c"                      /* the users and what they sign in with, one encrypted file */
 #include "safe/box.c"                               /* packed files from others, unpacked by a process that can do nothing else; safe/safe.c calls it */
+#include "utils/settings/settings.c"                  /* config/ of an installation: settings.json, addon.json, commands.json */
 #include "utils/addons/addons.c"                    /* decoders that users bring along: where they lie, and what the port in Rust needs */
 /* ---- versions and branches of a dataset, beside its file (internal; porting/tools/version/version.h for the packages, utils/versioning/cli.c for the terminal), after the sets it also keeps */
 #include "utils/versioning/lookups/parser.c"        /* the lookup file *.ver.lku */

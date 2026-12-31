@@ -30,6 +30,7 @@ typedef struct {
     void (*quiet)(void);                        /* a closed pipe must not end the program by a signal: called by each thread that writes */
     int (*ask)(const char *name, const char *operation);      /* for add-ons with ask=yes. 1: yes. NULL: nobody can be asked */
     void (*log)(const char *text);
+    const char *settings;                       /* the folder of addon.json (utils/settings/settings.h); NULL: none, the registry alone counts */
 } VcolAddonSetup;
 /* 0 and NULL: not known */
 typedef struct {
@@ -76,7 +77,15 @@ void vcol_addon_free(char *s);
 /* ---- addons.c. Has to be called before the functions above; again and again is fine. 0, or why not */
 int vcol_addons_ready(char *err, size_t errlen);
 void vcol_addons_program(uint32_t asker, const char *launcher /* NULL: as vcol_box_program */, int (*ask)(const char *name, const char *operation));
-int vcol_addons_code(int why);                                       /* one of the numbers above -> VU_E_ */
+int vcol_addons_code(int why);
+/* addon.json (_safe/addons/src/wishes.rs) and addon.dat (secrets.rs). sync: what 1 the plan of `vcol addon sync` as JSON in out, 2 the link of name anew, 3 the registry into addon.json (out: how many),
+ * 4 unlink name (also from the registry), 5 confirm name again: a new random number and hash, only after a question, 6 the check of all links and hashes, at the start of `vcol app`
+ * (out: [{"name", "why"}], changes nothing), 7 where the key of addon.dat lies (out: words). program and program_set need vcol_addons_ready first: addon.dat lies beside the registry. program: state 0 not in it, 1 on (out: its path), 2 off; use: "viewers" or "versions". program_set: path NULL unlinks; uses: "viewers" or "versions" for a new entry, may be NULL.
+ * json_make: addon.json with nothing in it, where there is none; made: 1 when it was made now. All -> 0, or why not; out for vcol_addon_free */
+int vcol_addon_sync(int what, const char *name, char **out, char *err, size_t errlen);
+int vcol_addon_program(const char *settings, const char *name, const char *use, int *state, char **out, char *err, size_t errlen);
+int vcol_addon_program_set(const char *settings, const char *name, const char *path, const char *uses, char *err, size_t errlen);
+int vcol_addon_json_make(const char *settings, int *made, char *err, size_t errlen);                                       /* one of the numbers above -> VU_E_ */
 void vcol_addons_clock(int64_t *now, int32_t *offset);
 
 /* ---- media.c. One operation on one file, by the same way as in a query. show: only what the command would be. *out: JSON, free(). 0 or VU_E_ */

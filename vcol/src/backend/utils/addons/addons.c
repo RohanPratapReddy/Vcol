@@ -1,7 +1,7 @@
 /* addons.c: what the port for add-ons (_safe/addons, in Rust) has to know about this program. Part of vcol.c, which includes it after safe/box.c.
  *
  * The list of add-ons and Vcol's copies of them lie in "addons" below the folder for settings of this account (utils/os/os.h: VCOL_CONFIG_DIR, or as the system does it). A program that runs with the
- * rights of somebody else has no such folder, and so no add-ons. */
+ * rights of somebody else has no such folder, and so no add-ons. What the owner wants linked stands in addon.json, in the folder of utils/settings/settings.h, which may be another one. */
 #include "addons.h"
 #include <time.h>
 
@@ -38,14 +38,16 @@ int vcol_addons_ready(char *err, size_t errlen) {
         if (p && *p) program = v9_strdup(p);
         pthread_mutex_unlock(&bx_mu);
     }
-    VcolAddonSetup s = {NULL, program, ad.asker, ad_quiet, ad.ask, ad_log};
+    char *settings = NULL, e[300];                                    /* the folder of addon.json (utils/settings/settings.h); none: the registry alone counts */
+    if (vcol_settings_dir(0, &settings, NULL, e, sizeof e)) settings = NULL;
+    VcolAddonSetup s = {NULL, program, ad.asker, ad_quiet, ad.ask, ad_log, settings};
     const int first = !ad.at_end;
     ad.at_end = 1;
     pthread_mutex_unlock(&ad_mu);
     if ((folder = (char *)malloc(n))) { snprintf(folder, n, "%s/addons", config); s.folder = folder; rc = vcol_addon_setup(&s, err, errlen); }
     else { vu_fail(err, errlen, VU_E_LIMIT, "out of memory"); rc = VCOL_ADDON_IO; }
     if (first) vos_at_end(vcol_addon_end);
-    free(folder); free(config); free(program);
+    free(folder); free(config); free(program); free(settings);
     return rc;
 }
 int vcol_addons_code(int why) {

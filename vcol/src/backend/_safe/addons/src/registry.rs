@@ -1,6 +1,9 @@
 //! Which add-ons are there. One file in the folder for settings of this account, and beside it Vcol's own copy of each add-on. Every program of Vcol asks here; none has a list of its own.
 #![forbid(unsafe_code)]
 use crate::conditions::{devices_here, Asker, Conditions, Now, Place, ALL_LOCKS};
+use crate::json::Json;
+use crate::wishes;
+use crate::secrets;
 use crate::description::Description;
 use crate::message::{Open, Packet};
 use crate::process::{self, lock, Launch, Session};
@@ -29,6 +32,8 @@ pub struct Setup {
     /// Name, what for -> 1: yes. Only a program with a terminal has it.
     pub ask: Option<extern "C" fn(*const c_char, *const c_char) -> c_int>,
     pub log: Option<extern "C" fn(*const c_char)>,
+    /// The folder of addon.json (wishes.rs). None: there is none, and the registry alone counts.
+    pub settings: Option<PathBuf>,
 }
 static SETUP: Mutex<Option<Setup>> = Mutex::new(None);
 pub fn set_up(s: Setup) { *lock(&SETUP) = Some(s); }
@@ -37,13 +42,14 @@ pub fn folder() -> Result<PathBuf> { Ok(setup()?.folder) }
 pub fn launcher() -> Result<PathBuf> {
     setup()?.launcher.ok_or_else(|| Refusal::Io("the program vcol is needed to start an add-on, and nobody has said where it is (VCOL_BOX, or box_program)".into()))
 }
+pub fn settings() -> Option<PathBuf> { setup().ok().and_then(|s| s.settings) }
 pub fn asker() -> Asker { setup().map_or(Asker::Program, |s| s.asker) }
 pub(crate) fn quiet() { if let Some(f) = lock(&SETUP).as_ref().and_then(|s| s.quiet) { f(); } }
 pub(crate) fn note(t: &str) {
     let f = lock(&SETUP).as_ref().and_then(|s| s.log);
     if let (Some(f), Ok(t)) = (f, CString::new(t)) { f(t.as_ptr()); }
 }
-pub(crate) fn nanos() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()) }
+pub fn nanos() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()) }
 
 /* ---------------------------------------------------------------- files */
 
@@ -189,6 +195,231 @@ impl Entry {
         None
     }
     pub fn level(&self) -> &'static str { if self.owner.without == 0 { "locked" } else { "partly locked" } }
+    /// The wrapper in Vcol's copy: what `link` of addon.json leads to.
+    pub fn program_path(&self) -> Result<PathBuf> { Ok(self.dir()?.join(&self.program)) }
+    pub fn with_path(&self) -> Option<&str> { self.with.as_deref() }
+}
+
+/* ---------------------------------------------------------------- addon.json */
+
+/// The mark that this registry stands in one addon.json: its folder. From then on, what is not there does not start. Another folder (a new installation) does not count until the registry was
+/// written into it, by `vcol addon sync`, `vcol setup` or any change: so nothing that was allowed stops by itself.
+const MARK: &str = "addon.json.mark";
+fn marked() -> bool {
+    let (Ok(d), Some(s)) = (folder(), settings()) else { return false };
+    fs::read(d.join(MARK)).is_ok_and(|b| b == s.as_os_str().as_encoded_bytes())
+}
+fn mark() -> Result<()> {
+    let s = settings().ok_or_else(|| Refusal::Nobody("this program has no folder for addon.json".into()))?;
+    let d = folder()?;
+    if !d.is_dir() {                                                 // an account that never had an add-on
+        fs::create_dir_all(&d).map_err(|e| io(&d, e))?;
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).map_err(|e| io(&d, e))?; }
+    }
+    let p = d.join(MARK);
+    let t = p.with_extension(format!("mark.{}-{}", std::process::id(), nanos()));
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; o.mode(0o600); }
+    let r = o.open(&t).and_then(|mut f| { f.write_all(s.as_os_str().as_encoded_bytes())?; f.sync_all() }).and_then(|()| fs::rename(&t, &p));
+    r.map_err(|e| { let _ = fs::remove_file(&t); io(&p, e) })
+}
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+/// May it start, as far as addon.json is concerned? Ok(Some(..)): narrower conditions that stand there and count as well.
+pub fn wished(e: &Entry) -> Result<Option<Conditions>> {
+    let Some(dir) = settings() else { return Ok(None) };
+    let name = e.description.name.as_str();
+    if !marked() { return Ok(None); }                                // addon.json does not speak for this registry yet
+    let w = wishes::current(&dir)?;
+    let file = dir.join(wishes::FILE);
+    if !w.there { return Err(Refusal::NotAllowed(format!("{} is missing, so no add-on starts. vcol setup makes an empty one; vcol addon sync then removes what is not in it", file.display()))); }
+    if let Some(x) = w.wrong_with(name) { return Err(Refusal::NotAllowed(format!("{} line {}: {}", file.display(), x.line, x.why))); }
+    let Some(x) = w.find(name) else { return Err(Refusal::NotAllowed(format!("{name} is not in {}: it was unlinked there. vcol addon sync removes it here as well", file.display()))) };
+    let again = || Refusal::NotAllowed(format!("{name} was changed in {} (line {}): vcol addon sync checks it and asks", file.display(), x.line));
+    if x.kind != wishes::Kind::Wrapper { return Err(again()); }
+    if !x.on { return Err(Refusal::NotAllowed(format!("{name} is switched off in {} (line {})", file.display(), x.line))); }
+    if x.path.as_deref().is_some_and(|p| !same_path(p, Path::new(&e.source))) { return Err(again()); }
+    if x.with.as_deref().map(Path::to_path_buf) != e.with.as_deref().map(PathBuf::from) && !matches!((&x.with, &e.with), (Some(a), Some(b)) if same_path(a, Path::new(b))) { return Err(again()); }
+    if let Some(l) = &x.link { if !wishes::leads_to(&dir, l, &e.program_path()?)? { return Err(Refusal::NotAllowed(format!("the link {l} of {name} leads elsewhere than Vcol's copy. vcol addon sync makes it anew"))); } }
+    secrets::check(&folder()?, name, &e.program_path()?, x.hash)?;     // the file behind the link, with the number of the last yes (install-folder.md 4b)
+    if let Some(c) = &x.limits {
+        // fewer missing locks or less hardware cannot be added to a permit afterwards: such a change waits for sync
+        if e.owner.without & !c.without != 0 || e.owner.devices & !c.devices != 0 { return Err(again()); }
+        return Ok(Some(c.clone()));
+    }
+    Ok(None)
+}
+/// Before a change of the registry: an addon.json that speaks for it and cannot be read refuses the change, so that the two never say different things (a broken file is never written over).
+fn wishes_readable() -> Result<()> {
+    let Some(d) = settings() else { return Ok(()) };
+    if marked() && d.join(wishes::FILE).exists() { wishes::current(&d).map_err(|e| Refusal::NotAllowed(format!("{e}. Nothing was changed: repair it first")))?; }
+    Ok(())
+}
+/// After a change of the registry: the entry in addon.json says the same. The first time all of the registry is written.
+fn wish_wrapper(e: &Entry) -> Result<()> {
+    if settings().is_none() { return Ok(()); }
+    if !marked() { return take_over().map(drop); }
+    write_one(e)
+}
+fn write_one(e: &Entry) -> Result<()> {
+    let Some(dir) = settings() else { return Ok(()) };
+    let name = e.description.name.clone();
+    let link = wishes::make_link(&dir, &name, &e.program_path()?)?;
+    // the copy is the one that was allowed: only then a new number and hash. Else it stands there without one, and does not start until it is confirmed
+    let hash = e.unchanged().and_then(|()| secrets::stamp_new(&folder()?, name.as_str(), &e.program_path()?)).ok();
+    let limits = wishes::limits_json(&e.owner);
+    wishes::edit(&dir, |d| {
+        let x = d.take(name.as_str());
+        x.set("lang", Json::Text("any".into()));
+        x.set("type", Json::Text("wrapper".into()));
+        x.set("path", Json::Text(e.source.clone()));
+        x.set("link", Json::Text(link.clone()));
+        match &hash { Some(h) => x.set("hash", Json::Text(secrets::hex(h))), None => x.remove("hash") }
+        match &e.with { Some(w) => x.set("with", Json::Text(w.clone())), None => x.remove("with") }
+        if e.on { x.remove("on") } else { x.set("on", Json::Bool(false)) }
+        match &limits { Some(l) => x.set("limits", l.clone()), None => x.remove("limits") }
+        x.set("version", Json::Text(e.description.version.as_str().into()));
+        if !e.description.licence.as_str().is_empty() { x.set("licence", Json::Text(e.description.licence.as_str().into())); }
+        Ok(())
+    }).map_err(|x| Refusal::Io(format!("the registry was changed, but not {}: {x}. Until it is, {name} does not start", dir.join(wishes::FILE).display())))
+}
+/// One field of the entry, the others as the owner left them. Without an entry: all of it.
+fn wish_field(e: &Entry, f: impl Fn(&mut Json)) -> Result<()> {
+    let Some(dir) = settings() else { return Ok(()) };
+    let name = e.description.name.as_str();
+    if !marked() || !wishes::current(&dir)?.entries.iter().any(|w| w.name.as_str() == name) { return wish_wrapper(e); }
+    wishes::edit(&dir, |d| { if let Some(x) = d.find(name) { f(x); } Ok(()) })
+}
+fn unwish(name: &str) -> Result<()> {
+    let Some(dir) = settings() else { return Ok(()) };
+    if !marked() { take_over()?; }
+    wishes::edit(&dir, |d| Ok(d.remove(name)))?;
+    wishes::drop_link(&dir, name);
+    secrets::forget(&folder()?, name)
+}
+/// `vcol addon unlink NAME`: out of addon.json, and out of the registry when it is there.
+pub fn unlink(name: &str) -> Result<()> {
+    if current()?.find(name).is_ok() { return remove(name); }
+    let dir = settings().ok_or_else(|| Refusal::Nobody("this program has no folder for addon.json".into()))?;
+    if !wishes::edit(&dir, |d| Ok(d.remove(name)))? { return Err(Refusal::Nobody(format!("there is no {} in addon.json", printable(name, 40)))); }
+    wishes::drop_link(&dir, name);
+    if let Ok(f) = folder() { secrets::forget(&f, name)?; }
+    Ok(())
+}
+/// Writes every add-on of the registry into addon.json that is not there yet. For a registry from before addon.json, once; and by `vcol addon sync`.
+pub fn take_over() -> Result<usize> {
+    if settings().is_none() { return Ok(0); }
+    let mut n = 0;
+    for e in &current()?.entries { write_one(e)?; n += 1; }
+    if let Some(d) = settings() { if !d.join(wishes::FILE).exists() { wishes::edit(&d, |_| Ok(()))?; } }      // also an empty registry stands in it now
+    mark()?;
+    Ok(n)
+}
+/// What `vcol addon sync` has to do, as JSON: [{"do": "add" | "set" | "on" | "off" | "forget" | "link" | "wrong" | "later" | "take over", "name", ..}]. Changes nothing.
+pub fn plan() -> Result<String> {
+    let dir = settings().ok_or_else(|| Refusal::Nobody("this program has no folder for addon.json".into()))?;
+    let w = wishes::current(&dir)?;
+    let r = current()?;
+    let mut out: Vec<String> = Vec::new();
+    let quote = |s: &str| { let mut q = String::new(); crate::picture::quote(&mut q, s); q };
+    // first the registry into addon.json, then plan again. A file that was there and is gone: the program asks first
+    if !marked() || !w.there { return Ok(format!("[{{\"do\":\"take over\",\"missing\":{}}}]", marked() && !w.there)); }
+    for x in &w.wrong { out.push(format!("{{\"do\":\"wrong\",\"line\":{},\"name\":{},\"why\":{}}}", x.line, quote(x.name.as_deref().unwrap_or("")), quote(&x.why))); }
+    for x in &w.entries {
+        let n = quote(x.name.as_str());
+        match x.kind {
+            wishes::Kind::Library => out.push(format!("{{\"do\":\"later\",\"name\":{n},\"why\":\"libraries ({}) are not built yet\"}}", x.lang)),
+            wishes::Kind::Program => {
+                let ok = match (&x.path, &x.link) { (Some(p), Some(l)) => wishes::leads_to(&dir, l, p).unwrap_or(false), (Some(_), None) => false, (None, _) => true };
+                if !ok { out.push(format!("{{\"do\":\"link\",\"name\":{n}}}")); }
+                // the link is made anew first; then the hash counts for the file of the path
+                let hashed = if ok { program_hash(&dir, x) } else { x.path.as_ref().map_or(Ok(()), |p| secrets::check(&folder()?, x.name.as_str(), p, x.hash)) };
+                if let Err(why) = hashed { out.push(format!("{{\"do\":\"confirm\",\"name\":{n},\"why\":{}}}", quote(&why.to_string()))); }
+            }
+            wishes::Kind::Wrapper => {
+                let Some(path) = &x.path else { out.push(format!("{{\"do\":\"wrong\",\"line\":{},\"name\":{n},\"why\":\"a wrapper needs a path: the link alone does not say where it came from\"}}", x.line)); continue };
+                let conditions = x.limits.as_ref().map(ToString::to_string).unwrap_or_default();
+                let p = quote(&path.display().to_string());
+                let with = x.with.as_ref().map_or("null".into(), |w| quote(&w.display().to_string()));
+                match r.find(x.name.as_str()) {
+                    Err(_) => out.push(format!("{{\"do\":\"add\",\"name\":{n},\"path\":{p},\"with\":{with},\"conditions\":{},\"on\":{}}}", quote(&conditions), x.on)),
+                    Ok(e) => {
+                        let moved = !same_path(path, Path::new(&e.source)) || x.with.as_ref().map(|w| w.display().to_string()) != e.with.clone();
+                        if moved { out.push(format!("{{\"do\":\"add\",\"name\":{n},\"path\":{p},\"with\":{with},\"conditions\":{},\"on\":{},\"again\":true}}", quote(&conditions), x.on)); continue; }
+                        let c = x.limits.clone().unwrap_or_default();
+                        { let c = &c; if *c != e.owner { out.push(format!("{{\"do\":\"set\",\"name\":{n},\"conditions\":{},\"wider\":{}}}", quote(&conditions), e.owner.widens(c))); } }
+                        if x.on != e.on { out.push(format!("{{\"do\":\"{}\",\"name\":{n}}}", if x.on { "on" } else { "off" })); }
+                        let linked = x.link.as_ref().is_some_and(|l| e.program_path().is_ok_and(|p| wishes::leads_to(&dir, l, &p).unwrap_or(false)));
+                        if !linked { out.push(format!("{{\"do\":\"link\",\"name\":{n}}}")); }
+                        // Vcol's copy, which the link is made to lead to
+                        if let Err(why) = e.program_path().and_then(|p| secrets::check(&folder()?, x.name.as_str(), &p, x.hash)) { out.push(format!("{{\"do\":\"confirm\",\"name\":{n},\"why\":{}}}", quote(&why.to_string()))); }
+                    }
+                }
+            }
+        }
+    }
+    for e in &r.entries {
+        let n = e.description.name.as_str();
+        if w.find(n).is_none() && w.wrong_with(n).is_none() { out.push(format!("{{\"do\":\"forget\",\"name\":{}}}", quote(n))); }
+    }
+    Ok(format!("[{}]", out.join(",")))
+}
+/// The file behind the link of a program of addon.json, against its hash.
+fn program_hash(dir: &Path, x: &wishes::Wish) -> Result<()> {
+    let at = match (&x.path, &x.link) { (_, Some(l)) => wishes::follow(dir, l)?, (Some(p), None) => p.clone(), (None, None) => return invalid("it needs a path") };
+    secrets::check(&folder()?, x.name.as_str(), &at, x.hash)
+}
+/// A yes again, after the question of `vcol addon sync`: a new random number and hash for the file that is there now. For an add-on, only when Vcol's copy is the one that was allowed.
+pub fn confirm(name: &str) -> Result<()> {
+    let dir = settings().ok_or_else(|| Refusal::Nobody("this program has no folder for addon.json".into()))?;
+    if let Ok(e) = current()?.find(name) { e.unchanged()?; return write_one(e); }
+    let w = wishes::current(&dir)?;
+    let x = w.find(name).ok_or_else(|| Refusal::Nobody(format!("there is no {} in addon.json", printable(name, 40))))?;
+    if x.kind != wishes::Kind::Program { return Err(Refusal::Nobody(format!("{name} is not registered: vcol addon sync adds it first"))); }
+    let p = match (&x.path, &x.link) { (Some(p), _) => p.clone(), (None, Some(l)) => wishes::follow(&dir, l)?, (None, None) => return invalid("it needs a path") };
+    wishes::set_program(&dir, Some(&folder()?), name, Some(&p), &[])
+}
+/// At the start of `vcol app`: every entry of addon.json and of the registry, checked as it would be before it starts. Changes nothing. -> [{"name", "why"}], one for each that would not start.
+pub fn scan() -> Result<String> {
+    let quote = |s: &str| { let mut q = String::new(); crate::picture::quote(&mut q, s); q };
+    let Some(dir) = settings() else { return Ok("[]".into()) };
+    let mut out: Vec<(String, String)> = Vec::new();
+    match wishes::current(&dir) {
+        Err(e) => out.push(("addon.json".into(), e.to_string())),
+        Ok(w) => {
+            for x in &w.wrong { out.push((x.name.clone().unwrap_or_else(|| "addon.json".into()), format!("line {}: {}", x.line, x.why))); }
+            let r = current()?;
+            for e in r.entries.iter().filter(|e| e.on) {
+                if let Err(why) = e.unchanged().and_then(|()| wished(e)) { out.push((e.description.name.to_string(), why.to_string())); }
+            }
+            for x in &w.entries {
+                match x.kind {
+                    wishes::Kind::Program if x.on => { if let Err(why) = program_hash(&dir, x) { out.push((x.name.to_string(), why.to_string())); } }
+                    wishes::Kind::Wrapper if r.find(x.name.as_str()).is_err() => out.push((x.name.to_string(), "it is not registered yet: vcol addon sync adds it".into())),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(format!("[{}]", out.iter().map(|(n, w)| format!("{{\"name\":{},\"why\":{}}}", quote(n), quote(w))).collect::<Vec<_>>().join(",")))
+}
+/// The link of one add-on or program, anew.
+pub fn relink(name: &str) -> Result<()> {
+    let dir = settings().ok_or_else(|| Refusal::Nobody("this program has no folder for addon.json".into()))?;
+    let w = wishes::current(&dir)?;
+    if let Ok(e) = current()?.find(name) {
+        if w.find(name).is_none() { return wish_wrapper(e); }
+        let link = wishes::make_link(&dir, &e.description.name, &e.program_path()?)?;
+        return wishes::edit(&dir, |d| { if let Some(x) = d.find(name) { x.set("link", Json::Text(link.clone())); } Ok(()) });
+    }
+    let x = w.find(name).ok_or_else(|| Refusal::Nobody(format!("there is no {name} in addon.json")))?;
+    let p = x.path.clone().ok_or_else(|| Refusal::Invalid(format!("{name} has no path to link to")))?;
+    let link = wishes::make_link(&dir, &x.name, &p)?;
+    wishes::edit(&dir, |d| { if let Some(e) = d.find(name) { e.set("link", Json::Text(link.clone())); } Ok(()) })
 }
 
 /* ---------------------------------------------------------------- the file */
@@ -287,14 +518,17 @@ pub struct Need { pub operation: Operation, pub codec: ShortName, pub width: u32
 
 /// Is there one at all? For deciding quickly whether it is worth to take a file apart.
 pub fn any(o: Operation, codec: &ShortName) -> bool {
-    current().is_ok_and(|r| r.entries.iter().any(|e| e.on && e.description.rows.iter().any(|x| e.answers(x, o, codec))))
+    current().is_ok_and(|r| r.entries.iter().any(|e| e.on && e.description.rows.iter().any(|x| e.answers(x, o, codec)) && wished(e).is_ok()))
 }
 /// The row that answers, if all three allow it: Vcol, the wrapper, and the owner.
 pub fn choose(need: &Need, place: &Place, now: &Now) -> Result<Permit> {
     let mut why = Refusal::Nobody(format!("no add-on for {} ({}) is switched on", need.codec, need.operation.serves()));
     for e in current()?.entries.iter().filter(|e| e.on) {
-        for (k, r) in e.description.rows.iter().enumerate().filter(|(_, r)| e.answers(r, need.operation, &need.codec)) {
-            match permit(e, k, r, need, place, now) { Ok(p) => return Ok(p), Err(x) => why = x }
+        let mut rows = e.description.rows.iter().enumerate().filter(|(_, r)| e.answers(r, need.operation, &need.codec)).peekable();
+        if rows.peek().is_none() { continue; }
+        let extra = match wished(e) { Ok(x) => x, Err(x) => { why = x; continue } };
+        for (k, r) in rows {
+            match permit(e, k, r, need, place, now, extra.as_ref()) { Ok(p) => return Ok(p), Err(x) => why = x }
         }
     }
     if matches!(why, Refusal::NotAllowed(_)) {
@@ -304,9 +538,10 @@ pub fn choose(need: &Need, place: &Place, now: &Now) -> Result<Permit> {
     }
     Err(why)
 }
-fn permit(e: &Arc<Entry>, k: usize, r: &Row, need: &Need, place: &Place, now: &Now) -> Result<Permit> {
+fn permit(e: &Arc<Entry>, k: usize, r: &Row, need: &Need, place: &Place, now: &Now, extra: Option<&Conditions>) -> Result<Permit> {
     let name = e.description.name.as_str();
-    let all = [&e.owner, &e.description.conditions, &r.conditions];
+    let none = Conditions::default();
+    let all = [&e.owner, &e.description.conditions, &r.conditions, extra.unwrap_or(&none)];
     let mut limits = Limits::default();
     for c in all {
         c.allows(name, place, now)?;
@@ -319,7 +554,7 @@ fn permit(e: &Arc<Entry>, k: usize, r: &Row, need: &Need, place: &Place, now: &N
         entry: Arc::clone(e), row: k, limits,
         processes: all.iter().filter_map(|c| c.processes).min().unwrap_or(cores),
         per_hour: all.iter().filter_map(|c| c.per_hour).min(),
-        keep: e.owner.keep == Some(true),
+        keep: e.owner.keep == Some(true) && extra.is_none_or(|x| x.keep != Some(false)),
         threads: all.iter().filter_map(|c| c.threads).chain([if need.threads == 0 { cores } else { need.threads }]).min().unwrap_or(1).max(1),
         devices: devices_here(e.owner.devices),
         now: now.seconds,
@@ -414,6 +649,7 @@ impl Candidate {
     /// `yes`, `second`: what the owner has answered.
     pub fn accept(mut self, yes: bool, second: bool) -> Result<()> {
         if !yes || (self.needs_second_yes() && !second) { return Err(Refusal::NotAllowed("nobody said yes".into())); }
+        wishes_readable()?;
         let name = self.entry.description.name.to_string();
         let to = format!("{name}-{}", &hex(&self.entry.sha256)[..16]);
         let root = folder()?;
@@ -437,7 +673,7 @@ impl Candidate {
         process::forgive(&name);
         if let Some(o) = old { if o.folder != to { let _ = fs::remove_dir_all(root.join(&o.folder)); } }
         note(&format!("add-on {name} {} was added: {}", self.entry.description.version, hex(&self.entry.sha256)));
-        Ok(())
+        wish_wrapper(&self.entry)
     }
 }
 fn nothing() -> Result<Description> {
@@ -511,6 +747,7 @@ pub fn set(name: &str, conditions: &str, yes: bool) -> Result<bool> {
     let old = Arc::clone(current()?.find(name)?);
     let wider = old.owner.widens(&new);
     if !yes { return Ok(wider); }
+    wishes_readable()?;
     change(|r| {
         let mut e = Entry::clone(r.find(name)?);
         e.owner = new;
@@ -521,9 +758,12 @@ pub fn set(name: &str, conditions: &str, yes: bool) -> Result<bool> {
     })?;
     process::drop_kept(name);
     note(&format!("add-on {name}: its conditions are now: {conditions}"));
+    let l = wishes::limits_json(&current()?.find(name)?.owner);
+    wish_field(current()?.find(name)?, |x| match &l { Some(l) => x.set("limits", l.clone()), None => x.remove("limits") })?;
     Ok(wider)
 }
 pub fn power(name: &str, on: bool) -> Result<()> {
+    wishes_readable()?;
     change(|r| {
         r.find(name)?;
         for x in &mut r.entries { if x.description.name.as_str() == name { let mut e = Entry::clone(x); e.on = on; *x = Arc::new(e); } }
@@ -531,15 +771,16 @@ pub fn power(name: &str, on: bool) -> Result<()> {
     })?;
     if on { process::forgive(name); } else { process::drop_kept(name); }
     note(&format!("add-on {name} was switched {}", if on { "on" } else { "off" }));
-    Ok(())
+    wish_field(current()?.find(name)?, |x| if on { x.remove("on") } else { x.set("on", Json::Bool(false)) })
 }
 pub fn remove(name: &str) -> Result<()> {
+    wishes_readable()?;
     let e = change(|r| { let e = Arc::clone(r.find(name)?); r.entries.retain(|x| x.description.name != e.description.name); Ok(e) })?;
     process::drop_kept(name);
     let d = e.dir()?;
     fs::remove_dir_all(&d).or_else(|x| if x.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(io(&d, x)) })?;
     note(&format!("add-on {name} was removed"));
-    Ok(())
+    unwish(name)
 }
 pub fn test(name: &str) -> Result<Vec<String>> {
     let r = current()?;
@@ -564,7 +805,7 @@ pub fn entry_json(e: &Entry) -> String {
     let utilities = d.utilities.iter().map(|u| format!("{} ({})", u.name, u.does)).collect::<Vec<_>>().join(", ");
     let helpers = d.helpers.iter().map(|h| h.path().to_owned()).collect::<Vec<_>>().join(", ");
     object(&[("name", d.name.as_str()), ("version", d.version.as_str()), ("state", if e.on { "on" } else { "off" }), ("utilities", &utilities), ("conditions", &e.owner.to_string()), ("says", &d.conditions.to_string()), ("locks", e.level()), ("hardware", if e.owner.devices == 0 { "none" } else { "allowed" }),
-        ("starts programs", &helpers), ("licence", d.licence.as_str()), ("source", &e.source), ("sha256", &hex(&e.sha256))])
+        ("starts programs", &helpers), ("licence", d.licence.as_str()), ("source", &e.source), ("sha256", &hex(&e.sha256)), ("addon.json", &wished(e).map_or_else(|x| x.to_string(), |_| "linked".into()))])
 }
 /// For `vcol addon table`. `only`: one add-on.
 pub fn table_json(only: Option<&str>) -> Result<String> {

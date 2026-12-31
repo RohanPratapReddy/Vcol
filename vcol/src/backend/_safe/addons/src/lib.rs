@@ -11,9 +11,13 @@
 //!   description  what a wrapper says about itself
 //!   table        from an operation to a command
 //!   registry     which add-ons are there; the file that keeps them
+//!   wishes       addon.json: what the owner wants linked, readable and changeable by people
+//!   json         strict JSON for it
+//!   secrets      addon.dat: the random number of each add-on and the hash made with it, encrypted
+//!   keystore     the key store of the system for its key, where Vcol uses one
 //!   process      starting, talking, ending
 //!   author       a helper for add-ons that are written in Rust; the port trusts it as little as any other
-//!   ffi          the functions for C, and the only place with `unsafe`
+//!   ffi          the functions for C, and with keystore the only place with `unsafe`
 #![deny(unsafe_code)]
 
 pub mod author;
@@ -22,11 +26,16 @@ pub mod description;
 #[allow(unsafe_code)]
 pub mod ffi;
 pub mod message;
+pub mod json;
+#[cfg_attr(windows, allow(unsafe_code))]
+pub mod keystore;
+pub mod secrets;
 pub mod picture;
 pub mod process;
 pub mod registry;
 pub mod table;
 pub mod wire;
+pub mod wishes;
 pub mod words;
 
 use std::fmt;

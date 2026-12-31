@@ -20,7 +20,13 @@ static const char c_addon_help[] =
     "  vcol addon table [NAME]                             each command of Vcol and what it becomes\n"
     "  vcol addon set NAME 'until=2027-06-30 threads=4'    other conditions, instead of those before\n"
     "  vcol addon on|off|remove|test NAME\n"
-    "  vcol addon run NAME video.frames film.mp4 --to 2    one command by hand, as a query would use it\n\n"
+    "  vcol addon run NAME video.frames film.mp4 --to 2    one command by hand, as a query would use it\n"
+    "  vcol addon unlink NAME                              out of addon.json and of Vcol\n"
+    "  vcol addon sync [NAME]                              after you changed config/addon.json by hand: checks it and asks\n\n"
+    "All of them stand in config/addon.json (vcol setup --where says which one), which you may also change by hand. What you delete\n"
+    "there or switch off with \"on\": false does not start any more, at once. What you write there yourself starts only after vcol addon sync.\n"
+    "Each entry has a hash of the file behind its link, made with a secret number of Vcol: when the file, the link or the hash is\n"
+    "changed, it does not start until vcol addon sync has asked you again.\n\n"
     "Conditions. When: when=query|any until=DATE hours=08-18 days=mon-fri. Where: where=cli,program,server in=FOLDER for-users=NAME on=linux.\n"
     "What: use=video,picture,sound,tags,detection utilities=.. codecs=.. How much: most-pixels=WxH longest=SECONDS memory=MIB seconds=N\n"
     "processes=N threads=N per-hour=N. threads=1 for a decoder that can use only one: long films are then read by several processes.\n"
@@ -59,16 +65,12 @@ static void c_addon_line(const WJDoc *d, int64_t o, const char *key, const char 
 }
 static const char *const c_addon_rows[] = {"operation", "codec", "add-on", "becomes", "conditions", "state", NULL};
 
-static int c_addon_add(const CArgs *a, const char *path) {
+/* path, with: whole paths or as the user typed them; conditions: the words of --set; off: registered, but switched off */
+static int c_addon_add_as(const CArgs *a, const char *path, const char *with, const char *conditions, int off) {
     char err[512] = "", *out = NULL;
-    const char *with = c_opt(a, "with");
     int why = 0, second = 0, yes = 0, rc = CX_OK;
-    WJBuf set = {NULL, 0, 0};
     WJDoc d;
-    for (uint32_t k = 0; k < a->nv; k++) if (!strcmp(a->v[k].o->name, "set")) { a->v[k].seen = 1; if (set.n) c_put(&set, " "); c_put(&set, a->v[k].val); }
-    wjb_put(&set, "", 1);
-    void *look = vcol_addon_look(c_path(path), with ? c_path(with) : NULL, (const char *)set.p, (int64_t)time(NULL), &out, &why, err, sizeof err);
-    free(set.p);
+    void *look = vcol_addon_look(path, with, conditions, (int64_t)time(NULL), &out, &why, err, sizeof err);
     if (!look) return c_addon_bad(why, err);
     wj_init(&d);
     const int64_t x = wj_parse(&d, (const uint8_t *)out, strlen(out)), e = x < 0 ? -1 : c_member(&d, x, "entry"), was = x < 0 ? -1 : c_member(&d, x, "before"), two = x < 0 ? -1 : c_member(&d, x, "second"), notes = x < 0 ? -1 : c_member(&d, x, "notes");
@@ -94,10 +96,79 @@ static int c_addon_add(const CArgs *a, const char *path) {
     if (yes && second) second = c_sure("It gets more than others: hardware, programs of its own, or fewer locks (see above). A mistake in it can then do more harm.");
     if (!yes || (d.node[two].t == WJ_TRUE && !second)) { vcol_addon_accept(look, 0, 0, NULL, 0); rc = CX_NONE; }
     else if ((why = vcol_addon_accept(look, 1, second, err, sizeof err))) rc = c_addon_bad(why, err);
-    else if (c_has(a, "off") && (why = vcol_addon_change(2, name ? name : "", NULL, NULL, err, sizeof err))) rc = c_addon_bad(why, err);
-    else c_note("%s is registered and switched %s", name ? name : "it", c_has(a, "off") ? "off" : "on");
-    free(name); wj_free(&d); vcol_addon_free(out);
+    else if (off && (why = vcol_addon_change(2, name ? name : "", NULL, NULL, err, sizeof err))) rc = c_addon_bad(why, err);
+    else c_note("%s is registered and switched %s", name ? name : "it", off ? "off" : "on");
+    (void)a; free(name); wj_free(&d); vcol_addon_free(out);
     return rc;
+}
+static int c_addon_add(const CArgs *a, const char *path) {
+    const char *with = c_opt(a, "with");
+    WJBuf set = {NULL, 0, 0};
+    for (uint32_t k = 0; k < a->nv; k++) if (!strcmp(a->v[k].o->name, "set")) { a->v[k].seen = 1; if (set.n) c_put(&set, " "); c_put(&set, a->v[k].val); }
+    wjb_put(&set, "", 1);
+    const int rc = c_addon_add_as(a, c_path(path), with ? c_path(with) : NULL, (const char *)set.p, c_has(a, "off"));
+    free(set.p);
+    return rc;
+}
+/* vcol addon sync: addon.json and the registry say the same afterwards. What was changed by hand is checked; what allows more is asked */
+static int c_addon_sync(const CArgs *a) {
+    const char *only = a->n > 1 ? a->pos[1] : NULL;                  /* vcol addon sync NAME: only this one */
+    char err[512] = "", *out = NULL;
+    int why, rc = CX_OK, done = 0, wrong = 0;
+    for (int round = 0;; round++) {
+        if ((why = vcol_addon_sync(1, NULL, &out, err, sizeof err))) return c_addon_bad(why, err);
+        if (round < 2 && strstr(out, "\"take over\"")) {
+            const int missing = strstr(out, "\"missing\":true") != NULL;
+            vcol_addon_free(out); out = NULL;
+            if (missing && !c_sure("addon.json is missing, so no add-on starts. Write all add-ons of the registry into a new one?")) return CX_NONE;
+            if ((why = vcol_addon_sync(3, NULL, &out, err, sizeof err))) return c_addon_bad(why, err);
+            if (strcmp(out, "0")) c_note("%s add-on(s) of the registry were written into addon.json", out);
+            vcol_addon_free(out); out = NULL;
+            continue;
+        }
+        break;
+    }
+    WJDoc d;
+    wj_init(&d);
+    const int64_t x = wj_parse(&d, (const uint8_t *)out, strlen(out));
+    if (x < 0 || d.node[x].t != WJ_ARR) { wj_free(&d); vcol_addon_free(out); return c_say(VU_E_OTHER, "the port for add-ons said something that makes no sense"); }
+    uint64_t c = (uint64_t)x + 1;
+    for (uint64_t k = 0, n = d.node[x].n; k < n; k++, c = wj_next(&d, c)) {
+        char *what = c_member_text(&d, (int64_t)c, "do"), *name = c_member_text(&d, (int64_t)c, "name"), *t = NULL;
+        const int64_t on = c_member(&d, (int64_t)c, "on"), wide = c_member(&d, (int64_t)c, "wider"), at = c_member(&d, (int64_t)c, "line");
+        const char *nm = name ? name : "";
+        int r = CX_OK;
+        if (!what || (only && strcmp(nm, only) && strcmp(what, "wrong"))) {}
+        else if (!strcmp(what, "wrong")) { t = c_member_text(&d, (int64_t)c, "why"); fprintf(stderr, "vcol: addon.json line %lld: %s%s%s\n", at >= 0 && d.node[at].t == WJ_INT ? (long long)d.node[at].v.i : 0ll, nm, *nm ? ": " : "", t ? t : ""); wrong++; }
+        else if (!strcmp(what, "later")) { t = c_member_text(&d, (int64_t)c, "why"); c_note("%s: %s", nm, t ? t : "not yet"); }
+        else if (!strcmp(what, "add")) {
+            char *path = c_member_text(&d, (int64_t)c, "path"), *with = c_member_text(&d, (int64_t)c, "with"), *cond = c_member_text(&d, (int64_t)c, "conditions");
+            c_note("%s is new in addon.json, or its program changed: it is copied, tried and asked about", nm);
+            r = c_addon_add_as(a, path ? path : "", with, cond ? cond : "", on >= 0 && d.node[on].t == WJ_FALSE);
+            free(path); free(with); free(cond); done++;
+        } else if (!strcmp(what, "set")) {
+            t = c_member_text(&d, (int64_t)c, "conditions");
+            if (wide >= 0 && d.node[wide].t == WJ_TRUE && !c_sure("addon.json lets %s do more than now: %s", nm, t && *t ? t : "no conditions")) r = CX_NONE;
+            else if ((why = vcol_addon_change(4, nm, t ? t : "", NULL, err, sizeof err))) r = c_addon_bad(why, err);
+            else { c_note("the conditions of %s are now those of addon.json", nm); done++; }
+        } else if (!strcmp(what, "on") || !strcmp(what, "off")) {
+            if ((why = vcol_addon_change(!strcmp(what, "on") ? 1 : 2, nm, NULL, NULL, err, sizeof err))) r = c_addon_bad(why, err); else { c_note("%s is switched %s, as addon.json says", nm, what); done++; }
+        } else if (!strcmp(what, "forget")) {
+            if ((why = vcol_addon_change(3, nm, NULL, NULL, err, sizeof err))) r = c_addon_bad(why, err); else { c_note("%s was taken out of addon.json: it is removed here as well", nm); done++; }
+        } else if (!strcmp(what, "confirm")) {
+            t = c_member_text(&d, (int64_t)c, "why");
+            if (!c_sure("%s\nIs the file that is there now the one you want to use?", t ? t : nm)) r = CX_NONE;
+            else if ((why = vcol_addon_sync(5, nm, NULL, err, sizeof err))) r = c_addon_bad(why, err);
+            else { c_note("%s is confirmed again: a new number and hash were drawn", nm); done++; }
+        } else if (!strcmp(what, "link")) {
+            if ((why = vcol_addon_sync(2, nm, NULL, err, sizeof err))) r = c_addon_bad(why, err); else { c_note("the link of %s is made anew", nm); done++; }
+        }
+        if (r != CX_OK && rc == CX_OK) rc = r;
+        free(what); free(name); free(t);
+    }
+    if (!done && !wrong && rc == CX_OK) c_note("addon.json and the registry say the same");
+    wj_free(&d); vcol_addon_free(out);
+    return rc != CX_OK ? rc : wrong ? CX_NONE : CX_OK;
 }
 static int c_addon_seconds(const CArgs *a, const char *option, double *out) {
     const char *s = c_opt(a, option);
@@ -130,14 +201,15 @@ static int c_addon_run(const CArgs *a) {
 }
 static int c_addon(CArgs *a) {
     static const struct { const char *name; uint32_t least, most; const char *use; } sub[] = {{"add", 1, 1, "PATH [--with PROGRAM] [--set CONDITIONS]"}, {"list", 0, 0, ""}, {"table", 0, 1, "[NAME]"}, {"test", 1, 1, "NAME"},
-        {"on", 1, 1, "NAME"}, {"off", 1, 1, "NAME"}, {"remove", 1, 1, "NAME"}, {"set", 2, 2, "NAME CONDITIONS"}, {"run", 3, 3, "NAME OPERATION FILE"}};
-    static const char *const list[] = {"name", "version", "state", "utilities", "conditions", "locks", "hardware", "starts programs", "licence", "source", "sha256", NULL}, *const tests[] = {"result", NULL};
+        {"on", 1, 1, "NAME"}, {"off", 1, 1, "NAME"}, {"remove", 1, 1, "NAME"}, {"set", 2, 2, "NAME CONDITIONS"}, {"run", 3, 3, "NAME OPERATION FILE"},
+        {"sync", 0, 1, "[NAME]"}, {"unlink", 1, 1, "NAME"}};
+    static const char *const list[] = {"name", "version", "state", "utilities", "conditions", "locks", "hardware", "starts programs", "licence", "source", "sha256", "addon.json", NULL}, *const tests[] = {"result", NULL};
     const char *what = a->pos[0], *name = a->n > 1 ? a->pos[1] : NULL;
     const int n = (int)(sizeof sub / sizeof *sub);
     char err[512] = "", *out = NULL;
     int k = 0, why, wider = 0;
     while (k < n && strcmp(sub[k].name, what)) k++;
-    if (k == n) return c_usage("'%s' is none of add, list, table, test, on, off, remove, set, run", what);
+    if (k == n) return c_usage("'%s' is none of add, list, table, test, on, off, remove, set, run, sync, unlink", what);
     if (a->n - 1 < sub[k].least || a->n - 1 > sub[k].most) return c_usage("vcol addon %s %s", what, sub[k].use);
     if ((why = vcol_addons_ready(err, sizeof err))) return c_addon_bad(why, err);
     switch (k) {
@@ -164,6 +236,11 @@ static int c_addon(CArgs *a) {
         if ((why = vcol_addon_change(4, name, a->pos[2], NULL, err, sizeof err))) return c_addon_bad(why, err);
         c_note("the conditions of %s are changed", name);
         return CX_OK;
-    default: return c_addon_run(a);
+    case 8: return c_addon_run(a);
+    case 9: return c_addon_sync(a);
+    default:
+        if ((why = vcol_addon_sync(4, name, NULL, err, sizeof err))) return c_addon_bad(why, err);
+        c_note("%s is unlinked: out of addon.json, and Vcol's copy of it is gone. What it was copied from stays", name);
+        return CX_OK;
     }
 }

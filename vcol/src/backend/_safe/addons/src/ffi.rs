@@ -41,6 +41,8 @@ pub struct VcolAddonSetup {
     pub quiet: Option<extern "C" fn()>,
     pub ask: Option<extern "C" fn(*const c_char, *const c_char) -> c_int>,
     pub log: Option<extern "C" fn(*const c_char)>,
+    /// The folder of addon.json, or null.
+    pub settings: *const c_char,
 }
 /// What is needed, about what, for whom, and when. 0 and null: not known.
 #[repr(C)]
@@ -153,7 +155,9 @@ pub unsafe extern "C" fn vcol_addon_setup(s: *const VcolAddonSetup, err: *mut c_
             let folder = PathBuf::from(needed(s.folder)?);
             if !folder.is_absolute() { return Err(Refusal::Invalid("the folder for add-ons needs a whole path".into())); }
             let asker = u8::try_from(s.asker).ok().and_then(|n| Asker::from_number(n).ok()).ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
-            registry::set_up(Setup { folder, launcher: text(s.launcher)?.map(PathBuf::from), asker, quiet: s.quiet, ask: s.ask, log: s.log });
+            let settings = text(s.settings)?.map(PathBuf::from);
+            if settings.as_ref().is_some_and(|p| !p.is_absolute()) { return Err(Refusal::Invalid("the folder of addon.json needs a whole path".into())); }
+            registry::set_up(Setup { folder, launcher: text(s.launcher)?.map(PathBuf::from), asker, quiet: s.quiet, ask: s.ask, log: s.log, settings });
             Ok(())
         });
     }
@@ -479,6 +483,98 @@ pub unsafe extern "C" fn vcol_addon_show(a: *const VcolAddonAsk, out: *mut *mut 
                 channels: a.channels, most_bytes: p.limits().bytes, threads: p.threads, devices: p.devices,
             };
             give(out, format!("{} {}", p.name(), p.row().translate(&v)?.join(" ")))
+        });
+    }
+    why
+}
+/* ---------------------------------------------------------------- addon.json (wishes.rs) */
+
+/// `what`: 1 what `vcol addon sync` has to do (JSON in `out`), 2 the link of `name` anew, 3 the registry into addon.json (`out`: how many), 4 unlink `name`, 5 confirm `name` again (a new random
+/// number and hash, after a question), 6 the check of all at the start of `vcol app` (`out`: [{"name", "why"}]), 7 where the key of addon.dat is (`out`, words). 0, or why not.
+///
+/// # Safety
+/// As `vcol_addon_look`; `out` can be written for 1, 3, 6 and 7.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_addon_sync(what: c_int, name: *const c_char, out: *mut *mut c_char, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            match what {
+                1 => give(out.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?, registry::plan()?),
+                2 => registry::relink(needed(name)?),
+                3 => { let n = registry::take_over()?; give(out.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?, n.to_string()) }
+                4 => registry::unlink(needed(name)?),
+                5 => registry::confirm(needed(name)?),
+                6 => give(out.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?, registry::scan()?),
+                7 => give(out.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?, crate::secrets::key_where().to_owned()),
+                _ => Err(Refusal::Invalid("invalid argument".into())),
+            }
+        });
+    }
+    why
+}
+/// A program of addon.json (LibreOffice, ffmpeg, git). `use_`: what for ("viewers", "versions"). `state`: 0 not there, 1 on (`out`: its path, for `vcol_addon_free`), 2 off. 0, or why not.
+///
+/// # Safety
+/// `settings`, `name`, `use_` end with a zero; `state` and `out` can be written.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_addon_program(settings: *const c_char, name: *const c_char, use_: *const c_char, state: *mut c_int, out: *mut *mut c_char, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let (state, out) = (state.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?, out.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?);
+            *out = std::ptr::null_mut();
+            // the folder of addon.dat is that of the registry: vcol_addons_ready has to come first, else the hash could not be checked
+            let private = registry::folder()?;
+            match crate::wishes::program(Path::new(needed(settings)?), Some(&private), needed(name)?, needed(use_)?)? {
+                crate::wishes::Program::Missing => { *state = 0; Ok(()) }
+                crate::wishes::Program::Off => { *state = 2; Ok(()) }
+                crate::wishes::Program::On(p) => { *state = 1; give(out, p.into_os_string().into_string().map_err(|_| Refusal::Invalid("a path that is not UTF-8".into()))?) }
+            }
+        });
+    }
+    why
+}
+/// Links a program in addon.json, with its link (`path`), or unlinks it (null). `uses`: "viewers" or "versions", for a new entry; may be null. 0, or why not.
+///
+/// # Safety
+/// The texts end with a zero; `path` and `uses` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_addon_program_set(settings: *const c_char, name: *const c_char, path: *const c_char, uses: *const c_char, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let u: Vec<&str> = text(uses)?.map(|u| u.split(',').filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+            crate::wishes::set_program(Path::new(needed(settings)?), Some(&registry::folder()?), needed(name)?, text(path)?.map(Path::new), &u)
+        });
+    }
+    why
+}
+/// Makes addon.json with nothing in it, if there is none; one that is there stays as it is. `made`: 1 when it was made now. 0, or why not.
+///
+/// # Safety
+/// `settings` ends with a zero; `made` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_addon_json_make(settings: *const c_char, made: *mut c_int, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let p = Path::new(needed(settings)?).join(crate::wishes::FILE);
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create_new(true);
+            #[cfg(unix)]
+            { use std::os::unix::fs::OpenOptionsExt; o.mode(0o600); }
+            let new = match o.open(&p) {
+                Ok(mut f) => { use std::io::Write; f.write_all(crate::wishes::EMPTY.as_bytes()).and_then(|()| f.sync_all()).map_err(|e| crate::io(&p, e))?; true }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(e) => return Err(crate::io(&p, e)),
+            };
+            if let Some(m) = made.as_mut() { *m = new.into(); }
+            Ok(())
         });
     }
     why

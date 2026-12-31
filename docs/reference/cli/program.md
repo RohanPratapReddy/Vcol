@@ -12,6 +12,7 @@ Help and setup.
 | [`completion`](#vcol-completion) | a script that lets Tab complete commands |
 | [`icon`](#vcol-icon) | the logo of Vcol as the icon of .vcol files |
 | [`version`](#vcol-version) | the version of this program |
+| [`setup`](#vcol-setup) | the folder `config/` with settings.json, addon.json and commands.json |
 
 ## `vcol help`
 
@@ -61,6 +62,32 @@ vcol version
 | Option | Meaning |
 |---|---|
 | `--all` | also what this build can do |
+
+## `vcol setup`
+
+The folder `config/` with settings.json, addon.json and commands.json.
+
+```text
+vcol setup [FOLDER]
+```
+
+Makes the folder `config/` beside this program, or in `FOLDER/config`, with three files that are empty at first:
+`settings.json` (settings of the program), `addon.json` (libraries and programs that are linked, see [add-ons](../../guides/add-ons.md#addonjson)) and
+`commands.json` (short commands of your own). A file that is there is never written over, so it can run again after every update. The installers run it.
+
+```text
+vcol setup                  beside this program
+vcol setup ~/Vcol           in ~/Vcol/config
+vcol setup --where          which config/ counts, and why
+```
+
+Which one counts: `VCOL_CONFIG_DIR`; else `config/` beside the program; else the folder that `vcol setup` named last; else the folder for
+settings of your account. A folder counts only when it is yours and no other account can write into it. Vcol's copies of add-ons, keys and
+approvals stay in the folder for settings of your account, closed to all others.
+
+| Option | Meaning |
+|---|---|
+| `--where` | which config/ counts, and why |
 
 ---
 

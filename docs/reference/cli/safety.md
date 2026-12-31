@@ -299,7 +299,12 @@ vcol addon table [NAME]                             each command of Vcol and wha
 vcol addon set NAME 'until=2027-06-30 threads=4'    other conditions, instead of those before
 vcol addon on|off|remove|test NAME
 vcol addon run NAME video.frames film.mp4 --to 2    one command by hand, as a query would use it
+vcol addon unlink NAME                              out of addon.json and of Vcol
+vcol addon sync                                     after you changed config/addon.json by hand: checks it and asks
 ```
+
+All of them stand in `config/addon.json` (`vcol setup --where` says which one), which you may also change by hand. What you delete
+there or switch off with `"on": false` does not start any more, at once. What you write there yourself starts only after `vcol addon sync`.
 
 Conditions. When: when=query\|any until=DATE hours=08-18 days=mon-fri. Where: where=cli,program,server in=FOLDER for-users=NAME on=linux.
 What: use=video,picture,sound,tags,detection utilities=.. codecs=.. How much: most-pixels=WxH longest=SECONDS memory=MIB seconds=N

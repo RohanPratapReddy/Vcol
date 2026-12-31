@@ -11,6 +11,12 @@ name = "vcol_addons"
 
 [dependencies]
 sha2 = "0.10.9"
+# addon.dat (src/secrets.rs): the same crates and versions as the seal of vcol-safe, so nothing new
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc"] }
+chacha20poly1305 = "0.10.1"
+hkdf = "0.12.4"
+ml-kem = { version = "0.3.3", default-features = false, features = ["alloc", "zeroize"] }
+zeroize = "1.9.1"
 
 [[example]]
 name = "plain"

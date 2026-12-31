@@ -14,7 +14,7 @@ The first of these that says something counts:
 4. a setting of the account;
 5. the usual value.
 
-The library reads no configuration file. What belongs to the data of a folder lies in its [`Config.vcol`](../formats/config-vcol.md).
+The library reads no configuration file except `addon.json` (below). What belongs to the data of a folder lies in its [`Config.vcol`](../formats/config-vcol.md).
 
 ## Library
 
@@ -61,6 +61,10 @@ Settings of a database for one connection are made with SQL:
 | Logs | `~/.local/state/vcol/logs` | `~/Library/Logs/vcol` | `%LOCALAPPDATA%\vcol\logs` | `VCOL_LOG_DIR` |
 | While it runs | `$XDG_RUNTIME_DIR/vcol` | `~/Library/Application Support/vcol/run` | `%LOCALAPPDATA%\vcol\run` | `VCOL_RUN_DIR` |
 | Temporary files | `$TMPDIR`, else `/var/tmp` | the same | the folder of the system | `VCOL_TMP_DIR` |
+
+### The folder `config/`
+
+`vcol setup` makes it, with `settings.json`, `addon.json` and `commands.json`. Which one counts: `VCOL_CONFIG_DIR`; else `config/` beside the program, when `settings.json` is in it; else the folder that `vcol setup` named last; else the folder for settings above. A folder that is not yours, or that others can write into, is passed over. `vcol setup --where` shows which one counts and why. In this version only `addon.json` is read; the other two are made empty, for later.
 
 On Linux the variables `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` are followed. New folders can only be opened by the account that made them.
 

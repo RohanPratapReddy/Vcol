@@ -13,7 +13,8 @@ class Home:
     def __init__(self, base, name):
         self.dir = os.path.join(base, name)
         os.makedirs(self.dir + "/cfg")
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith("VCOL")}
+        # no session bus: the key of addon.dat must not go into the keyring of whoever runs the tests
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("VCOL") and k not in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")}
         self.env.update(HOME=self.dir, XDG_CONFIG_HOME=self.dir + "/cfg", SECRET_OF_THE_USER="1")
 
     def __call__(self, *args, code=0, data=b"", timeout=60):
@@ -359,8 +360,311 @@ def again(h):
     h.sql(q, code=range(1, 9))
     assert "within an hour" in h.err, h.err
 
+
+# ---- addon.json and the folder config/ (.dmp/design/install-folder.md)
+def wish_file(h, d=None):
+    return os.path.join(d or h.dir + "/cfg/vcol", "addon.json")
+
+
+def wishes_of(h, d=None):
+    with open(wish_file(h, d)) as f:
+        return json.load(f)
+
+
+def put_wishes(h, w, d=None):
+    p = wish_file(h, d)
+    with open(p + ".new", "w") as f:
+        f.write(w if isinstance(w, str) else json.dumps(w, indent=2))
+    os.chmod(p + ".new", 0o600)
+    os.replace(p + ".new", p)
+
+
+def wishes(h):
+    """addon.json and the registry: what is deleted or switched off there stops at once; what is written there starts only after sync"""
+    f = h.write("t.txt", "colour: red\n")
+    run = lambda code=0: h("addon", "run", "plain", "tags.read", f, code=code)
+    h.add("plain")
+    w = wishes_of(h)
+    e = [x for x in w["addons"] if x["name"] == "plain"]
+    assert w["version"] == 1 and len(e) == 1 and e[0]["type"] == "wrapper" and e[0]["lang"] == "any" and e[0]["path"] == os.path.join(EXAMPLES, "plain"), w
+    link = os.path.join(h.dir, "cfg/vcol", e[0]["link"])
+    assert os.path.islink(link) and os.path.realpath(link).startswith(os.path.realpath(h.dir + "/cfg/vcol/addons")), link
+    assert oct(os.stat(wish_file(h)).st_mode & 0o777) == "0o600"
+    run()
+    # off by hand: at once, and the rest of the entry stays
+    e[0]["on"] = False
+    e[0]["note"] = "mine"
+    put_wishes(h, w)
+    run(code=range(1, 9))
+    assert "switched off in" in h.err, h.err
+    h("addon", "on", "plain")                                        # also changes addon.json, and only "on"
+    w = wishes_of(h)
+    assert "on" not in w["addons"][0] and w["addons"][0]["note"] == "mine", w
+    run()
+    # narrower by hand counts at once; sync takes it over without a question
+    w["addons"][0]["limits"] = {"where": "server"}
+    put_wishes(h, w)
+    run(code=range(1, 9))
+    h("addon", "sync")
+    assert "conditions of plain" in h.err, h.err
+    assert "where=server" in h("addon", "list", "--json"), h.out
+    # wider by hand: only after a yes
+    del w["addons"][0]["limits"]
+    put_wishes(h, w)
+    h("addon", "sync", code=(0, 1))
+    assert "where=server" in h("addon", "list", "--json"), "wider without a yes"
+    h("addon", "sync", "--yes")
+    run()
+    # a link that leads elsewhere
+    os.remove(link)
+    os.symlink("/bin/sh", link)
+    run(code=range(1, 9))
+    assert "leads elsewhere" in h.err, h.err
+    h("addon", "sync")
+    run()
+    # deleted by hand: at once; sync removes it here as well
+    put_wishes(h, {"version": 1, "addons": []})
+    run(code=range(1, 9))
+    assert "not in" in h.err, h.err
+    h("addon", "sync")
+    assert not [x for x in os.listdir(h.dir + "/cfg/vcol/addons") if x.startswith("plain")]
+    assert not os.path.lexists(link)
+    # written by hand: nothing starts before sync and a yes
+    put_wishes(h, {"version": 1, "addons": [{"name": "plain", "lang": "any", "type": "wrapper", "path": os.path.join(EXAMPLES, "plain"), "note": "by hand"}]})
+    run(code=range(1, 9))
+    h("addon", "sync", code=range(1, 9))                             # no terminal, no --yes: no
+    run(code=range(1, 9))
+    h("addon", "sync", "--yes")
+    run()
+    assert wishes_of(h)["addons"][0]["note"] == "by hand"
+    # mistakes: one entry is switched off with its line, the others go on; a file that is no JSON starts nothing and is not written over
+    w = wishes_of(h)
+    w["addons"].append({"name": "other", "lang": "go", "type": "wrapper", "path": "/x"})
+    put_wishes(h, w)
+    run()
+    h("addon", "sync", code=range(1, 9))
+    assert "line" in h.err and "lang 'go'" in h.err, h.err
+    put_wishes(h, '{"version": 1, "addons": [')
+    run(code=range(1, 9))
+    assert "no JSON" in h.err, h.err
+    h("addon", "off", "plain", code=range(1, 9))
+    assert open(wish_file(h)).read() == '{"version": 1, "addons": [', "a broken addon.json was written over"
+    put_wishes(h, {"version": 1, "addons": [{"name": "plain", "lang": "any", "type": "wrapper", "path": os.path.join(EXAMPLES, "plain"), "colour": "red"}]})
+    run(code=range(1, 9))
+    assert "colour" in h.err, h.err
+    # others may write to it: not read
+    put_wishes(h, {"version": 1, "addons": [{"name": "plain", "lang": "any", "type": "wrapper", "path": os.path.join(EXAMPLES, "plain")}]})
+    os.chmod(wish_file(h), 0o666)
+    run(code=range(1, 9))
+    assert "other accounts" in h.err, h.err
+    os.chmod(wish_file(h), 0o600)
+    h("addon", "sync", "--yes")
+    run()
+    # missing file: nothing starts; sync asks before it writes a new one
+    os.remove(wish_file(h))
+    run(code=range(1, 9))
+    assert "missing" in h.err, h.err
+    h("addon", "sync", code=range(1, 9))
+    h("addon", "sync", "--yes")
+    run()
+    # unlink: out of both, the source stays
+    h("addon", "unlink", "plain", "--yes")
+    assert wishes_of(h)["addons"] == [] and os.path.exists(os.path.join(EXAMPLES, "plain"))
+    run(code=range(1, 9))
+
+
+def upgrade(h):
+    """a registry from before addon.json goes on working, and is written into it once"""
+    f = h.write("t.txt", "colour: red\n")
+    h.add("plain")
+    os.remove(wish_file(h))
+    os.remove(h.dir + "/cfg/vcol/addons/addon.json.mark")
+    h("addon", "run", "plain", "tags.read", f)
+    h("addon", "sync")
+    assert [x["name"] for x in wishes_of(h)["addons"]] == ["plain"]
+    h("addon", "run", "plain", "tags.read", f)
+
+
+def setup(h):
+    """Vcol/ with the program and config/: three files, never written over; which config/ counts"""
+    f = h.write("t.txt", "colour: red\n")
+    h.add("plain")                                                   # in the folder of the account first
+    v = os.path.join(h.dir, "Vcol")
+    os.makedirs(v)
+    shutil.copy2(VCOL, v + "/vcol")
+    r = subprocess.run([v + "/vcol", "setup"], cwd=h.dir, env=h.env, capture_output=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    c = v + "/config"
+    for n in "settings.json", "addon.json", "commands.json":
+        assert oct(os.stat(c + "/" + n).st_mode & 0o777) == "0o600", n
+    assert oct(os.stat(c).st_mode & 0o777) == "0o700"
+    assert json.load(open(c + "/settings.json")) == {"version": 1}
+    # what was linked before stays linked, with a link of its own here
+    w = wishes_of(h, c)
+    assert [x["name"] for x in w["addons"]] == ["plain"], w
+    assert os.path.islink(c + "/links/plain"), os.listdir(c + "/links")
+    def where(prog, env=None):
+        r = subprocess.run([prog, "setup", "--where", "--json"], cwd=h.dir, env=env or h.env, capture_output=True, timeout=60)
+        assert r.returncode == 0, r.stderr
+        return {json.loads(x)["what"]: json.loads(x)["value"] for x in r.stdout.decode().splitlines()}
+    w1 = where(v + "/vcol")
+    assert w1["folder"] == c and w1["because"] == "beside the program", w1
+    w2 = where(VCOL)                                                 # another vcol of this account: named by setup
+    assert w2["folder"] == os.path.realpath(c) and w2["because"] == "named by vcol setup", w2
+    r = subprocess.run([v + "/vcol", "addon", "run", "plain", "tags.read", f], cwd=h.dir, env=h.env, capture_output=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    # never written over
+    with open(c + "/settings.json", "w") as x:
+        x.write('{"version": 1, "mine": true}\n')
+    r = subprocess.run([v + "/vcol", "setup"], cwd=h.dir, env=h.env, capture_output=True, timeout=60)
+    assert r.returncode == 0 and "mine" in open(c + "/settings.json").read(), r.stderr
+    # a folder that others can change is passed over
+    os.chmod(c, 0o770)
+    w3 = where(v + "/vcol")
+    assert w3["folder"] != c and "passed over" in w3, w3
+    os.chmod(c, 0o700)
+    # VCOL_CONFIG_DIR comes first
+    e = dict(h.env, VCOL_CONFIG_DIR=h.dir + "/own")
+    assert where(v + "/vcol", e)["because"] == "VCOL_CONFIG_DIR"
+
+
+def programs(h):
+    """LibreOffice, ffmpeg and git stand in addon.json; external.json is taken over once"""
+    os.makedirs(h.dir + "/cfg/vcol", exist_ok=True)
+    tool = h.write("tool", "#!/bin/sh\nexit 0\n")
+    os.chmod(tool, 0o755)
+    with open(h.dir + "/cfg/vcol/external.json", "w") as x:
+        json.dump({"ffmpeg": {"path": tool}, "libreoffice": {"path": tool}}, x)
+    h("external", "list", "--json", code=(0, 1))
+    w = wishes_of(h)
+    names = {x["name"]: x for x in w["addons"]}
+    assert set(names) == {"ffmpeg", "office"}, w
+    assert names["office"]["type"] == "program" and names["office"]["for"] == ["viewers"] and os.path.realpath(h.dir + "/cfg/vcol/" + names["office"]["link"]) == os.path.realpath(tool), w
+    assert os.path.exists(h.dir + "/cfg/vcol/external.json.taken") and not os.path.exists(h.dir + "/cfg/vcol/external.json")
+    # unlinked by hand: off at once
+    w["addons"] = [x for x in w["addons"] if x["name"] != "ffmpeg"]
+    put_wishes(h, w)
+    h("external", "list", "--json", code=(0, 1))
+    s = [json.loads(x) for x in h.out.splitlines() if x.strip()]
+    ff, lo = [x for x in s if "ffmpeg" in x["name"].lower()], [x for x in s if "libreoffice" in x["name"].lower()]
+    assert ff and not ff[0]["on"] and lo and lo[0]["on"], s
+    # a link that leads elsewhere is refused
+    os.remove(h.dir + "/cfg/vcol/links/office")
+    os.symlink("/bin/sh", h.dir + "/cfg/vcol/links/office")
+    h("office", h.write("a.txt", "x"), h.dir + "/a.pdf", code=range(1, 9))
+    assert "leads elsewhere" in h.err, h.err
+
+
+def hashes(h):
+    """hash and addon.dat: a changed entry, file or number does not start until sync has asked again"""
+    f = h.write("t.txt", "colour: red\n")
+    run = lambda code=0: h("addon", "run", "plain", "tags.read", f, code=code)
+    h.add("plain")
+    w = wishes_of(h)
+    hx = w["addons"][0]["hash"]
+    assert len(hx) == 64 and all(c in "0123456789abcdef" for c in hx), w
+    dat = h.dir + "/cfg/vcol/addons/addon.dat"
+    assert oct(os.stat(dat).st_mode & 0o777) == "0o600" and open(dat, "rb").read(8) == b"VCOLADT1"
+    assert b"plain" not in open(dat, "rb").read(), "the names stand in addon.dat in plain text"
+    run()
+    # the hash changed by hand
+    w["addons"][0]["hash"] = "0" * 64
+    put_wishes(h, w)
+    run(code=range(1, 9))
+    assert "somebody changed" in h.err, h.err
+    h("addon", "sync", code=range(1, 9))                              # no --yes: no
+    run(code=range(1, 9))
+    h("addon", "sync", "plain", "--yes")
+    assert wishes_of(h)["addons"][0]["hash"] not in ("0" * 64, hx), "no new number after the yes"
+    run()
+    # no hash: written by hand
+    w = wishes_of(h)
+    del w["addons"][0]["hash"]
+    put_wishes(h, w)
+    run(code=range(1, 9))
+    assert "by hand" in h.err, h.err
+    h("addon", "sync", "--yes")
+    run()
+    # addon.dat lost, or damaged: all are asked again, nothing else is lost
+    os.remove(dat)
+    run(code=range(1, 9))
+    assert "knows no number" in h.err, h.err
+    h("addon", "sync", "--yes")
+    run()
+    b = bytearray(open(dat, "rb").read())
+    b[-1] ^= 1
+    with open(dat, "wb") as x:
+        x.write(b)
+    os.chmod(dat, 0o600)
+    run(code=range(1, 9))
+    assert "addon.dat" in h.err, h.err
+    h("addon", "sync", "--yes")
+    run()
+    # where the key is
+    r = subprocess.run([VCOL, "setup", "--where", "--json"], cwd=h.dir, env=h.env, capture_output=True, timeout=60)
+    k = {json.loads(x)["what"]: json.loads(x)["value"] for x in r.stdout.decode().splitlines()}
+    assert "hidden in the program" in k["key of addon.dat"] or "Windows" in k["key of addon.dat"] or "Keychain" in k["key of addon.dat"], k
+    # a program: the file behind its link changed
+    os.makedirs(h.dir + "/bin")
+    tool = h.write("bin/ffmpeg", "#!/bin/sh\necho 'ffmpeg version 6.0 (a stand-in of the test)'\n")
+    probe = h.write("bin/ffprobe", "#!/bin/sh\necho 'ffprobe version 6.0 (a stand-in of the test)'\n")
+    os.chmod(tool, 0o755)
+    os.chmod(probe, 0o755)
+    h("external", "link", "ffmpeg", tool, "--yes")
+    assert len([x for x in wishes_of(h)["addons"] if x["name"] == "ffmpeg"][0]["hash"]) == 64, wishes_of(h)
+    with open(tool, "a") as x:
+        x.write("# another\n")
+    h("addon", "sync", code=range(1, 9))                              # asked, and no yes
+    assert "ffmpeg" in h.err and "another one" in h.err, h.err
+    h("addon", "sync", "ffmpeg", "--yes")
+    h("addon", "sync")
+    assert "say the same" in h.err, h.err
+    h("addon", "unlink", "plain", "--yes")
+    assert not any(x["name"] == "plain" for x in wishes_of(h)["addons"])
+
+
+def fresh(h):
+    """vcol setup on an account that never had an add-on"""
+    v = os.path.join(h.dir, "Vcol")
+    os.makedirs(v)
+    shutil.copy2(VCOL, v + "/vcol")
+    r = subprocess.run([v + "/vcol", "setup"], cwd=h.dir, env=h.env, capture_output=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert wishes_of(h, v + "/config") == {"version": 1, "addons": []}
+    assert oct(os.stat(h.dir + "/cfg/vcol/addons").st_mode & 0o777) == "0o700"
+
+
+def compilers(h):
+    """the compilers of vcol dev: all of external.json are taken over, also g++ and clang++ (names with '+')"""
+    os.makedirs(h.dir + "/cfg/vcol", exist_ok=True)
+    have = {k: shutil.which(k) for k in ("gcc", "g++")}
+    if not all(have.values()):
+        return
+    with open(h.dir + "/cfg/vcol/external.json", "w") as x:
+        json.dump({"code-gcc": {"path": have["gcc"]}, "code-g++": {"path": have["g++"]}}, x)
+    h("dev", "tools", "--json", code=(0, 1))
+    on = {}
+    for line in h.out.splitlines():
+        try:
+            j = json.loads(line)
+        except ValueError:
+            continue
+        for e in j if isinstance(j, list) else [j]:
+            if isinstance(e, dict) and "name" in e:
+                on[e["name"]] = e.get("on")
+    assert on.get("gcc") and on.get("g++"), (on, h.out[:2000], h.err)
+    w = {x["name"]: x for x in wishes_of(h)["addons"]}
+    assert set(w) == {"code-gcc", "code-gxx"} and w["code-gxx"]["for"] == ["code"], w
+    assert os.path.exists(h.dir + "/cfg/vcol/external.json.taken")
+    # switched off and on again by name, with a '+'
+    h("dev", "off", "g++")
+    assert "code-gxx" not in {x["name"] for x in wishes_of(h)["addons"]}
+    if shutil.which("clang++"):
+        h("dev", "on", "clang++", shutil.which("clang++"), "--yes")
+        assert "code-clangxx" in {x["name"] for x in wishes_of(h)["addons"]}
+
 if __name__ == "__main__":
-    tests = [commands, conditions, damaged, faults, films, others, again] + ([locks, orphans, helpers] if LINUX else [])
+    tests = [commands, conditions, damaged, faults, films, others, again, wishes, upgrade, setup, programs, hashes, fresh, compilers] + ([locks, orphans, helpers] if LINUX else [])
     if sys.argv[3:]:
         tests = [t for t in tests if t.__name__ in sys.argv[3:]]
     base, bad = tempfile.mkdtemp(prefix="ad"), 0

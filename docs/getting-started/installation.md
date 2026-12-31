@@ -92,12 +92,24 @@ This installs the shared and the static library, the headers, the programs `vcol
 | `VCOL_BUILD_STATIC` | `ON` | the static library |
 | `VCOL_BUILD_CLI` | `ON` | the programs `vcol` and `vcol-query` |
 | `VCOL_HARDENING` | `ON` | protection by the compiler and the linker |
+| `VCOL_FOLDER` | `OFF` | one folder: the programs, `LICENSE`, `NOTICE`, `README.md` and `config/` side by side |
+
+One folder of its own, for one account, without `sudo`:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DVCOL_FOLDER=ON
+cmake --build build --parallel
+cmake --install build --prefix ~/Vcol
+```
+
+`config/` holds `settings.json`, `addon.json` and `commands.json`; an update never writes over them. See [`vcol setup`](../reference/cli/program.md#vcol-setup).
 
 With Make, on Linux, macOS, BSD and MSYS2:
 
 ```bash
 make -f vcol/Makefile all
 sudo make -f vcol/Makefile install PREFIX=/usr/local
+make -f vcol/Makefile install-folder FOLDER=~/Vcol           # or: one folder of its own
 ```
 
 The SDKs:

@@ -1,7 +1,7 @@
 /* extern.c: programs of others that the user has downloaded: which one, whether it may be used, and how it is run. For ../libreoffice/libreoffice.c and ../ffmpeg/ffmpeg.c. Part of vcol.c, through libreoffice.c.
  *
  * NOTHING of these programs is in Vcol: no code, no header, no library that is linked or loaded, and Vcol never downloads one or proposes to. Each is off until the user of this account switches it on, by a question that no
- * file and no environment can put. The choice stands in CONFIG/external.json. The program then runs as one of its own and gets the names of files and options; that is all that passes between the two.
+ * file and no environment can put. The choice stands in config/addon.json (before 2026-12-31: CONFIG/external.json, which is taken over once). The program then runs as one of its own and gets the names of files and options; that is all that passes between the two.
  * Which licence and which patents count for the program that somebody downloads is between them and whoever made it.
  *
  * A program of others is run on files of others, so: no shell, a fixed list of arguments, a folder of its own that goes afterwards, few words of the environment, a limit of time, and the end of all it has started when it is
@@ -80,28 +80,76 @@ static int xtn_read(char **at, uint8_t **p, uint64_t *n, int make, char *err, si
     return vu_exists(*at) == 0 ? VU_OK : vu_get_file(*at, 1u << 16, p, n, err, errlen);
 }
 static char *xtn_text(const WJDoc *d, int64_t x) { return x >= 0 && d->node[x].t == WJ_STR ? vu_dup((const char *)d->text + d->node[x].v.s.a, (size_t)d->node[x].v.s.b) : NULL; }
+/* ---- since 2026-12-31 the choice stands in addon.json (utils/settings/settings.h, _safe/addons/src/wishes.rs), as {"name": "office" | "ffmpeg" | "git", "lang": "any", "type": "program", "path", "link",
+ * "hash", "for"}. A link in config/links/ leads to the program: nothing is searched. The hash (secrets.rs) says whether the file behind it is the one of the yes; one that differs does not start until
+ * vcol addon sync has asked again. The program is started by its path, after the check: on Linux too it is not started from the opened file yet (install-folder.md 4b). The user may change or delete the entry by hand. What stood in external.json is taken over once; that file is then external.json.taken */
+/* the name in addon.json: libreoffice is "office"; a '+' is not allowed in names there, so the compilers code-g++ and code-clang++ are code-gxx and code-clangxx */
+typedef struct { char s[64]; } XtnName;
+static XtnName xtn_entry_of(const char *key) {
+    XtnName n; size_t j = 0;
+    if (!strcmp(key, "libreoffice")) key = "office";
+    for (; *key && j + 1 < sizeof n.s; key++) n.s[j++] = *key == '+' ? 'x' : *key;
+    n.s[j] = 0;
+    return n;
+}
+#define xtn_entry(k) (xtn_entry_of((k)->key).s)
+/* what it is for: viewers; git: versions; the compilers of vcol dev (code-..., utils/versioning/external/code): code */
+static const char *xtn_for_of(const char *key) { return !strcmp(key, "git") ? "versions" : !strncmp(key, "code-", 5) ? "code" : "viewers"; }
+#define xtn_for(k) xtn_for_of((k)->key)
+/* the folder of addon.json; and the port for add-ons set up, since addon.dat (the numbers of the hashes) lies beside its registry, in the folder of this account */
+static int xtn_settings(char **out, char *err, size_t errlen) {
+    char *c = NULL; int rc = xtn_own(err, errlen);
+    if (!rc) rc = vos_dir(VOS_CONFIG, 1, &c, err, errlen);
+    free(c);
+    if (!rc) { const int why = vcol_addons_ready(err, errlen); if (why) rc = vcol_addons_code(why); }
+    return rc ? rc : vcol_settings_dir(1, out, NULL, err, errlen);
+}
+static int xtn_taken;                                                 /* external.json was looked at in this process (xtn_mu) */
+/* every program that stands in external.json, also the compilers of vcol dev; the file is renamed only when each of them stands in addon.json */
+static void xtn_take_over(const char *dir) {
+    char *at = NULL, e[300]; uint8_t *p = NULL; uint64_t n = 0; int all = 1;
+    pthread_mutex_lock(&xtn_mu);
+    if (xtn_taken) { pthread_mutex_unlock(&xtn_mu); return; }
+    xtn_taken = 1;
+    if (!xtn_read(&at, &p, &n, 0, e, sizeof e) && n) {
+        WJDoc d; wj_init(&d); const int64_t x = wj_parse(&d, p, n);
+        uint64_t *ks = NULL, *vs = NULL;
+        const uint32_t m = x >= 0 && d.node[x].t == WJ_OBJ ? wj_items(&d, (uint64_t)x, &ks, &vs) : 0;
+        for (uint32_t k = 0; k < m; k++) {
+            char key[64]; const uint64_t kl = d.node[ks[k]].v.s.b;
+            if (kl == 0 || kl >= sizeof key) { all = 0; continue; }
+            memcpy(key, d.text + d.node[ks[k]].v.s.a, kl); key[kl] = 0;
+            char *path = xtn_text(&d, ov_get(&d, (int64_t)vs[k], "path")), *was = NULL; int state = 0;
+            if (path) {
+                const XtnName nm = xtn_entry_of(key);
+                if (vcol_addon_program(dir, nm.s, xtn_for_of(key), &state, &was, e, sizeof e)) all = 0;
+                else if (state == 0 && vcol_addon_program_set(dir, nm.s, path, xtn_for_of(key), e, sizeof e)) all = 0;
+            }
+            vcol_addon_free(was); free(path);
+        }
+        free(ks); free(vs);
+        if (x < 0 || d.node[x].t != WJ_OBJ) all = 0;                  /* not JSON: it stays where it is */
+        wj_free(&d);
+        if (all) { char *to = vu_join(at, ".taken"); (void)v9_rename_replace(at, to); free(to); }
+    }
+    pthread_mutex_unlock(&xtn_mu);
+    free(at); free(p);
+}
 /* the program that is switched on; *out NULL: it is off */
 static int xtn_choice(const XtnKind *k, char **out, char *err, size_t errlen) {
-    char *at = NULL; uint8_t *p = NULL; uint64_t n = 0; *out = NULL;
-    pthread_mutex_lock(&xtn_mu); int rc = xtn_read(&at, &p, &n, 0, err, errlen); pthread_mutex_unlock(&xtn_mu);
-    if (!rc && n) {
-        WJDoc d; wj_init(&d); const int64_t x = wj_parse(&d, p, n);
-        if (x < 0) rc = vu_fail(err, errlen, VU_E_DATA, "%s: this is no JSON: %s", at, d.err); else *out = xtn_text(&d, ov_get(&d, ov_get(&d, x, k->key), "path"));
-        wj_free(&d);
-    }
-    free(at); free(p); return rc;
+    char *dir = NULL, *p = NULL; int state = 0; *out = NULL;
+    int rc = xtn_settings(&dir, err, errlen);
+    if (!rc) { xtn_take_over(dir); if (vcol_addon_program(dir, xtn_entry(k), xtn_for(k), &state, &p, err, errlen)) rc = VU_E_DATA; }
+    if (!rc && state == 1 && p) *out = v9_strdup(p);
+    vcol_addon_free(p); free(dir);
+    return rc;
 }
 static int xtn_choose(const XtnKind *k, const char *path, char *err, size_t errlen) {      /* NULL: off */
-    char *at = NULL; uint8_t *p = NULL; uint64_t n = 0; WJBuf o = {NULL, 0, 0}; int any = 0;
-    pthread_mutex_lock(&xtn_mu); int rc = xtn_read(&at, &p, &n, 1, err, errlen);
-    if (!rc) {
-        WJDoc d; wj_init(&d); const int64_t x = n ? wj_parse(&d, p, n) : -1; vu_s(&o, "{");
-        if (x >= 0 && d.node[x].t == WJ_OBJ) { uint64_t c = (uint64_t)x + 1; for (uint32_t i = 0; i < d.node[x].n; i += 2) { const uint64_t v = wj_next(&d, c); if (!ov_is(&d, (int64_t)c, k->key)) { if (any++) vu_s(&o, ","); wj_dump(&d, c, 0, &o); vu_s(&o, ":"); wj_dump(&d, v, 0, &o); } c = wj_next(&d, v); } }      /* the others stay */
-        wj_free(&d);
-        if (path) { vu_f(&o, "%s\"%s\":{\"path\":", any ? "," : "", k->key); if (wj_quote((const uint8_t *)path, strlen(path), 0, &o)) rc = vu_fail(err, errlen, VU_E_ARG, "the name of the program is no UTF-8"); vu_s(&o, "}"); }
-        vu_s(&o, "}\n"); if (!rc) rc = vu_put_file(at, o.p, o.n, VU_REPLACE, 0, err, errlen);
-    }
-    pthread_mutex_unlock(&xtn_mu); free(at); free(p); free(o.p); return rc;
+    char *dir = NULL;
+    int rc = xtn_settings(&dir, err, errlen);
+    if (!rc) { xtn_take_over(dir); if (vcol_addon_program_set(dir, xtn_entry(k), path, xtn_for(k), err, errlen)) rc = VU_E_IO; }
+    free(dir);
+    return rc;
 }
 /* before every use */
 static int xtn_use(const XtnKind *k, char **out, char *err, size_t errlen) {

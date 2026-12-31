@@ -11,6 +11,11 @@ include(CMakePackageConfigHelpers)
 option(VCOL_BUILD_SHARED "Build shared libvcol library" ON)
 option(VCOL_BUILD_STATIC "Build static libvcol library" ON)
 option(VCOL_BUILD_CLI "Build the program vcol for the terminal" ON)
+# One folder Vcol/ with the programs, LICENSE, NOTICE, README.md and config/ side by side (.dmp/design/install-folder.md): cmake --install build --prefix ~/Vcol
+option(VCOL_FOLDER "Install as one folder: programs, licence and config/ side by side" OFF)
+if(VCOL_FOLDER)
+    set(CMAKE_INSTALL_BINDIR ".")
+endif()
 set(VCOL_ZSTD_PREFIX "" CACHE PATH "Optional prefix containing include/zstd.h and lib/libzstd.*")
 
 find_package(Threads REQUIRED)
@@ -73,10 +78,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     list(APPEND VCOL_LINK_LIBS ${CMAKE_DL_LIBS})
 endif()
 if(APPLE)
-    list(APPEND VCOL_LINK_LIBS "-framework CoreServices")
+    list(APPEND VCOL_LINK_LIBS "-framework CoreServices" "-framework Security")
 endif()
 if(WIN32)
-    list(APPEND VCOL_LINK_LIBS advapi32 ws2_32 userenv ntdll dbghelp synchronization bcrypt shell32 ole32 uuid)
+    list(APPEND VCOL_LINK_LIBS advapi32 ws2_32 userenv ntdll dbghelp synchronization bcrypt crypt32 shell32 ole32 uuid)
 endif()
 
 # against overwritten stacks and changed return addresses, where the compiler has it; _FORTIFY_SOURCE is set in vcol.c
@@ -177,9 +182,9 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(VCOL_PC_LIBS_PRIVATE "-lvcol_safe_ffi -lzstd -lcrypto -lz -lm -ldl -lpthread")
 elseif(WIN32)
-    set(VCOL_PC_LIBS_PRIVATE "-lvcol_safe_ffi -lzstd -lcrypto -lz -ladvapi32 -lws2_32 -luserenv -lntdll -ldbghelp -lsynchronization -lbcrypt -lshell32 -lole32 -luuid")
+    set(VCOL_PC_LIBS_PRIVATE "-lvcol_safe_ffi -lzstd -lcrypto -lz -ladvapi32 -lws2_32 -luserenv -lntdll -ldbghelp -lsynchronization -lbcrypt -lcrypt32 -lshell32 -lole32 -luuid")
 elseif(APPLE)
-    set(VCOL_PC_LIBS_PRIVATE "-lvcol_safe_ffi -lzstd -lcrypto -lz -lm -lpthread -framework CoreServices")
+    set(VCOL_PC_LIBS_PRIVATE "-lvcol_safe_ffi -lzstd -lcrypto -lz -lm -lpthread -framework CoreServices -framework Security")
 else()
     set(VCOL_PC_LIBS_PRIVATE "-lvcol_safe_ffi -lzstd -lcrypto -lz -lm -lpthread")
 endif()
@@ -211,6 +216,40 @@ install(TARGETS ${VCOL_EXPORT_TARGETS}
 )
 
 install(FILES "${VCOL_SAFE_LIB}" DESTINATION ${CMAKE_INSTALL_LIBDIR})
+
+if(VCOL_FOLDER)
+    install(FILES LICENSE NOTICE README.md DESTINATION .)
+    # config/ with three empty files; one that is there is never written over (vcol setup does the same)
+    install(CODE [[
+        set(_c "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/config")
+        file(MAKE_DIRECTORY "${_c}/links")
+        if(NOT CMAKE_HOST_WIN32)
+            execute_process(COMMAND chmod 700 "${_c}" "${_c}/links")
+        endif()
+        foreach(_f settings.json commands.json addon.json)
+            if(NOT EXISTS "${_c}/${_f}")
+                if(_f STREQUAL "addon.json")
+                    file(WRITE "${_c}/${_f}" "{
+  "version": 1,
+  "addons": []
+}
+")
+                else()
+                    file(WRITE "${_c}/${_f}" "{
+  "version": 1
+}
+")
+                endif()
+                if(NOT CMAKE_HOST_WIN32)
+                    execute_process(COMMAND chmod 600 "${_c}/${_f}")
+                endif()
+                message(STATUS "Made: ${_c}/${_f}")
+            else()
+                message(STATUS "Kept: ${_c}/${_f}")
+            endif()
+        endforeach()
+    ]])
+endif()
 
 # vcol.h includes "utils/utils.h" and "db/db.h", which includes the other two
 install(FILES vcol/src/backend/utils/utils.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/utils)

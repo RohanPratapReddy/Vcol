@@ -979,6 +979,28 @@ static void wap_over(Wap *a) {                                         /* closin
     while (a->work) wap_work_drop(a, a->work);
     wap_mounts_end(a); wap_servers_free(a); wap_give_back(a);
 }
+/* At the start, before anything is used: every link of addon.json and every hash, checked at once (.dmp/design/install-folder.md 4b). Each one that would not start is told in a line; nothing is
+ * started or changed here. The pages do not show it yet (app.proto has no message for it): it is told where the program tells its notes, and written into the log */
+static void wap_addons_check(const WapServe *o) {
+    char e[512] = "", *out = NULL;
+    if (vcol_addons_ready(e, sizeof e) || vcol_addon_sync(6, NULL, &out, e, sizeof e) || !out) { vcol_addon_free(out); return; }
+    WJDoc d; wj_init(&d);
+    const int64_t x = wj_parse(&d, (const uint8_t *)out, strlen(out));
+    if (x >= 0 && d.node[x].t == WJ_ARR && d.node[x].n) {
+        uint64_t c = (uint64_t)x + 1;
+        for (uint64_t k = 0, n = d.node[x].n; k < n; k++, c = wj_next(&d, c)) {
+            const int64_t nm = ov_get(&d, (int64_t)c, "name"), why = ov_get(&d, (int64_t)c, "why");
+            char line[1400];
+            snprintf(line, sizeof line, "add-on %.*s does not start: %.*s",
+                nm >= 0 && d.node[nm].t == WJ_STR ? (int)d.node[nm].v.s.b : 1, nm >= 0 && d.node[nm].t == WJ_STR ? (const char *)d.text + d.node[nm].v.s.a : "?",
+                why >= 0 && d.node[why].t == WJ_STR ? (int)d.node[why].v.s.b : 1, why >= 0 && d.node[why].t == WJ_STR ? (const char *)d.text + d.node[why].v.s.a : "?");
+            if (o->said) o->said(o->ctx, line);
+            VCOL_LOG_WARN(VCOL_SUB_UTILS, "%s", line);
+        }
+        if (o->said) o->said(o->ctx, "vcol addon sync asks about each of them");
+    }
+    wj_free(&d); vcol_addon_free(out);
+}
 int wap_serve(const WapServe *o, char *err, size_t errlen) {
     VU_ERR; Wap a; VsoFd l[VSO_LISTENS]; uint32_t nl = 0; int rc = VU_OK; char at[128];
     if (!o || !o->nfolder || !o->stop || !o->ready) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
@@ -1001,6 +1023,7 @@ int wap_serve(const WapServe *o, char *err, size_t errlen) {
     }
     if (!rc) {
         snprintf(a.origin, sizeof a.origin, "http://%s", a.host); snprintf(at, sizeof at, "%s/#%s", a.origin, a.code);
+        wap_addons_check(o);
         wap_ready(&a);
         const uint32_t idle = o->idle_ms ? o->idle_ms : 30000;
         a.alone = sys_mono_ms(); a.code_until = a.alone + 30000;

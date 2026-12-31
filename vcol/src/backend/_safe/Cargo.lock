@@ -946,7 +946,12 @@ dependencies = [
 name = "vcol-addons"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
+ "chacha20poly1305",
+ "hkdf",
+ "ml-kem",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]

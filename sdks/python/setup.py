@@ -143,7 +143,7 @@ class BuildExt(build_ext):
             elif sys.platform.startswith("linux"):
                 e.libraries = list(e.libraries) + ["gcc_s"]
             elif sys.platform == "darwin":       # which programs open a file (utils/viewers/linker.c)
-                e.extra_link_args = list(e.extra_link_args or []) + ["-framework", "CoreServices"]
+                e.extra_link_args = list(e.extra_link_args or []) + ["-framework", "CoreServices", "-framework", "Security"]
         build_ext.build_extensions(self)
 
 

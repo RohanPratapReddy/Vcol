@@ -1,0 +1,171 @@
+/* settings.c: which config/ counts, and making it (settings.h). Part of vcol.c, which includes it after safe/box.c: the program vcol is known there.
+ * What is in addon.json is read and checked by the port in Rust (_safe/addons/src/wishes.rs); here only the folder is found and the files are made. */
+#include "settings.h"
+#include "../addons/addons.h"
+
+static const char *const vst_files[] = {"settings.json", "addon.json", "commands.json"};
+static const char vst_empty[] = "{\n  \"version\": 1\n}\n";               /* settings.json and commands.json; addon.json comes from the port */
+static const char vst_named[] = "settings-at";                        /* in the account's folder: the one that vcol setup has made */
+
+/* may it be taken? NULL: yes; else why not. A folder that others can change could hold an addon.json that starts their programs */
+static const char *vst_closed(const char *dir) {
+#ifdef _WIN32
+    V9Stat st;
+    return v9_stat(dir, &st) || !V9_ISDIR(st.st_mode) ? "it is no folder" : NULL;
+#else
+    struct stat st;
+    if (stat(dir, &st)) return "it is not there";
+    if (!S_ISDIR(st.st_mode)) return "it is no folder";
+    if (st.st_uid != geteuid()) return "it belongs to another account (settings of the administrator for everybody are not built yet)";
+    if (st.st_mode & 022) return "other accounts can write into it (chmod go-w repairs that)";
+    return NULL;
+#endif
+}
+/* the program vcol: what vcol_box_program was told, or VCOL_BOX. NULL: not known (a program in another language that has not said where vcol is) */
+static char *vst_program(void) {
+    char *p = NULL;
+    pthread_mutex_lock(&bx_mu);
+    const char *b = bx_prog ? bx_prog : sys_privileged() ? NULL : getenv("VCOL_BOX");
+    if (b && *b) p = v9_strdup(b);
+    pthread_mutex_unlock(&bx_mu);
+    if (!p) return NULL;
+    char full[PATH_MAX + 1];
+    char *r = v9_realpath(p, full) ? v9_strdup(full) : NULL;             /* links are followed: the folder is where the program really lies */
+    free(p);
+    return r;
+}
+static char *vst_beside(void) {                                       /* .../Vcol/config of the program; NULL: none known */
+    char *p = vst_program();
+    if (!p) return NULL;
+    char *slash = strrchr(p, '/');
+#ifdef _WIN32
+    char *back = strrchr(p, '\\'); if (back && (!slash || back > slash)) slash = back;
+#endif
+    char *r = NULL;
+    if (slash) { *slash = 0; r = vu_path(*p ? p : "/", "config"); }
+    free(p);
+    return r;
+}
+static int vst_is_file(const char *dir, const char *name) { char *p = vu_path(dir, name); const int r = vu_exists(p) == 1; free(p); return r; }
+/* the folder named by vcol setup; NULL: none, or it may not be taken (why) */
+static char *vst_named_dir(const char *account, const char **why) {
+    char *f = vu_path(account, vst_named), *r = NULL; uint8_t *b = NULL; uint64_t n = 0; char e[200];
+    *why = NULL;
+    if (vu_exists(f) == 1) {
+#ifndef _WIN32
+        struct stat st;
+        if (stat(f, &st) || st.st_uid != geteuid() || (st.st_mode & 022)) *why = "settings-at may be changed by other accounts";
+        else
+#endif
+        if (vu_get_file(f, 8192, &b, &n, e, sizeof e)) *why = "settings-at cannot be read";
+        else {
+            while (n && (b[n - 1] == '\n' || b[n - 1] == '\r')) b[--n] = 0;
+            if (!n || memchr(b, 0, (size_t)n) || memchr(b, '\n', (size_t)n)) *why = "settings-at does not hold one folder";
+            else r = vu_dup(b, (size_t)n);
+        }
+    }
+    free(b); free(f);
+    return r;
+}
+/* the whole search; passed: JSON of the folders that were passed over, may be NULL */
+static int vst_find(int make, char **out, int *how, WJBuf *passed, char *err, size_t errlen) {
+    char *d = NULL, *account = NULL; const char *why;
+    *out = NULL; if (how) *how = 0;
+#define VST_PASS(dir, text) do { if (passed) { if (passed->n > 1) vu_s(passed, ","); vu_s(passed, "{\"folder\":"); (void)wj_quote((const uint8_t *)(dir), strlen(dir), 0, passed); vu_s(passed, ",\"why\":"); (void)wj_quote((const uint8_t *)(text), strlen(text), 0, passed); vu_s(passed, "}"); } } while (0)
+    const char *env = sys_privileged() ? NULL : getenv("VCOL_CONFIG_DIR");
+    if (env && *env) { int rc = vos_dir(VOS_CONFIG, make, out, err, errlen); if (!rc && how) *how = VCOL_SETTINGS_ENV; return rc; }
+    if ((d = vst_beside())) {
+        if (!vst_is_file(d, "settings.json")) { { V9Stat st; if (!v9_stat(d, &st) && V9_ISDIR(st.st_mode)) VST_PASS(d, "settings.json is not in it"); } }
+        else if ((why = vst_closed(d))) VST_PASS(d, why);
+        else { *out = d; if (how) *how = VCOL_SETTINGS_BESIDE; return VU_OK; }
+        free(d); d = NULL;
+    }
+    int rc = vos_dir(VOS_CONFIG, 0, &account, err, errlen);
+    if (rc) return rc;
+    if ((d = vst_named_dir(account, &why))) {
+        const char *no = vst_closed(d);
+        if (!no) { free(account); *out = d; if (how) *how = VCOL_SETTINGS_NAMED; return VU_OK; }
+        VST_PASS(d, no); free(d);
+    } else if (why) VST_PASS(account, why);
+    free(account);
+    rc = vos_dir(VOS_CONFIG, make, out, err, errlen);
+    if (!rc && how) *how = VCOL_SETTINGS_ACCOUNT;
+    return rc;
+#undef VST_PASS
+}
+int vcol_settings_dir(int make, char **out, int *how, char *err, size_t errlen) { return vst_find(make, out, how, NULL, err, errlen); }
+
+int vcol_settings_where(char **out, char *err, size_t errlen) {
+    static const char *const said[] = {"", "VCOL_CONFIG_DIR", "beside the program", "named by vcol setup", "folder of the account"};
+    WJBuf passed = {NULL, 0, 0}, o = {NULL, 0, 0}; char *d = NULL, *own = NULL; int how = 0;
+    vu_s(&passed, "[");
+    int rc = vst_find(0, &d, &how, &passed, err, errlen);
+    vu_s(&passed, "]");
+    if (!rc) rc = vos_dir(VOS_CONFIG, 0, &own, err, errlen);
+    if (!rc) {
+        vu_s(&o, "{\"folder\":"); (void)wj_quote((const uint8_t *)d, strlen(d), 0, &o);
+        vu_f(&o, ",\"how\":\"%s\",\"files\":{", said[how > 0 && how < 5 ? how : 0]);
+        for (size_t k = 0; k < sizeof vst_files / sizeof *vst_files; k++) vu_f(&o, "%s\"%s\":%s", k ? "," : "", vst_files[k], vst_is_file(d, vst_files[k]) ? "true" : "false");
+        vu_s(&o, "},\"passed over\":"); wjb_put(&o, passed.p, passed.n);
+        vu_s(&o, ",\"private\":"); (void)wj_quote((const uint8_t *)own, strlen(own), 0, &o);
+        vu_s(&o, "}"); wjb_put(&o, "", 1);
+        *out = (char *)o.p; o.p = NULL;
+    }
+    free(o.p); free(passed.p); free(d); free(own);
+    return rc;
+}
+
+static int vst_make_file(const char *dir, const char *name, const char *text, int *made, char *err, size_t errlen) {      /* never over one that is there */
+    char *p = vu_path(dir, name); int rc = VU_OK; *made = 0;
+    const int fd = sys_open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_BINARY, 0600);
+    if (fd < 0) { if (errno != EEXIST) rc = VU_SYS(p); }
+    else { *made = 1; if (wall(fd, text, strlen(text), 0)) rc = VU_SYS(p); if (v9_close_fd(fd) && !rc) rc = VU_SYS(p); if (rc) (void)v9_unlink(p); }
+    free(p); return rc;
+}
+/* addon.json from the folder that counted before, when there was one: what was linked stays linked */
+static int vst_carry(const char *from, const char *to, int *made, char *err, size_t errlen) {
+    char *a = from ? vu_path(from, "addon.json") : NULL; uint8_t *b = NULL; uint64_t n = 0; int rc = VU_OK; *made = 0;
+    if (a && vu_exists(a) == 1 && !vu_get_file(a, 4u << 20, &b, &n, err, errlen)) rc = vst_make_file(to, "addon.json", (const char *)b, made, err, errlen);
+    free(a); free(b); return rc;
+}
+int vcol_settings_setup(const char *folder, char **out, char *err, size_t errlen) {
+    char *base = folder ? v9_strdup(folder) : NULL, *before = NULL, *account = NULL; int rc = VU_OK, named = 0;
+    WJBuf made = {NULL, 0, 0}, kept = {NULL, 0, 0}, o = {NULL, 0, 0};
+    *out = NULL;
+    if (!base) { char *b = vst_beside(); if (b) { base = vu_dup(b, strlen(b) - strlen("/config")); free(b); } }
+    if (!base) return vu_fail(err, errlen, VU_E_ARG, "where this program lies is not known here: name the folder, vcol setup FOLDER");
+    char *dir = vu_path(base, "config"), *links = vu_path(dir, "links");
+    { char e[300]; if (vst_find(0, &before, NULL, NULL, e, sizeof e)) before = NULL; }
+    if ((rc = vos_make(dir, err, errlen)) || (rc = vos_make(links, err, errlen))) goto done;
+    { const char *why = vst_closed(dir); if (why) { rc = vu_fail(err, errlen, VU_E_PERM, "%s: %s", dir, why); goto done; } }
+    vu_s(&made, "["); vu_s(&kept, "[");
+    for (size_t k = 0; k < sizeof vst_files / sizeof *vst_files && !rc; k++) {
+        int m = 0;
+        if (k == 1) {
+            if (!(rc = vst_carry(before && strcmp(before, dir) ? before : NULL, dir, &m, err, errlen)) && !m && vcol_addon_json_make(dir, &m, err, errlen)) rc = VU_E_IO;
+        } else rc = vst_make_file(dir, vst_files[k], vst_empty, &m, err, errlen);
+        WJBuf *b = m ? &made : &kept; if (b->n > 1) vu_s(b, ","); vu_f(b, "\"%s\"", vst_files[k]);
+    }
+    vu_s(&made, "]"); vu_s(&kept, "]");
+    if (rc) goto done;
+    /* other programs of this account (SDKs) find it through the account's folder, unless it is that folder */
+    if (!(rc = vos_dir(VOS_CONFIG, 1, &account, err, errlen))) {
+        char real_a[PATH_MAX + 1], real_d[PATH_MAX + 1];
+        const int same = v9_realpath(account, real_a) && v9_realpath(dir, real_d) && !strcmp(real_a, real_d);
+        if (!same) {
+            char *f = vu_path(account, vst_named), *t = vu_join(v9_realpath(dir, real_d) ? real_d : dir, "\n");
+            (void)v9_unlink(f);
+            int m = 0; rc = vst_make_file(account, vst_named, t, &m, err, errlen); named = !rc;
+            free(f); free(t);
+        }
+    }
+    if (!rc) {
+        vu_s(&o, "{\"folder\":"); (void)wj_quote((const uint8_t *)dir, strlen(dir), 0, &o);
+        vu_s(&o, ",\"made\":"); wjb_put(&o, made.p, made.n); vu_s(&o, ",\"kept\":"); wjb_put(&o, kept.p, kept.n);
+        vu_f(&o, ",\"named\":%s}", named ? "true" : "false"); wjb_put(&o, "", 1);
+        *out = (char *)o.p; o.p = NULL;
+    }
+done:
+    free(o.p); free(made.p); free(kept.p); free(base); free(dir); free(links); free(before); free(account);
+    return rc;
+}
