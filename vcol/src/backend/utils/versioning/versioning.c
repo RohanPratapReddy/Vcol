@@ -156,7 +156,7 @@ static int vvr_new(const char *lku, int write, Vvr **out, char *err, size_t errl
     v->stem = vu_dup(s, strlen(s) - (vvl_is_name(s) ? strlen(VVL_EXT) : 0)); v->sub = vvr_cat(v->stem, ".versions", "");
     {                                                                 /* ".../report.docx.kept/list.ver.lku" */
         char *up = vu_dup(lku, s > lku ? (size_t)(s - lku - 1) : 0);
-        if (!strcmp(s, VVF_LIST + 1) && vvr_ends(up, VVF_END)) {
+        if (!strcmp(s, &VVF_LIST[1]) && vvr_ends(up, VVF_END)) {
             const char *b = v9_base(up);
             free(v->dir); free(v->stem); free(v->sub);
             v->dir = vu_dup(up, (size_t)(b - up)); v->sub = v9_strdup(b); v->stem = vu_dup(b, strlen(b) - strlen(VVF_END));

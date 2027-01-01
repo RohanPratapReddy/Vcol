@@ -308,7 +308,7 @@ static const CCmd c_cmds[] = {
         "r read, w write (without it a c d u count for nothing), a append rows, c create columns, tables and entries, d delete, u update, v versions, p partitions.\n"
         "They keep programs from mistakes, not people from the file: who may write it can change them. Against people: vcol seal, or the permissions of the system.", co_perms, 1, ANY, CF_FILES, c_perms},
     {"audit", "Safety", "verify FILE", "is an audit trail whole and unchanged?", NULL, co_audit, 2, 2, 0, c_audit},
-    {"ver", "Versions", "FILE [WHAT ...]", "versions and branches of a dataset, like dev and main, beside the file", "init, status, log, show, tables, compare, who, verify, commit, branch, switch, path, stash, discard, merge, conflicts, resolve,\n"
+    {"ver", "Versions", "FILE [WHAT ...]", "versions of any file, kept beside it; of a dataset also branches, like dev and main", "For any file (report.docx, photo.jpg, film.mp4): init, commit, log, status, show, compare, back, export, drop, follow, label, keep, verify,\nclean, rebuild. Its versions stand in the folder report.docx.kept.\nFor tables and databases all of these:\ninit, status, log, show, tables, compare, who, verify, commit, branch, switch, path, stash, discard, merge, conflicts, resolve,\n"
         "finish, stop, rebase, pick, revert, squash, reset, label, export, complete, keep, clean, limits, rebuild\n\n"
         "  vcol ver sales.vcol init                            version 1 on main\n"
         "  vcol ver sales.vcol branch dev                      copies nothing\n"

@@ -130,6 +130,32 @@ check(ver(f, "init")[0] not in (0, 1), "init twice")
 check(ver(os.path.join(here, "nothing.txt"), "init")[0] == 4, "no file")
 check(ver(here, "init")[0] not in (0, 1) and not os.path.exists(here + ".kept"), "a folder is no file")
 
+# the changed lines of texts: what is said, done to the one, gives the other
+lt = os.path.join(here, "lines.txt")
+put(lt, b"Dear Ben,\nsee you on Monday\nAnna")
+good(lt, "init")
+put(lt, b"Dear Ben,\nsee you on Friday\nAnna")
+r = ver(lt, "compare", 1)
+check(r[0] == 1 and "- see you on Monday" in r[1] and "+ see you on Friday" in r[1] and "line 2" in r[1] and "Anna" not in r[1], "changed lines", r)
+for turn in range(40):
+    x = [str(rnd.randrange(6)) for _ in range(rnd.randrange(40))] if turn < 34 else [str(rnd.randrange(900)) for _ in range(rnd.randrange(900, 3000))]
+    y = [z for z in x if rnd.random() > .1] + ["end"]
+    for _ in range(rnd.randrange(5)):
+        y.insert(rnd.randrange(len(y) + 1), "new %d" % rnd.randrange(9))
+    put(lt, "".join(z + "\n" for z in x).encode())
+    ver(lt, "commit")
+    put(lt, "".join(z + "\n" for z in y).encode())
+    j = js(lt, "compare", js(lt, "log")[0]["version"])
+    made, at, ok = [], 0, True
+    for c in j["lines"]:
+        made += x[at:c["before"] - 1]
+        ok &= len(made) == c["after"] - 1 and x[c["before"] - 1:c["before"] - 1 + len(c["out"])] == c["out"] and len(c["in"]) == c["in_lines"]
+        made += c["in"]
+        at = c["before"] - 1 + len(c["out"])
+    check(ok and made + x[at:] == y, ("lines", turn), j)
+r = ver(f, "compare", 1, 2)
+check("different" in r[1] and "sha256" not in r[1], "no text", r)
+
 # marks, dropping
 good(f, "label", "sent", 1)
 good(f, "keep", 2)

@@ -333,11 +333,12 @@ static int wu_bring_file(const WuAsk *q, Vvr *v, const char *path, uint64_t vers
 static int wu_bring(const WuAsk *q, Vvr *v, uint64_t version, WJBuf *out) {       /* everything, and that is a version of its own */
     char *work = NULL; V9Stat st; const int64_t b = vvr_branch_row(v, NULL, WU_ERR(q)); const uint64_t w = b < 0 ? VVL_NONE : vvl_branches(v->p, NULL)[b].work; if (v->kind == VVR_FILE) work = vvf_work_path(v); else if (w != VVL_NONE) { const PlkFile *f = &vvl_files(v->p, NULL)[w]; char *name = vu_dup(vvl_text(v->p, f->name_off), f->name_len); work = vvr_full(v, name); free(name); }
     const int gone = work && v9_stat(work, &st) && errno == ENOENT; free(work);      /* it was deleted: there is nothing to keep */
+    V9Part tell; v9_part_begin(&tell, "bringing back", 100); v9_part_room(&tell, 40);
     int rc = gone ? VU_OK : wu_keep(q, v, "was"); if (rc == VU_E_CORRUPT && v->kind != VVR_FILE) { rc = VU_OK; *q->err = 0; }      /* damaged: vvr_back puts it aside */
-    if (!rc) rc = vvr_back(v, version, NULL, NULL, NULL, WU_ERR(q));
-    if (rc) return rc;
+    v9_part_to(&tell, 40); v9_part_room(&tell, 50); if (!rc) rc = vvr_back(v, version, NULL, NULL, NULL, WU_ERR(q));
+    v9_part_to(&tell, 90); v9_part_room(&tell, 10); if (rc) { v9_part_end(&tell); return rc; }
     if (v->aside) { vu_s(out, "{"); wu_q(out, "aside", v->aside); vu_s(out, "}"); }
-    return wu_keep(q, v, "note");
+    rc = wu_keep(q, v, "note"); v9_part_end(&tell); return rc;
 }
 
 static int wu_older(WuAsk *q, WJBuf *out) {
@@ -349,7 +350,7 @@ static int wu_older(WuAsk *q, WJBuf *out) {
     if (wu_is(q, "commit")) whb_lend(q, path);
     const int now = wu_yes(q, "now"); db = wu_text(q, "database"); table = wu_text(q, "table"); uint64_t version = 0;
     if (wu_is(q, "init") && wu_kind(path, NULL) == WU_DATASET) { W5FileTables t; memset(&t, 0, sizeof t); if (!w5file_tables(path, &t, WU_ERR(q)) && t.named) rc = vu_fail(WU_ERR(q), VU_E_UNSUPPORTED, "a plain file whose tables have names of their own cannot keep versions yet: make a database of it first"); w5file_tables_free(&t); }
-    vvf_go = wu_go; vvf_who = q;                                      /* a film takes its time: the page hears how far it is, and can stop it */
+    vvf_go = wu_stop; vvf_who = q; if (v9_work && !v9_work->see) v9_work->see = wu_see;      /* a film takes its time: the page hears how far it is, and can stop it */
     if (!rc && wu_is(q, "follow")) { char *was = wu_text(q, "was"); if (!was || strpbrk(was, "/\\")) rc = vu_fail(WU_ERR(q), VU_E_ARG, "what was it called, in this folder?"); free(was); }
     if (rc) {}
     else if (wu_is(q, "is")) vu_s(out, vvr_is(path) ? "true" : "false");
@@ -386,5 +387,5 @@ static int wu_older(WuAsk *q, WJBuf *out) {
         }
     }
     if (v) vvr_close(v);
-    vvf_go = NULL; vvf_who = NULL; free(path); free(other); free(db); free(table); return rc;
+    vvf_go = NULL; vvf_who = NULL; if (v9_work && v9_work->see == wu_see) v9_work->see = NULL; free(path); free(other); free(db); free(table); return rc;
 }

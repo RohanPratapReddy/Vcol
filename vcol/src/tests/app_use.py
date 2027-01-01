@@ -1532,6 +1532,30 @@ def anyfile(d):                          # versions of files that are no Vcol fi
         if what == "cut":
             with open(at("cut (damaged).vcol"), "rb") as x:
                 assert x.read() == whole[:len(whole) // 2]
+    with open(at("film.mp4"), "wb") as x:    # a large one tells how far it is, and can be stopped
+        for _ in range(30):
+            x.write(os.urandom(10 ** 7))
+    v = Use(p, "versions", "film.mp4")
+
+    def heard(do, **k):
+        a = p.ask(36, (1, "versions"), (2, 0), (3, "film.mp4"), (4, json.dumps({"do": do, **k})))
+        return [(one(one(x, 20), 2, 0), one(one(x, 20), 3, 0)) for x in a if one(x, 20) is not None]
+    for do, k in (("init", {"note": "a"}), ("bring", {"version": 1, "was": "x", "note": "y"})):
+        h = heard(do, **k)
+        print("   ", do, [round(100 * a / b) for a, b in h if b])
+        h = [a / b for a, b in h if b]
+        assert len(h) >= 3 and h == sorted(h), h
+    with open(at("film.mp4"), "r+b") as x:
+        x.write(os.urandom(299 * 10 ** 6))
+    no = p.send(36, (1, "versions"), (2, 0), (3, "film.mp4"), (4, json.dumps({"do": "commit", "note": "no"})))
+    time.sleep(0.9)
+    t = time.monotonic()
+    p.send(CANCEL, (1, no))
+    assert "stopped" in str(refused(p.wait, no))
+    print("    stopped after %.1f s" % (time.monotonic() - t))
+    assert v("brief")["versions"] == 1 and v("verify")["bad"] == 0
+    v("commit", note="now")
+    assert v("brief")["versions"] == 2 and v("verify")["bad"] == 0
     put(at("broken.vcol"), b"nothing of it")
     refused(Use(p, "versions", "broken.vcol"), "brief")
     with open(at("t.vcol"), "rb") as i:

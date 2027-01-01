@@ -15,7 +15,7 @@ typedef int vvf_filever_part_of_vcol_c;
 
 typedef struct { uint8_t sha[32]; uint64_t size; int64_t mtime; uint32_t mode; } VvfNow;
 typedef struct { uint64_t number; char *path; uint64_t size; int64_t mtime; uint32_t mode; } VvfIn;      /* its place in the store */
-/* how far it is, for who waits for a large file: set by the thread that calls, for its own calls */
+/* not 0: somebody wants it to stop. Set by the thread that calls, for its own calls; how far it is, v9_part tells */
 static _Thread_local VacGo vvf_go;
 static _Thread_local void *vvf_who;
 
@@ -35,15 +35,18 @@ static int vvf_now(const char *path, VvfNow *o, char *err, size_t errlen) {
     int rc = v9_fstat(fd, &a) ? VU_SYS(path) : !V9_ISREG(a.st_mode) ? vu_fail(err, errlen, VU_E_ARG, "%s: this is no file", v9_base(path)) : VU_OK;
     Sha s;
     sha_init_big(&s);
+    V9Part tell;
+    v9_part_begin(&tell, "reading", (uint64_t)a.st_size);
     uint8_t *buf = (uint8_t *)box_xmalloc(1 << 20);
     uint64_t n = 0;
     while (!rc) {
         const int64_t k = v9_read(fd, buf, 1 << 20);
         if (k < 0) { rc = VU_SYS(path); break; }
         if (!k) break;
-        sha_update(&s, buf, (uint64_t)k); n += (uint64_t)k;
+        sha_update(&s, buf, (uint64_t)k); n += (uint64_t)k; v9_part_add(&tell, (uint64_t)k);
         if (vvf_go && vvf_go(vvf_who, n, (uint64_t)a.st_size)) rc = vu_fail(err, errlen, VU_E_OTHER, "stopped");
     }
+    v9_part_end(&tell);
     sha_final(&s, o->sha);
     if (!rc && (v9_fstat(fd, &b) || b.st_size != a.st_size || vu_mtime_ns(&b) != vu_mtime_ns(&a) || n != (uint64_t)a.st_size))
         rc = vu_fail(err, errlen, VU_E_BUSY, "%s is being written at this moment: try again when that is done. Nothing was changed", v9_base(path));
@@ -67,7 +70,7 @@ static int vvf_untouched(const Vvr *v, const V9Stat *st) {
 
 static int vvf_open(const Vvr *v, int write, Vac **a, char *err, size_t errlen) {
     char *p = vvf_store_path(v);
-    const VacOpen o = {.flags = write ? VAC_WRITE : 0};
+    const VacOpen o = {.flags = write ? VAC_WRITE : 0, .idle_ms = UINT32_MAX};
     int rc = vu_exists(p) != 1 ? vu_fail(err, errlen, VU_E_NOTFOUND, "%s: the store with the kept contents is missing", p) : vac_open(p, &o, a, err, errlen);
     free(p);
     return rc;
@@ -88,27 +91,31 @@ static int vvf_at(Vac *a, uint64_t number, VvfIn *o, char *err, size_t errlen) {
     if (vac_list(a, n, 1, vvf_see, o, e, sizeof e) || !o->path) return vu_fail(err, errlen, VU_E_CORRUPT, "version %llu: its content is missing in the store", VVD_U(number));
     return VU_OK;
 }
-typedef struct { Sha s; FILE *f; uint64_t n, all; int bad; } VvfSink;
+typedef struct { Sha s; FILE *f; uint8_t *p; uint64_t n, all; int bad; V9Part tell; } VvfSink;
 static int vvf_sink(void *who, const uint8_t *p, uint64_t n) {
     VvfSink *s = (VvfSink *)who;
     if (s->f && n && fwrite(p, 1, (size_t)n, s->f) != (size_t)n) { s->bad = 1; return 1; }
-    sha_update(&s->s, p, n); s->n += n;
+    if (s->p) { if (n > s->all - s->n) { s->bad = 1; return 1; } if (n) memcpy(s->p + s->n, p, (size_t)n); }
+    sha_update(&s->s, p, n); s->n += n; v9_part_add(&s->tell, n);
     return vvf_go ? vvf_go(vvf_who, s->n, s->all) : 0;
 }
 /* the content of a version through its SHA-256, and into the new file `to` (NULL: only looked at) */
-static int vvf_take(Vac *a, const VvfIn *in, const uint8_t sha[32], const char *to, char *err, size_t errlen) {
+static int vvf_take_as(Vac *a, const VvfIn *in, const uint8_t sha[32], const char *to, uint8_t *mem, char *err, size_t errlen) {      /* mem: or into in->size bytes */
     VvfSink s;
     uint8_t h[32];
     memset(&s, 0, sizeof s);
-    sha_init_big(&s.s); s.all = in->size;
+    sha_init_big(&s.s); s.all = in->size; s.p = mem;
     if (to && !(s.f = v9_fopen(to, "wb"))) return VU_SYS(to);
+    v9_part_begin(&s.tell, to ? "writing" : "checking", in->size);
     int rc = vac_show(a, in->path, 0, VAC_NONE, vvf_sink, &s, err, errlen);
+    v9_part_end(&s.tell);
     if (s.f && fclose(s.f)) s.bad = 1;
-    if (s.bad) rc = vu_fail(err, errlen, VU_E_IO, "%s cannot be written: is the disk full?", to);
+    if (s.bad) rc = to ? vu_fail(err, errlen, VU_E_IO, "%s cannot be written: is the disk full?", to) : vu_fail(err, errlen, VU_E_CORRUPT, "version %llu is longer than its list says", VVD_U(in->number));
     sha_final(&s.s, h);
     if (!rc && memcmp(h, sha, 32)) rc = vu_fail(err, errlen, VU_E_CORRUPT, "version %llu: its content in the store is not what was kept", VVD_U(in->number));
     return rc;
 }
+static int vvf_take(Vac *a, const VvfIn *in, const uint8_t sha[32], const char *to, char *err, size_t errlen) { return vvf_take_as(a, in, sha, to, NULL, err, errlen); }
 /* the file where a version can be read without being taken out: the store, and the name in it. free both */
 static int vvf_inside(Vvr *v, uint64_t version, char **store, char **in, char *err, size_t errlen) {
     Vac *a = NULL; VvfIn i;
@@ -123,8 +130,10 @@ static int vvf_inside(Vvr *v, uint64_t version, char **store, char **in, char *e
 /* the file as it is goes into the store as version `number`; like: the version that it is likely to be close to, 0: none */
 static int vvf_keep(Vvr *v, const char *path, uint64_t number, uint64_t like, VvfNow *now, char *err, size_t errlen) {
     Vac *a = NULL;
+    V9Part tell;
+    v9_part_begin(&tell, "keeping", 100);                             /* opening tells nothing of its own */
     int rc = vvf_open(v, 1, &a, err, errlen);
-    if (rc) return rc;
+    if (rc) { v9_part_end(&tell); return rc; }
     char n[24], *at, *real = sys_is_link(path) ? v9_realpath(path, NULL) : v9_strdup(path);      /* what a link leads to, not the link */
     snprintf(n, sizeof n, "%llu/", VVD_U(number));
     at = vvr_cat(n, v->stem, "");
@@ -132,13 +141,15 @@ static int vvf_keep(Vvr *v, const char *path, uint64_t number, uint64_t like, Vv
     memset(&old, 0, sizeof old);
     if (like) { char e[200]; if (vvf_at(a, like, &old, e, sizeof e)) old.path = NULL; }
     for (int turn = 0;; turn++) {                                     /* somebody may be saving it right now */
+        v9_part_room(&tell, 75);
         VacReport r = {0};
         VvfIn in = {0};
         VvfNow then;
         const VacPut p = {.path = at, .from = real, .like = old.path};
-        const VacPack o = {.go = vvf_go, .who = vvf_who};
+        const VacPack o = {.flags = VAC_STEPS, .go = vvf_go, .who = vvf_who};      /* only who has the branch writes the store */
         if (!(rc = vac_put(a, &p, 1, &o, &r, err, errlen)) && r.n) rc = vu_fail(err, errlen, r.note[0].code ? r.note[0].code : VU_E_IO, "%s: %s", v->stem, r.note[0].text ? r.note[0].text : "it cannot be read");
         vac_report_free(&r);
+        v9_part_room(&tell, 25);
         if (!rc && !(rc = vvf_at(a, number, &in, err, errlen)) && (rc = vvf_take(a, &in, now->sha, NULL, err, errlen)) == VU_E_CORRUPT) rc = VU_E_CONFLICT;
         free(in.path);
         if (!rc) { V9Stat st; if (v9_stat(real, &st) || (uint64_t)st.st_size != now->size || vu_mtime_ns(&st) != now->mtime) rc = VU_E_CONFLICT; }
@@ -148,6 +159,7 @@ static int vvf_keep(Vvr *v, const char *path, uint64_t number, uint64_t like, Vv
         if ((rc = vvf_now(real, &then, err, errlen)) && rc != VU_E_BUSY) break;
         *now = then;
     }
+    v9_part_end(&tell);
     free(old.path); free(at); free(real);
     return vvf_shut(a, rc, err, errlen);
 }
@@ -196,6 +208,8 @@ static int vvf_init(const char *path, const VvrInit *o, Vvr **out, char *err, si
     vvf_names(&v, path);
     memset(&id, 0, sizeof id); memset(f, 0, sizeof f);
     id.kind = VVR_FILE; id.form = 1;
+    V9Part tell;
+    v9_part_begin(&tell, "keeping", 100); v9_part_room(&tell, 15);
     int rc = vvf_now(path, &now, err, errlen), locked = 0;
     char *store = vvf_store_path(&v), *in = vvf_cat(&v, "branch-0");
     if (!rc) rc = pgen_random(id.family, 16, err, errlen);
@@ -204,13 +218,16 @@ static int vvf_init(const char *path, const VvrInit *o, Vvr **out, char *err, si
     if (!rc && vu_exists(v.lku) == 1) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s has versions already", v.stem);
     if (!rc && vvf_lost_list(&v)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: there are versions of this file without their list: rebuild makes it again", v.sub);
     if (!rc && vu_exists(store) == 1) vvr_drop_file(store);           /* of an init that was killed: no version stands in it that says who it is */
-    if (!rc && !(rc = vvf_new_store(&v, err, errlen)) && !(rc = vvf_keep(&v, path, 1, 0, &now, err, errlen))) {
+    if (!rc) rc = vvf_new_store(&v, err, errlen);
+    v9_part_room(&tell, 85);
+    if (!rc && !(rc = vvf_keep(&v, path, 1, 0, &now, err, errlen))) {
         const int64_t time = vu_now_ms();
         vvf_rows(1, time, &id, &now, &f[0], &x);
         f[0].name_off = t.n; f[0].name_len = 1; vu_s(&t, "1");
         x.note_off = t.n; x.note_len = (uint32_t)strlen(note); x.author_len = (uint32_t)strlen(author); vu_s(&t, note); vu_s(&t, author);
         if (!(rc = vvf_about(&v, 1, VVL_NONE, time, branch, author, note, &f[0], err, errlen))) rc = vvf_write_list(&v, &id, f, 1, &x, 1, &now, branch, time, 2, &t, err, errlen);
     }
+    v9_part_end(&tell);
     if (locked) w5box_unlock(&l);
     if (rc && rc != VU_E_EXISTS && vu_exists(v.lku) != 1) {           /* nothing of it stays */
         char *ab = vvr_about_path(&v, 1), *sub = vvr_full(&v, v.sub), *lock = vvr_cat(in, ".lock", "");
@@ -232,11 +249,14 @@ static int vvf_commit(Vvr *v, const VvrCommit *o, uint64_t *version, char *err, 
     VvlVersion x;
     VvlId id;
     VvrRec r = {0};
+    V9Part tell;
+    v9_part_begin(&tell, "keeping", 100); v9_part_room(&tell, 15);
     int rc = vu_exists(path) != 1 ? vvf_lost(v, err, errlen) : vvf_now(path, &now, err, errlen), same = 0;
     for (int k = 0; rc == VU_E_BUSY && k < 4; k++) { v9_sleep_ms(200u << k); rc = vvf_now(path, &now, err, errlen); }
     if (!rc) rc = vvl_id_get(vvf_newest(v)->id, &id, err, errlen);
     const uint64_t n = vvl_head(v->p)->next_version;                  /* only who has the branch gives numbers, and there is one branch */
     if (!rc) same = !memcmp(now.sha, vvf_newest(v)->hash, 32) && !(o->flags & VVR_FULL);
+    v9_part_room(&tell, 85);
     if (!rc && !same) rc = vvf_keep(v, path, n, newest, &now, err, errlen);
     if (!rc && !same && !memcmp(now.sha, vvf_newest(v)->hash, 32) && !(o->flags & VVR_FULL)) same = 1;      /* it was brought back while we read */
     if (!rc && !same) { vvf_rows(n, vu_now_ms(), &id, &now, &f, &x); rc = vvf_about(v, n, newest, x.time, branch, author, note, &f, err, errlen); }
@@ -263,6 +283,7 @@ static int vvf_commit(Vvr *v, const VvrCommit *o, uint64_t *version, char *err, 
         rc = vvr_rec_end(&r, rc, err, errlen);
         if (!rc && same) rc = 1;
     }
+    v9_part_end(&tell);
     if (!rc && version) *version = n;
     free(path); free(branch);
     return rc;
@@ -308,6 +329,8 @@ static int vvf_back(Vvr *v, uint64_t version, int lose, char *err, size_t errlen
     V9Stat st;
     const int there = real && !v9_stat(real, &st);
     int rc = !real ? vvf_lost(v, err, errlen) : !tmp ? vu_fail(err, errlen, VU_E_IO, "no random bytes") : vvr_ver_ok(v, version, err, errlen);
+    V9Part tell;
+    v9_part_begin(&tell, "bringing back", 100); v9_part_room(&tell, 25);
     if (!rc && there) {
         const int fd = v9_open(real, (O_RDWR | O_CLOEXEC) | O_BINARY);      /* only tried */
         if (fd < 0) rc = errno == EACCES || errno == EPERM || errno == EROFS || errno == ETXTBSY || errno == EBUSY ? vu_fail(err, errlen, VU_E_PERM, "%s cannot be written: it is read-only, or open in another program. Allow writing, or close it there. Nothing was changed", v->stem) : VU_SYS(real);
@@ -319,6 +342,7 @@ static int vvf_back(Vvr *v, uint64_t version, int lose, char *err, size_t errlen
             if (!kept) rc = vu_fail(err, errlen, VU_E_CONFLICT, "%s has changes that are in no version: keep them first. Nothing was changed", v->stem);
         }
     }
+    v9_part_room(&tell, 75);
     if (!rc && !(rc = vvf_write(v, version, tmp, 1, err, errlen))) {
 #ifndef _WIN32
         if (there) { if (chmod(tmp, (mode_t)now.mode)) rc = VU_SYS(tmp); (void)!chown(tmp, st.st_uid, st.st_gid); }      /* its own rights stay; another owner only root can give */
@@ -329,6 +353,7 @@ static int vvf_back(Vvr *v, uint64_t version, int lose, char *err, size_t errlen
         if (!rc && v9_rename_replace(tmp, real)) rc = errno == EACCES || errno == EPERM || errno == EBUSY ? vu_fail(err, errlen, VU_E_BUSY, "%s is open in another program: close it there, and try again. Nothing was changed", v->stem) : VU_SYS(real);
         if (!rc) { char *d = vu_dir_of(real); v9_fsync_dir(d); free(d); }
     }
+    v9_part_end(&tell);
     if (tmp) v9_unlink(tmp);
     free(path); free(real); free(tmp);
     return rc;
@@ -360,6 +385,93 @@ static int vvf_status(Vvr *v, WJBuf *out, int *changed, char *err, size_t errlen
     return VU_OK;
 }
 static void vvf_say(const PlkFile *f, WJBuf *out) { char h[65]; hex(f->hash, 32, h); vu_f(out, "\"size\":%llu,\"mtime\":%lld,\"sha256\":\"%s\"", VVD_U(f->size), (long long)((int64_t)f->gen / 1000000), h); }
+/* ---- two texts, line by line */
+#define VVF_TEXT (8u << 20)                                           /* larger ones are only said to be different */
+#define VVF_LINES 2000u                                               /* so many changed lines are looked for; beyond, and for the rest, the whole stretch is one change */
+typedef struct { const uint8_t *p; uint64_t n; } VvfLine;
+static VvfLine *vvf_split(const uint8_t *p, uint64_t n, uint64_t *count) {
+    uint64_t m = 0, at = 0;
+    for (uint64_t k = 0; k < n; k++) m += p[k] == '\n';
+    VvfLine *l = (VvfLine *)box_xmalloc((size_t)(m + 2) * sizeof *l);
+    m = 0;
+    while (at < n) { const uint8_t *e = (const uint8_t *)memchr(p + at, '\n', (size_t)(n - at)); const uint64_t z = e ? (uint64_t)(e - p) : n; l[m++] = (VvfLine){p + at, z - at}; at = z + 1; }
+    *count = m;
+    return l;
+}
+static int vvf_eq(const VvfLine *a, const VvfLine *b) { return a->n == b->n && !memcmp(a->p, b->p, (size_t)a->n); }
+static void vvf_change(WJBuf *out, uint64_t *n, uint64_t *left, const VvfLine *x, uint64_t a, uint64_t a1, const VvfLine *y, uint64_t b, uint64_t b1) {
+    if (a == a1 && b == b1) return;
+    vu_f(out, "%s{\"before\":%llu,\"after\":%llu,\"out\":[", (*n)++ ? "," : "", VVD_U(a + 1), VVD_U(b + 1));
+    for (uint64_t k = a; k < a1 && *left; k++, --*left) { vu_s(out, k > a ? "," : ""); vvr_qn(out, (const char *)x[k].p, x[k].n); }
+    vu_s(out, "],\"in\":[");
+    for (uint64_t k = b; k < b1 && *left; k++, --*left) { vu_s(out, k > b ? "," : ""); vvr_qn(out, (const char *)y[k].p, y[k].n); }
+    vu_f(out, "],\"out_lines\":%llu,\"in_lines\":%llu}", VVD_U(a1 - a), VVD_U(b1 - b));
+}
+/* the shortest way from one to the other (Myers 1986), with all its rounds kept to walk back */
+static void vvf_lines(const uint8_t *p, uint64_t np, const uint8_t *q, uint64_t nq, WJBuf *out) {
+    uint64_t nx, ny, lo = 0, hi = 0, n = 0, left = VVF_LINES;
+    VvfLine *x = vvf_split(p, np, &nx), *y = vvf_split(q, nq, &ny);
+    while (lo < nx && lo < ny && vvf_eq(&x[lo], &y[lo])) lo++;
+    while (hi < nx - lo && hi < ny - lo && vvf_eq(&x[nx - 1 - hi], &y[ny - 1 - hi])) hi++;
+    const int64_t a = (int64_t)(nx - lo - hi), b = (int64_t)(ny - lo - hi), most = a + b < (int64_t)VVF_LINES ? a + b : (int64_t)VVF_LINES;
+    const VvfLine *s = x + lo, *t = y + lo;
+    int64_t **v = (int64_t **)box_xcalloc((size_t)(most + 2) * sizeof *v), d, end = -1;
+    for (d = 0; d <= most && end < 0; d++) {                          /* v[d][k + d]: how far in s on the diagonal k after d changes */
+        v[d] = (int64_t *)box_xmalloc((size_t)(2 * d + 1) * sizeof **v);
+        for (int64_t k = -d; k <= d; k += 2) {
+            const int64_t *w = d ? v[d - 1] : NULL, e = d - 1;
+            int64_t i = !d ? 0 : k == -d || (k != d && w[k - 1 + e] < w[k + 1 + e]) ? w[k + 1 + e] : w[k - 1 + e] + 1;
+            while (i < a && i - k < b && i >= 0 && i - k >= 0 && vvf_eq(&s[i], &t[i - k])) i++;
+            v[d][k + d] = i;
+            if (i >= a && i - k >= b) { end = d; break; }
+        }
+    }
+    vu_s(out, "[");
+    if (end < 0) vvf_change(out, &n, &left, x, lo, lo + (uint64_t)a, y, lo, lo + (uint64_t)b);
+    else {
+        uint8_t *gone = (uint8_t *)box_xcalloc((size_t)a + 1), *come = (uint8_t *)box_xcalloc((size_t)b + 1);
+        int64_t k = a - b;
+        for (d = end; d > 0; d--) {
+            const int64_t *w = v[d - 1], e = d - 1;
+            const int down = k == -d || (k != d && w[k - 1 + e] < w[k + 1 + e]);
+            const int64_t z = down ? w[k + 1 + e] : w[k - 1 + e];
+            if (down) { const int64_t c = z - (k + 1); if (c >= 0 && c < b) come[c] = 1; k++; } else { if (z >= 0 && z < a) gone[z] = 1; k--; }
+        }
+        for (int64_t g = 0, h = 0; g < a || h < b;) {
+            const int64_t g0 = g, h0 = h;
+            while (g < a && gone[g]) g++;
+            while (h < b && come[h]) h++;
+            if (g == g0 && h == h0) { g++; h++; continue; }
+            vvf_change(out, &n, &left, x, lo + (uint64_t)g0, lo + (uint64_t)g, y, lo + (uint64_t)h0, lo + (uint64_t)h);
+        }
+        free(gone); free(come);
+    }
+    vu_s(out, "]");
+    for (d = 0; d <= most; d++) free(v[d]);
+    free(v); free(x); free(y);
+}
+/* the bytes of a version, or of the file as it is, when they may be text. NULL: they are none */
+static uint8_t *vvf_text(Vvr *v, uint64_t version, const PlkFile *f) {
+    if (f->size > VVF_TEXT) return NULL;
+    uint8_t *p = (uint8_t *)box_xmalloc((size_t)f->size + 1);
+    char e[300];
+    int rc = VU_OK;
+    if (version == VVR_NONE) {
+        char *path = vvf_work_path(v);
+        FILE *i = v9_fopen(path, "rb");
+        uint8_t h[32];
+        if (!i || fread(p, 1, (size_t)f->size, i) != (size_t)f->size) rc = VU_E_IO;
+        if (i) fclose(i);
+        if (!rc) { Sha s; sha_init_big(&s); sha_update(&s, p, f->size); sha_final(&s, h); if (memcmp(h, f->hash, 32)) rc = VU_E_BUSY; }
+        free(path);
+    } else {
+        Vac *a = NULL; VvfIn in = {0};
+        if (!(rc = vvf_open(v, 0, &a, e, sizeof e)) && !(rc = vvf_at(a, version, &in, e, sizeof e))) rc = in.size == f->size ? vvf_take_as(a, &in, f->hash, NULL, p, e, sizeof e) : VU_E_CORRUPT;
+        free(in.path); rc = vvf_shut(a, rc, e, sizeof e);
+    }
+    if (rc || memchr(p, 0, (size_t)f->size) || !wj_utf8(p, f->size)) { free(p); return NULL; }
+    return p;
+}
 static int vvf_compare(Vvr *v, uint64_t a, uint64_t b, WJBuf *out, char *err, size_t errlen) {      /* b VVR_NONE: the file as it is */
     PlkFile x, y;
     int rc = vvr_ver_ok(v, a, err, errlen);
@@ -367,8 +479,16 @@ static int vvf_compare(Vvr *v, uint64_t a, uint64_t b, WJBuf *out, char *err, si
     x = vvl_files(v->p, NULL)[vvr_ver(v, a)->file];
     if (b != VVR_NONE) y = vvl_files(v->p, NULL)[vvr_ver(v, b)->file];
     else { char *p = vvf_work_path(v); VvfNow now; rc = vu_exists(p) != 1 ? vvf_lost(v, err, errlen) : vvf_now(p, &now, err, errlen); free(p); if (rc) return rc; vvf_facts(&now, &y); }
-    vu_s(out, "{\"tables\":[],\"before\":{"); vvf_say(&x, out); vu_s(out, "},\"after\":{"); vvf_say(&y, out); vu_s(out, "}}");
-    return memcmp(x.hash, y.hash, 32) != 0;
+    vu_s(out, "{\"tables\":[],\"before\":{"); vvf_say(&x, out); vu_s(out, "},\"after\":{"); vvf_say(&y, out);
+    const int other = memcmp(x.hash, y.hash, 32) != 0;
+    vu_f(out, "},\"same\":%s", other ? "false" : "true");
+    if (other) {                                                      /* a text: the changed lines, as numbers of lines from 1 on */
+        uint8_t *p = vvf_text(v, a, &x), *q = p ? vvf_text(v, b, &y) : NULL;
+        if (p && q) { vu_s(out, ",\"lines\":"); vvf_lines(p, x.size, q, y.size, out); }
+        free(p); free(q);
+    }
+    vu_s(out, "}");
+    return other;
 }
 
 /* ================================================================ care */
@@ -393,9 +513,10 @@ static int vvf_sweep(Vvr *v, int dry, uint64_t *n, WJBuf *names, char *err, size
         one[0] = s; gone++;
         if (!dry) { rc = vac_remove(a, one, 1, NULL, err, errlen); char *ab = vvr_about_path(v, num); v9_unlink(ab); free(ab); }
     }
-    if (!rc && !dry && gone) rc = vac_clean(a, NULL, err, errlen);
+    VacCleaned c = {0};
+    if (!rc && !dry) rc = vac_clean(a, &c, err, errlen);              /* also what a program left that was killed */
     rc = vvf_shut(a, rc, err, errlen);
-    if (!rc && !dry && gone) {                                        /* smaller too. Somebody who reads it right now only puts that off */
+    if (!rc && !dry && (gone || c.bytes_gone || c.groups_gone)) {                                        /* smaller too. Somebody who reads it right now only puts that off */
         Vdb *d = NULL; const VdbOpt o = {0};
         if (!vdb_open(store, &o, &d, e, sizeof e)) { (void)vdb_vacuum(d, NULL, e, sizeof e); (void)vdb_close(d, e, sizeof e); }
     }

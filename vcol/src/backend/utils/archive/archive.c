@@ -759,7 +759,7 @@ typedef struct { uint64_t of, at, len; int kind; uint64_t a, off; } VapLoc;     
 typedef struct VapNode VapNode;
 typedef struct {                                                      /* bytes that are cut and sorted into groups */
     const uint8_t *p; uint64_t n; uint8_t *own;
-    uint64_t ref;                                                     /* an old content: only found in, never written. 0: new */
+    uint64_t ref, refat;                                              /* an old content, and where in it these bytes begin: only found in, never written. 0: new */
     int shape; uint32_t width, near_, far_;
     const char *name; uint64_t order;
     VapLoc *loc; uint64_t nloc, caploc;
@@ -1329,7 +1329,7 @@ static int vap_cut(VapJob *j, VapItems *l, char *err, size_t errlen) {
         if (p[k].of == VAC_NONE) { vap_loc(i, (VapLoc){0, p[k].off, p[k].len, VAX_P_GROUP, 0, 0}); continue; }
         VapItem *o = l->i[p[k].of];
         i->used |= 1; o->used |= 1;
-        if (o->ref) vap_loc(i, (VapLoc){0, p[k].off, p[k].len, VAX_P_CONTENT, o->ref, p[k].at});
+        if (o->ref) vap_loc(i, (VapLoc){0, p[k].off, p[k].len, VAX_P_CONTENT, o->ref, o->refat + p[k].at});
         else vap_loc(i, (VapLoc){(uint64_t)(uintptr_t)o, p[k].off, p[k].len, VAP_ITEM, 0, p[k].at});
     }
     free(p); free(b);
@@ -1475,7 +1475,27 @@ static int vap_load_all(VapJob *j, VapLoad *l, uint64_t n, char *err, size_t err
     return rc;
 }
 /* files of up to VAC_PIECE bytes each, or one piece of a larger one (big: its parts so far) */
-typedef struct { VaxPart *part; uint64_t n, cap; } VapBig;
+typedef struct { VaxPart *part; uint64_t n, cap; uint64_t at; int64_t moved; } VapBig;      /* at: where the next piece begins; moved: how far its bytes stand behind those of the older content */
+/* one piece of a larger file: the stretch of the older content where its bytes will be, if they moved by less than VAC_MOVED since the piece before */
+#define VAC_MOVED (16ull << 20)
+static void vap_ref_near(VapJob *j, VapItems *l, uint64_t id, int64_t at, uint64_t n) {
+    const VaxIndex *ix = vac_ix(j->old);
+    const VaxContent *c = vax_content(ix, id);
+    if (!c || !c->size || vac_steps(ix, c) > 4) return;
+    for (uint32_t k = 0; k < c->nparts; k++) { const int kind = ix->part[c->first + k].kind; if (kind != VAX_P_GROUP && kind != VAX_P_ZEROS && kind != VAX_P_CONTENT) return; }
+    const uint64_t lo = at > (int64_t)VAC_MOVED ? (uint64_t)at - VAC_MOVED : 0;
+    if (lo >= c->size) return;
+    const int64_t end = at + (int64_t)(n + VAC_MOVED);
+    if (end <= (int64_t)lo) return;
+    const uint64_t m = ((uint64_t)end < c->size ? (uint64_t)end : c->size) - lo;
+    VagIds w = {0};
+    char e[200];
+    uint8_t *p = NULL;
+    vag_need(ix, c, lo, m, &w);
+    if (!vag_load(j->old, &w, NULL, e, sizeof e) && (p = (uint8_t *)big_alloc((size_t)m + 1)) && vag_range(j->old, ix, c, lo, m, p, j->old->threads, e, sizeof e)) { free(p); p = NULL; }      /* damaged: then it is no help */
+    free(w.id);
+    if (p) { VapItem *i = vap_item(l, p, m, p, NULL); i->ref = id; i->refat = lo; }
+}
 static int vap_pack_nodes(VapJob *j, VapNode **x, uint64_t n, VapItems *l, char *err, size_t errlen) {
     int64_t left = 0; uint64_t bytes = 0;
     for (uint64_t k = 0; k < n; k++) bytes += x[k]->n;
@@ -1536,6 +1556,7 @@ static int vap_piece(VapJob *j, VapIn *in, uint8_t *p, uint64_t n, VapBig *big, 
     VapNode *x = vap_node(p, n, p, in->name, 0);
     const uint64_t was = j->flags;
     j->flags |= VAC_NO_OPEN;                                          /* streams would be cut in the middle */
+    if (j->old && in->old) vap_ref_near(j, &it, in->old, (int64_t)big->at - big->moved, n);
     int rc = vap_pack_nodes(j, &x, 1, &it, err, errlen);
     j->flags = was;
     if (!rc) {
@@ -1544,6 +1565,8 @@ static int vap_piece(VapJob *j, VapIn *in, uint8_t *p, uint64_t n, VapBig *big, 
         else { x->id = vap_emit(j, x, NULL, NULL); VAC_PUSH(big->part, big->n, big->cap, ((VaxPart){VAX_P_CONTENT, x->id, 0, 0, n})); }
         if (x->way == VAP_PLAIN) { for (uint64_t k = first; k < j->npart; k++) VAC_PUSH(big->part, big->n, big->cap, j->part[k]); j->npart = first; }
     }
+    if (!rc && x->item) for (uint64_t k = x->item->nloc; k--;) if (x->item->loc[k].kind == VAX_P_CONTENT && x->item->loc[k].a == in->old) { big->moved = (int64_t)(big->at + x->item->loc[k].at) - (int64_t)x->item->loc[k].off; break; }
+    big->at += n;
     vap_node_free(x); vap_items_free(&it);
     return rc;
 }
@@ -1591,7 +1614,7 @@ static int vap_big(VapJob *j, VapIn *in, VapFlush flush, void *who, char *err, s
             uint64_t sum = 0;
             int64_t m = 1;
             in->n = (uint64_t)a.st_size;
-            while (!z.rc && m > 0 && sum <= in->n) { m = vap_fill(fd, p, 8u << 20); if (m > 0) { sum += (uint64_t)m; vac_sum_add(&z.sum, p, (uint64_t)m); vap_pieces_put(&z, p, (uint64_t)m, 0); } }
+            while (!z.rc && m > 0 && sum <= in->n) { m = vap_fill(fd, p, 8u << 20); if (m > 0) { sum += (uint64_t)m; vac_sum_add(&z.sum, p, (uint64_t)m); vap_pieces_put(&z, p, (uint64_t)m, 0); } if (!z.rc && j->o->go && j->o->go(j->o->who, sum < in->n ? sum : in->n, j->total)) z.rc = vu_fail(err, errlen, VU_E_OTHER, "stopped by the caller"); }
             if (m < 0) { in->rc = sys_classify(errno); in->why = vac_dup(sys_strerror(errno)); }
             else if (!z.rc && (sum != in->n || vap_stat(fd, &b, &t) || a.st_size != b.st_size || s != t)) { in->rc = VU_E_CONFLICT; in->why = vac_dup("it was changed while it was read"); }
             else if (!z.rc) vap_pieces_put(&z, NULL, 0, 1);
@@ -2391,9 +2414,20 @@ static void vak_done(VaoEnts *l, const VapIn *in, VacReport *r) {     /* what co
 }
 
 static int vao_done(int rc, char *err, size_t errlen) { if (!rc && errlen) err[0] = 0; return rc; }
+static int vak_flush(void *who, VapJob *j, char *err, size_t errlen);
+typedef struct { Vac *a; uint64_t c, g, r; } VakFlush;                /* so much of the job is written */
+static int vac_put_step(void *who, VapJob *j, char *err, size_t errlen) {      /* vac_put holds the state; for the commit it is let go */
+    VakFlush *f = (VakFlush *)who;
+    vac_let(f->a);
+    int rc = vak_flush(f, j, err, errlen);
+    char e[300];
+    const int h = vac_hold(f->a, 0, e, sizeof e);
+    if (h < 0) { f->a->held++; return rc ? rc : vu_fail(err, errlen, h, "%s", e); }      /* the caller lets go of it */
+    return rc;
+}
 int vac_put(Vac *a, const VacPut *item, uint64_t n, const VacPack *o, VacReport *report, char *err, size_t errlen) {
     VU_ERR;
-    int rc = vac_may(a, err, errlen), gone = 1;
+    int rc = vac_may(a, err, errlen), gone = 1, steps = 0;
     if (rc) return rc;
     if (n && !item) return vu_fail(err, errlen, VU_E_ARG, "nothing to put into the archive");
     if (o && o->flags & VAC_FEC) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "an archive cannot have repair bytes yet");
@@ -2452,12 +2486,27 @@ int vac_put(Vac *a, const VacPut *item, uint64_t n, const VacPack *o, VacReport 
                 else if (e->kind == VAC_FILE && n == 1 && op->put.n == 1 && item[0].like && !vax_path(vac_ix(a), item[0].like, &folder, &file, why, sizeof why) && file != VAC_NONE) in[e->in].old = vac_ix(a)->file[file].content;
             }
             if (!rc) rc = vac_allows(a, need, err, errlen);
-            vap_begin(&op->job, o, a, total, &r);
-            if (!rc) rc = vap_run(&op->job, in, nin, NULL, NULL, err, errlen);
+            if (!rc && o && o->flags & VAC_STEPS && nin == 1 && op->put.n == 1 && total > VAC_PIECE && !a->in) {
+                VapJob j;
+                VakFlush f = {a, 0, 0, 0};
+                const uint64_t base = a->ix.next.content;
+                memset(&j, 0, sizeof j);
+                vap_begin(&j, o, a, total, &r);
+                rc = vap_run(&j, in, nin, vac_put_step, &f, err, errlen);
+                if (!rc && !in[0].rc) rc = vac_put_step(&f, &j, err, errlen);
+                if (!rc && in[0].content >= VAC_NEW) in[0].content = in[0].content - VAC_NEW + base;      /* it is in the file */
+                op->job.packed = j.packed;
+                steps = f.g && (rc || in[0].rc);
+                vap_free(&j);
+            } else {
+                vap_begin(&op->job, o, a, total, &r);
+                if (!rc) rc = vap_run(&op->job, in, nin, NULL, NULL, err, errlen);
+            }
         }
         if (!rc) { vak_done(&op->put, in, &r); r.packed = op->job.packed; }
         if (in) vap_in_free(in, nin);
         vac_let(a);
+        if (steps) { char e[300]; (void)vac_clean(a, NULL, e, sizeof e); }      /* pieces of a file that was not read to its end */
         if (rc) { vao_free(op); vac_report_free(&r); return rc; }
         const int out = !a->in;
         rc = vao_do(a, op, &gone, &r, err, errlen);
@@ -2886,7 +2935,6 @@ static int vak_copy(void *who, const char *path, uint64_t folder, uint64_t file)
     VAC_PUSH(c->l->e, c->l->n, c->l->cap, e);
     return 0;
 }
-typedef struct { Vac *a; uint64_t c, g, r; } VakFlush;                /* so much of the job is written */
 static int vak_flush(void *who, VapJob *j, char *err, size_t errlen) {
     VakFlush *f = (VakFlush *)who;
     if (f->c == j->ncontent && f->g == j->ngroup) return VU_OK;

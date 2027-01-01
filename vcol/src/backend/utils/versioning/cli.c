@@ -475,6 +475,19 @@ static int vv_compare(Vv *a) {
         if (rc && vvr_kind(a->v) == VVR_FILE) {
             static const char *const side[2] = {"before", "after"};
             for (int k = 0; k < 2; k++) { const int64_t z = vv_at(&j, j.x, side[k]); vv_p(a, "%-8s", side[k]); vv_size(a, vv_num(&j, z, "size")); vv_p(a, ", last saved "); vv_time(a, vv_num(&j, z, "mtime")); vv_p(a, "\n"); }
+            const int64_t l = vv_at(&j, j.x, "lines");
+            int64_t h = l + 1;
+            if (l < 0) vv_p(a, "different\n");
+            for (uint64_t k = 0; l >= 0 && k < vv_len(&j, l); k++, h = (int64_t)wj_next(&j.d, (uint64_t)h)) {
+                static const char *const list[2] = {"out", "in"}, *const many[2] = {"out_lines", "in_lines"};
+                vv_p(a, "\nline %lld\n", (long long)vv_num(&j, h, "after"));
+                for (int w = 0; w < 2; w++) {
+                    const int64_t g = vv_at(&j, h, list[w]), all = vv_num(&j, h, many[w]);
+                    int64_t e = g + 1;
+                    for (uint64_t q = 0; q < vv_len(&j, g); q++, e = (int64_t)wj_next(&j.d, (uint64_t)e)) { vv_p(a, w ? "+ " : "- "); vv_node(a, &j, e); vv_p(a, "\n"); }
+                    if (all > (int64_t)vv_len(&j, g)) vv_p(a, "%s and %lld more lines\n", w ? "+" : "-", (long long)(all - (int64_t)vv_len(&j, g)));
+                }
+            }
         } else if (!rc) vv_p(a, "nothing is different\n"); else vv_changes(a, &j, vv_at(&j, j.x, "tables"), "");
         int64_t t = r + 1;
         for (uint64_t k = 0; k < vv_len(&j, r); k++, t = (int64_t)wj_next(&j.d, (uint64_t)t)) {

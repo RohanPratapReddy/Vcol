@@ -137,6 +137,9 @@ static void wu_tell(void *ctx, uint64_t done, uint64_t total) {
 }
 static int wu_go(void *who, uint64_t done, uint64_t all) { wu_tell(who, done, all); return v9_told(((WuAsk *)who)->stop); }      /* VacGo */
 
+static int wu_stop(void *who, uint64_t done, uint64_t all) { (void)done; (void)all; return v9_told(((WuAsk *)who)->stop); }
+static void wu_see(void *who, const char *step, uint64_t done, uint64_t all) { (void)step; wu_tell(who, done, all); }      /* the steps that v9_part counts */
+
 /* ---- something that lies inside: "@7:img/a.png" of version 7, or "img/a.png" as it is now. *host: the file to look into, *in: the rest of the name, which points into `inside` */
 typedef struct { char *path; int temporary; Vvr *v; } WuOld;
 static void wu_old_end(WuOld *o) { if (o->temporary && o->path) v9_unlink(o->path); free(o->path); if (o->v) vvr_close(o->v); memset(o, 0, sizeof *o); }

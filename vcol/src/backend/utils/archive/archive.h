@@ -72,6 +72,7 @@ enum {                                                                /* VacPack
     VAC_XATTR = 2,                                                    /* extended attributes too */
     VAC_NO_OPEN = 4,                                                  /* packed files (zip, docx, pdf, gz, png) stay as they are (section 6). Files above 256 MiB always do */
     VAC_SHA256 = 8,                                                   /* a SHA-256 for every file of up to 256 MiB, 32 bytes each, beside the 8 bytes of the check */
+    VAC_STEPS = 64,                                                   /* vac_put of one file above 256 MiB: its bytes are written piece by piece and need no more memory than one. Only when nobody else writes this archive meanwhile (else VU_E_CONFLICT); after a crash vac_clean takes the pieces away */
     VAC_LEPTON = 32,                                                  /* JPEG files are packed as Lepton files: about a fifth smaller, and slower to unpack. The time for that is not counted (section 4.2) */
     VAC_FEC = 16                                                      /* repair bytes. An archive is a database file, and those cannot have them yet: VU_E_UNSUPPORTED */
 };
