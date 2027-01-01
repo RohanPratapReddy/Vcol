@@ -166,6 +166,10 @@ export class Drops {
       await this.open({ ...at, name, size: 0, sort: sort === 'vcol' ? 'view' : sort, group: 0 });
     });
   }
+  /** The versions of a file, whatever it is. */
+  async older(at: Place, keep = false): Promise<void> {
+    await this.shell.try(async () => (await import('../ver/any')).showVersions(this.shell, this.link, at, keep));
+  }
   async open(h: Pick<Held, 'folder' | 'path' | 'name' | 'size' | 'sort' | 'group' | 'from'>): Promise<void> {
     await this.shell.try(async () => {
       switch (h.sort) {

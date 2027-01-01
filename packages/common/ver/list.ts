@@ -1,17 +1,20 @@
 import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
-import { count, day, plural, size } from '../data';
+import { count, day, moment, plural, size } from '../data';
 import { Shell } from '../frame/shell';
 import { wordsOf } from '../notes/notes';
 import { Icon } from '../ui/icon';
 import { Col, List as Rows } from '../ui/list';
 import { Kv } from '../ui/parts';
-import { FileChange, Version, did } from './family';
+import { Brief, FileChange, Version, did } from './family';
+import { Going } from './going';
 import type { VersionsPlace } from './place';
+
+const grown = (now: number, was: number | undefined): string => (was === undefined ? '' : now === was ? 'the same size' : now > was ? `+${size(now - was)}` : `−${size(was - now)}`);
 
 /** All versions of one file; the first page of them. */
 @Component({
   selector: 'v-ver-list',
-  imports: [Rows, Icon, Kv],
+  imports: [Going, Rows, Icon, Kv],
   host: { class: 'sheet', '[style.height.%]': '100' },
   template: `
     @let f = this.f();
@@ -27,6 +30,14 @@ import type { VersionsPlace } from './place';
         }
       </div>
       <div class="foot"><span class="said">The versions are only read</span><button type="button" class="btn main" [disabled]="busy()" (click)="rebuild()">Make it again</button></div>
+    } @else if (f.was()) {
+      <div class="center">
+        <span class="ring"><v-icon name="keepit" /></span>
+        <h1>Was {{ f.name }} called {{ f.was() }} before?</h1>
+        <p>{{ f.was() }} is not there any more, but its versions are,
+and the newest of them has the same content.</p>
+        <div class="line gap"><button type="button" class="btn" [disabled]="busy()" (click)="f.was.set('')">No, begin anew</button><button type="button" class="btn main" [disabled]="busy()" (click)="follow()">Yes, take its versions along</button></div>
+      </div>
     } @else if (!f.has()) {
       <div class="center">
         <span class="ring"><v-icon name="keepit" /></span>
@@ -38,6 +49,7 @@ import type { VersionsPlace } from './place';
           <v-kv [wide]="true" [of]="needs()" />
         </div>
         <div class="line gap"><button type="button" class="btn main" [disabled]="busy()" (click)="begin(n.value)">Begin</button></div>
+        <div class="wide" [style]="'margin-top: 0'"><v-ver-going [f]="f" /></div>
         <p class="small gap">{{ f.name }} itself stays as it is, for every program.</p>
       </div>
     } @else {
@@ -57,11 +69,13 @@ import type { VersionsPlace } from './place';
         @if (f.word1(); as w) {
           <div class="line" [style]="'flex: none; margin-bottom: 10px'"><span>Only with the keyword <b>{{ w }}</b></span><button type="button" class="link" (click)="f.word1.set('')">Show all</button></div>
         }
-        <v-list [style]="'flex: 1'" [name]="f.name" [height]="42" [rows]="rows()" [cols]="cols()" [icon]="icon" [(chosen)]="chosen" (opened)="f.whatChanged($event)" (looked)="f.openOld($event)" (menu)="menu($event.event, $event.row)" (keyed)="key($event)" />
+        <v-list [style]="'flex: 1'" [name]="f.name" [height]="42" [rows]="rows()" [cols]="cols()" [icon]="icon" [(chosen)]="chosen" (opened)="f.one ? f.openOld($event) : f.whatChanged($event)" (looked)="f.openOld($event)" (menu)="menu($event.event, $event.row)" (keyed)="key($event)" />
         @if (f.sort === 'archive') {
           <p class="small" [style]="'padding: 12px 0'">A file that is the same in several packings is kept once: all {{ f.count() }} take {{ size(f.room()) }}, as single files {{ size(full()) }}.</p>
         } @else if (f.sort === 'fs') {
           <div class="note plain" [style]="'flex: none; margin: 14px 0'"><b>A single file has its own older states, too</b><span>They are made by themselves whenever a file is saved, without a state of the whole file system.</span></div>
+        } @else if (f.one) {
+          <p class="small" [style]="'padding: 12px 0'">Each version is the whole file as it was. What two versions have in common is kept once.</p>
         } @else if (f.sort === 'database') {
           <p class="small" [style]="'padding: 12px 0'">Structure: tables, columns, rules and links.</p>
         }
@@ -69,8 +83,11 @@ import type { VersionsPlace } from './place';
       <div class="foot">
         <span class="said">{{ picked() ? '1 ' + f.word + ' chosen' : 'A lock: kept for good' }}</span>
         @if (picked(); as v) {
-          <button type="button" class="btn" (click)="f.openOld(v)">{{ f.files ? 'Look into it' : 'Open it' }}</button>
-          @if (f.sort === 'archive') {
+          <button type="button" class="btn" (click)="f.openOld(v)">{{ f.files && !f.one ? 'Look into it' : 'Open it' }}</button>
+          @if (f.one) {
+            <button type="button" class="btn" (click)="f.compareWith(v.version)">Compare with now</button>
+            <button type="button" class="btn main" (click)="f.bring(v)">Go back to this version ..</button>
+          } @else if (f.sort === 'archive') {
             <button type="button" class="btn" (click)="f.export(v)">Save as a file ..</button>
             <button type="button" class="btn main" [disabled]="v.parent === null" (click)="f.whatChanged(v)">What changed</button>
           } @else {
@@ -113,9 +130,10 @@ export class List {
     const t = f.sort === 'database' ? ` with ${plural(f.newest()?.tables ?? 0, 'table')}` : '';
     return `${f.kind}${t}, ${plural(l.length, f.word)}${l.length > 1 ? ` since ${day(l.at(-1)!.time)}` : ''}`;
   });
-  protected readonly good = computed(() => ({ dataset: 'It is a dataset. With versions you can count again with the numbers of last month,\nand see what changed since.', database: 'It is a database. With versions you can bring a table back that somebody emptied,\nand see when a column came in.', archive: 'It is an archive. With packings you can get a file as it was,\nand prove what was in it at the end of the year.', fs: 'It is a file system. With versions you can keep all its folders as they are at\none moment, see what changed, and bring a folder back.' })[this.f().sort]);
+  protected readonly good = computed(() => ({ dataset: 'It is a dataset. With versions you can count again with the numbers of last month,\nand see what changed since.', database: 'It is a database. With versions you can bring a table back that somebody emptied,\nand see when a column came in.', archive: 'It is an archive. With packings you can get a file as it was,\nand prove what was in it at the end of the year.', fs: 'It is a file system. With versions you can keep all its folders as they are at\none moment, see what changed, and bring a folder back.', file: 'Keep it as it is now, and go on working in it with any program.\nLater you can see what changed, and go back.' })[this.f().sort]);
   private readonly bytes = signal(0);
-  protected readonly needs = computed(() => [['Now', `${size(this.bytes())}, one full copy`], ['Later', 'only what changes'], ['Place', `beside it, in ${this.f().name.replace(/\.vcol$/, '')}.versions`]] as const);
+  private readonly where = signal('');
+  protected readonly needs = computed(() => [['Now', `${size(this.bytes())}, one full copy`], ['Later', 'only what changes'], ['Place', this.where() || `beside it, in ${this.f().name.replace(/\.vcol$/, '')}.versions`]] as const);
   protected readonly bars = computed(() => {
     if (this.f().sort !== 'dataset') return [];
     const l = this.f().list().slice(0, 12).reverse();
@@ -132,10 +150,11 @@ export class List {
     };
     const num = { width: 88, right: true, look: 'num' } as const;
     const base: Col<Version>[] = [
-      { title: { archive: 'Packing', fs: 'State', dataset: 'Version', database: 'Version' }[f.sort], grow: 1, text: this.name, order: (a, b) => this.name(a).localeCompare(this.name(b)) },
-      { title: 'Kept on', width: 110, look: 'mut', text: (v) => day(v.time), order: (a, b) => a.time - b.time },
+      { title: { archive: 'Packing', fs: 'State', dataset: 'Version', database: 'Version', file: 'Version' }[f.sort], grow: 1, text: this.name, order: (a, b) => this.name(a).localeCompare(this.name(b)) },
+      { title: 'Kept on', width: 150, look: 'mut', text: (v) => moment(v.time), order: (a, b) => a.time - b.time },
     ];
     const by: Col<Version> = { title: 'By', width: 80, look: 'mut', text: (v) => v.author };
+    if (f.one) return [...base, by, { ...num, width: 110, title: 'Size', text: (v) => size(v.bytes), order: (a, b) => a.bytes - b.bytes }, { ...num, width: 150, title: 'Than before', text: (v) => grown(v.bytes, f.find(v.parent ?? 0)?.bytes) }];
     if (f.sort === 'dataset') return [...base, by, { ...num, title: 'Rows', text: (v) => count(v.rows) }, { ...num, title: 'New', text: n((v) => did(v.changes).in, '+') }, { ...num, title: 'Changed', text: n((v) => did(v.changes).cells) }, { ...num, title: 'Gone', text: n((v) => did(v.changes).out, '-') }];
     if (f.sort === 'database') return [...base, by, { ...num, title: 'Tables', text: n((v) => v.changes.length) }, { ...num, title: 'New rows', text: n((v) => did(v.changes).in) }, { ...num, title: 'Changed', text: n((v) => did(v.changes).cells) }, { ...num, title: 'Gone', text: n((v) => did(v.changes).out) }, { title: 'Structure', width: 160, text: (v) => did(v.changes).shape }];
     const c = [{ ...num, title: 'Files', text: (v: Version) => (this.files().has(v.version) ? count(this.files().get(v.version)!.n) : '..') }, { ...num, title: 'New', text: files('new') }, { ...num, title: f.sort === 'fs' ? 'Changed' : 'Replaced', text: files('changed') }, { ...num, title: f.sort === 'fs' ? 'Deleted' : 'Taken out', text: files('gone') }];
@@ -153,13 +172,13 @@ export class List {
       untracked(() => {
         const p = this.picked();
         if (p && !l.includes(p)) this.chosen.set(new Set(l.filter((v) => v.version === p.version)));
-        if (this.f().files) void this.look(l);
+        if (this.f().files && !this.f().one) void this.look(l);
       });
     });
     effect(() => {
       const f = this.f();
       if (f.has() !== null) f.use.status.set(f.standing());
-      if (f.has() === false) untracked(() => void f.link.use<{ size: number }>('file', f.place, { do: 'facts' }).then((x) => this.bytes.set(x.size), () => undefined));
+      if (f.has() === false) untracked(() => void f.link.use<{ size: number }>('file', f.place, { do: 'facts' }).then((x) => this.bytes.set(x.size), () => undefined).then(() => f.ask<Brief>({ do: 'brief' })).then((b) => b.where && this.where.set(`beside it, in ${b.where}`), () => undefined));
     });
   }
   /** Counts the files, one version after the other, so that the page is there at once. */
@@ -176,6 +195,11 @@ export class List {
   protected async begin(name: string): Promise<void> {
     this.busy.set(true);
     await this.f().begin(name.trim() || 'Begin');
+    this.busy.set(false);
+  }
+  protected async follow(): Promise<void> {
+    this.busy.set(true);
+    await this.f().follow();
     this.busy.set(false);
   }
   protected async rebuild(): Promise<void> {

@@ -13,10 +13,10 @@ import type { ArchiveUse } from '../archive';
     <div class="body">
       <div class="head"><h1>Archives</h1><span class="end" [style]="'margin-left: auto'"><button type="button" class="btn" (click)="u().pack()">Pack a folder</button><button type="button" class="btn main" (click)="u().choose()">Open an archive</button></span></div>
       <p class="mut" [style]="'margin: -8px 0 24px'">A folder becomes one small file. You can look into it, search it and change it without unpacking it.</p>
-      <v-computer-places [use]="u()" />
       @if (rows().length) {
         <section class="block"><h2>Last changed</h2><v-rows [of]="rows()" [key]="190" /></section>
       }
+      <v-computer-places [use]="u()" />
       <v-bring />
     </div>
   `,

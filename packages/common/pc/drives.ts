@@ -52,6 +52,9 @@ interface Listed {
   readonly next?: string;
 }
 const UNSUPPORTED = -14;
+const REFUSED = -4;
+/** Said once for the whole window, whoever asks. */
+const changing = signal(false);
 const STEP = 1000;
 const KINDS = { place: '', disk: 'drive', usb: 'USB', network: 'network', cd: 'CD', linux: 'Linux', folder: '' } as const;
 export const kindWord = (s: Spot): string => KINDS[s.kind];
@@ -70,7 +73,7 @@ export class Drives {
   readonly drives = computed(() => this.spots().filter((s) => s.kind !== 'place' && s.kind !== 'folder'));
   readonly places = computed(() => this.spots().filter((s) => s.kind === 'place' || s.kind === 'folder'));
   /** false: what lies on the drives is only looked at. The service keeps it and refuses everything else. */
-  readonly change = signal(false);
+  readonly change = changing;
   private timer = 0;
   private round = 0;
 
@@ -92,7 +95,8 @@ export class Drives {
     const round = ++this.round;
     let wrong: unknown = null;
     const t = await this.line.ask<Told>({ folder: 0, path: '' }, { do: 'drives', ...(again ? { again } : {}) }).catch((e: unknown) => {
-      if ((e as { code?: number }).code !== UNSUPPORTED) wrong = e; // else it is an older program
+      // else it is an older program, or a browser: there only the folders that Vcol was started with are shown
+      if (![UNSUPPORTED, REFUSED].includes((e as { code?: number }).code ?? 0)) wrong = e;
       return null;
     });
     if (round !== this.round) return;
@@ -128,4 +132,13 @@ export class Drives {
       some(all, next !== undefined);
     } while (next !== undefined);
   }
+}
+
+/** What lies beside a file only because Vcol keeps its versions there: NAME.kept, and of NAME.vcol NAME.versions and NAME.ver.lku. */
+export function besideOf(names: readonly string[]): ReadonlySet<string> {
+  const all = new Set(names);
+  return new Set(names.filter((n) => {
+    const [, of, end] = /^(.+)\.(kept|versions|ver\.lku)$/.exec(n) ?? [];
+    return !!of && all.has(end === 'kept' ? of : `${of}.vcol`);
+  }));
 }

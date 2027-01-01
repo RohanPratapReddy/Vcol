@@ -22,8 +22,6 @@ import { shown } from '../values';
         <button type="button" class="box pad" (click)="u().import()"><v-icon name="import" /><h2>Import</h2><span class="mut">spreadsheet, CSV, JSON lines, Parquet</span></button>
         <button type="button" class="box pad" (click)="u().paste('')"><v-icon name="grid" /><h2>Make a table</h2><span class="mut">paste rows, or name the columns and type</span></button>
       </div>
-      <v-computer-places [style]="'display: block; margin-top: 28px'" [use]="u()" />
-      <v-bring />
       @if (u().known().length) {
         <h2 class="gap">Last changed</h2>
         <div class="rows gap">
@@ -32,6 +30,8 @@ import { shown } from '../values';
           }
         </div>
       }
+      <v-computer-places [style]="'display: block; margin-top: 28px'" [use]="u()" />
+      <v-bring />
     </div>
   `,
 })

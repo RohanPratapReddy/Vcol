@@ -1,5 +1,5 @@
-import { Component, ElementRef, Injector, afterNextRender, computed, effect, inject, signal, untracked } from '@angular/core';
-import { Spot, Thing, kindWord } from '../../../../../packages/common/pc/drives';
+import { Component, DestroyRef, ElementRef, Injector, afterNextRender, computed, effect, inject, signal, untracked } from '@angular/core';
+import { Spot, Thing, besideOf, kindWord } from '../../../../../packages/common/pc/drives';
 import { size, when } from '../data/format';
 import { Computer } from '../state/computer';
 import { Desk } from '../state/desk';
@@ -39,7 +39,7 @@ const ROWS = 500;
             @for (s of pc.spots(); track s.no) {
               <tr>
                 <td><button type="button" class="link" (click)="visit(s)"><v-icon name="open" />{{ s.name }}</button></td>
-                <td>{{ about(s) }}</td><td>{{ s.size ? size(s.free) : '' }}</td><td>{{ s.size ? size(s.size) : '' }}</td>
+                <td>{{ about(s) }}</td><td>{{ s.size && s.kind !== 'place' ? size(s.free) : '' }}</td><td>{{ s.size && s.kind !== 'place' ? size(s.size) : '' }}</td>
               </tr>
             }
           </tbody>
@@ -106,7 +106,8 @@ export class ComputerFiles {
   });
   protected readonly shown = computed(() => {
     const t = this.text().trim().toLowerCase();
-    return this.things().filter((x) => !t || x.name.toLowerCase().includes(t)).sort((a, b) => Number(b.kind === 'folder') - Number(a.kind === 'folder') || a.name.localeCompare(b.name, 'en', { numeric: true }));
+    const no = besideOf(this.things().map((x) => x.name));
+    return this.things().filter((x) => !no.has(x.name) && (!t || x.name.toLowerCase().includes(t))).sort((a, b) => Number(b.kind === 'folder') - Number(a.kind === 'folder') || a.name.localeCompare(b.name, 'en', { numeric: true }));
   });
 
   constructor() {
@@ -115,6 +116,13 @@ export class ComputerFiles {
       const m = this.work.marked();
       if (m && m.folder < FAR) untracked(() => this.pc.at.set({ folder: m.folder, path: m.path.slice(0, Math.max(0, m.path.lastIndexOf('/'))) }));
     });
+    // another program may have changed something meanwhile
+    const back = (): void => {
+      const at = this.pc.at();
+      if (at && !this.busy()) this.pc.list(at, false, new AbortController().signal, (all, more) => more || this.pc.at() !== at || this.things.set(all)).catch(() => undefined);
+    };
+    addEventListener('focus', back);
+    inject(DestroyRef).onDestroy(() => removeEventListener('focus', back));
     effect((clean) => {
       const at = this.pc.at();
       const stop = new AbortController();

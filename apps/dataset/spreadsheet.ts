@@ -2,7 +2,7 @@ import { Injector, Signal, computed, signal } from '@angular/core';
 import { copyText, count, kindOf, plural, size } from '../../packages/common/data';
 import type { PatternHit } from '../../packages/common/find/patterns';
 import { Shell } from '../../packages/common/frame/shell';
-import { isTable } from '../../packages/common/pc/computer';
+import { Computer, isTable } from '../../packages/common/pc/computer';
 import { Found, Handle, LeftGroup, LeftRow, Mode, Page, Picked, Side, Tool, Use } from '../../packages/common/frame/use';
 import { ask, askText } from '../../packages/common/ui/ask';
 import { chooseFile } from '../../packages/common/ui/files';
@@ -174,7 +174,7 @@ export class DatasetUse extends Use {
   }
   async choose(): Promise<void> {
     const p = await chooseFile(this.shell, { title: 'Open a dataset', end: '.vcol' });
-    if (p && !(await this.shell.try(() => this.openFile(p)))) this.shell.say(`${nameOf(p.path)} has no tables`);
+    if (p) await this.injector.get(Computer).open(this, p);
   }
   override readonly own = (name: string): boolean => kindOf(name) === 'vcol' || isTable(name);
   override handles(of: readonly Picked[]): readonly Handle[] {

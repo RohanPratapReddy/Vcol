@@ -13,10 +13,10 @@ import type { ExplorerUse } from '../explorer';
     <div class="body">
       <div class="head"><h1>File systems</h1><span class="end" [style]="'margin-left: auto'"><button type="button" class="btn" (click)="u().make()">New file system</button><button type="button" class="btn main" (click)="u().choose()">Open a file system</button></span></div>
       <p class="mut" [style]="'margin: -8px 0 24px'">Folders, files and their rights in one file. Everybody sees what they may see.</p>
-      <v-computer-places [use]="u()" />
       @if (rows().length) {
         <section class="block"><h2>Last changed</h2><v-rows [of]="rows()" [key]="190" /></section>
       }
+      <v-computer-places [use]="u()" />
       <v-bring />
     </div>
   `,

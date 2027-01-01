@@ -33,6 +33,13 @@ const MEDIA = ['picture', 'sound', 'film'];
     }
     <div class="sheet" [style.flex]="1" [hidden]="v().openIn() || v().saveAs()">
       <v-view-head [v]="v()" />
+      @if (v().keeper.older; as o) {
+        <div class="line" [style]="'flex: none; margin: 0 24px 10px; padding: 8px 14px; border-radius: 6px; background: var(--bar)'"><span [style]="'flex: 1'">{{ o.said }}</span>
+          @for (a of o.acts; track a[0]) {
+            <button type="button" class="btn" [class.main]="$last" (click)="a[1]()">{{ a[0] }}</button>
+          }
+        </div>
+      }
       @if (v().damaged(); as d) {
         <div class="note" role="alert" [style]="'flex: none; margin: 0 24px 10px'"><b>{{ v().name }} cannot be opened</b><span>{{ d }} Below are its bytes; nothing was changed. An older copy or version helps best. What can still be saved, says <span class="mono">vcol repair {{ v().name }}</span></span></div>
       }

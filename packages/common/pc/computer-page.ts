@@ -1,4 +1,4 @@
-import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
+import { Component, DestroyRef, computed, effect, inject, input, signal, untracked } from '@angular/core';
 import { byName, ending, kindOf, moment, plural, size, sum } from '../data';
 import { LendSide } from '../frame/lend';
 import { Shell } from '../frame/shell';
@@ -8,7 +8,7 @@ import type { MenuItem } from '../ui/menu';
 import { Kv, Path, Tick } from '../ui/parts';
 import { Link, Place } from '../wire/link';
 import { Computer, thingIcon } from './computer';
-import { At, Thing } from './drives';
+import { At, Thing, besideOf } from './drives';
 import { ComputerPlaces } from './places';
 
 /** Where the page is, and where it was before. */
@@ -71,7 +71,7 @@ const first = (a: Thing, b: Thing): number => Number(b.kind === 'folder') - Numb
           <input #t class="field" [style]="'width: 190px'" type="search" placeholder="Filter by name" aria-label="Filter these files" [value]="text()" (input)="text.set(t.value)" />
         </div>
         <div class="line" [style]="'flex: none; gap: 24px; margin-bottom: 10px'">
-          @if (pc.knows('list')) {
+          @if (pc.knows('list') || beside().size) {
             <v-tick [(value)]="hidden">hidden files, too</v-tick>
           }
           @if (use().own) {
@@ -158,13 +158,20 @@ export class ComputerPage {
   ];
   private readonly parts = computed(() => this.at().now()?.path.split('/').filter(Boolean) ?? []);
   protected readonly ways = computed(() => ['This computer', this.pc.nameOf(this.at().now()?.folder ?? -1), ...this.parts()]);
+  /** Folders and lists with the versions of these files: hidden like other hidden files. */
+  protected readonly beside = computed(() => besideOf(this.things().map((t) => t.name)));
   protected readonly shown = computed(() => {
     const t = this.text().trim().toLowerCase();
     const own = this.mine() ? this.use().own : null;
-    return this.things().filter((x) => (!t || x.name.toLowerCase().includes(t)) && (!own || x.kind === 'folder' || own(x.name))).sort((a, b) => first(a, b) || byName(a, b));
+    const no = this.hidden() ? null : this.beside();
+    return this.things().filter((x) => !no?.has(x.name) && (!t || x.name.toLowerCase().includes(t)) && (!own || x.kind === 'folder' || own(x.name))).sort((a, b) => first(a, b) || byName(a, b));
   });
   protected readonly one = computed(() => (this.chosen().size === 1 ? [...this.chosen()][0]! : null));
-  protected readonly does = computed(() => this.use().handles(this.picked()));
+  protected readonly does = computed(() => {
+    const p = this.picked();
+    const older = this.shell.older;
+    return [...this.use().handles(p), ...(older && p.length === 1 && p[0]!.file ? [{ word: 'Versions ..', icon: 'clock' as const, run: () => older(p[0]!.at) }] : [])];
+  });
   protected readonly said = computed(() => {
     const c = [...this.chosen()];
     if (c.length) return `${plural(c.length, 'thing')} chosen${c.some((x) => x.kind === 'file') ? `, ${size(sum(c.map((x) => x.size)))}` : ''}`;
@@ -210,6 +217,22 @@ export class ComputerPage {
           this.problem.set(e instanceof Error ? e.message : String(e));
         });
       });
+    });
+    // other programs may have changed something meanwhile. The list stays until the new one is there
+    const back = (): void => {
+      const at = this.at().now();
+      if (!at || this.busy() || this.shell.now() !== this.page) return;
+      void this.pc.list(at, this.hidden(), new AbortController().signal, (all, more) => {
+        if (more || this.at().now() !== at) return;
+        const was = new Set([...this.chosen()].map((t) => t.path));
+        this.things.set(all);
+        this.chosen.set(new Set(all.filter((t) => was.has(t.path))));
+      }).catch(() => undefined);
+    };
+    addEventListener('focus', back);
+    inject(DestroyRef).onDestroy(() => removeEventListener('focus', back));
+    effect(() => {
+      if (this.shell.now() === this.page) untracked(back);
     });
     effect(() => {
       this.at().now();

@@ -113,7 +113,7 @@ export class FolderSide {
     return [
       ...(own ? [open(own)] : []),
       ...(own === 'database' ? [open('dataset')] : []),
-      ...(f.what === 'other' ? [] : [{ ...open('versions'), note: f.versions ? `${count(f.versions)} kept${f.changed ? `, ${changedWords(f)} since` : ''}` : 'none is kept yet' }]),
+      ...[{ ...open('versions'), note: f.versions ? `${count(f.versions)} kept${f.changed ? `, ${changedWords(f)} since` : ''}` : 'none is kept yet' }],
       { ...open('terminal'), note: `vcol cat ${this.u().hub.arg(f)}`, run: () => void j.typeAt(`vcol cat ${this.u().hub.arg(f)}`, f) },
     ];
   });

@@ -1,5 +1,5 @@
 import { computed, effect, signal, untracked } from '@angular/core';
-import { copyText, plural } from '../data';
+import { copyText, ending, moment, plural } from '../data';
 import { Drops } from '../drop/drops';
 import { Shell } from '../frame/shell';
 import { LeftRow, Page, Side, Tool, Use } from '../frame/use';
@@ -7,7 +7,8 @@ import { Note, Notes } from '../notes/notes';
 import { ask, askText } from '../ui/ask';
 import { chooseFile } from '../ui/files';
 import type { MenuItem } from '../ui/menu';
-import { Link, Place, nameOf } from '../wire/link';
+import { CODE, VcolError, messageOf } from '../wire/connection';
+import { Link, Place, UseOptions, nameOf } from '../wire/link';
 import { Keeper, Viewed, Way } from '../view/viewed';
 import { openViewed } from '../view/view-page';
 import { Aside, Family, FileOf, NOW, Sort, Status, Taken, Version } from './family';
@@ -25,6 +26,9 @@ import { NewTrial, SetBack, TakeOver, TrialNumbers, Trials } from './trials';
 const PAGES = () => ({ list: List, compare: Compare, unkept: Unkept, open: OlderOpen, value: OneValue, keep: KeepNow, back: Back, file: FileBefore, trials: Trials, numbers: TrialNumbers, over: TakeOver, good: Good, join: Join, clean: Clean, room: Room, purge: Purge, two: TwoFiles }) as const;
 export type VerPage = keyof ReturnType<typeof PAGES>;
 export const sheetOf = (p: Page): VerPage => p.key.split(':')[1] as VerPage;
+
+/** These write beside the file, or the file itself. */
+const WRITES: ReadonlySet<string> = new Set(['init', 'commit', 'keep', 'label', 'unlabel', 'bring', 'discard', 'drop', 'follow', 'clean', 'rebuild', 'limits']);
 
 /** The versions of one file, with the pages that show them, for whichever app they stand in. */
 export class VersionsPlace extends Family {
@@ -47,8 +51,8 @@ export class VersionsPlace extends Family {
   ) {
     super(use.injector.get(Link), sort, place);
     this.shell = use.injector.get(Shell);
-    this.notes = use.injector.get(Drops).of(place) ? null : new Notes(this.shell, this.link, place, 'versions');
-    void this.again();
+    this.notes = sort === 'file' || use.injector.get(Drops).of(place) ? null : new Notes(this.shell, this.link, place, 'versions');
+    this.settled = this.again();
     // another page, app or program may have changed the file meanwhile
     effect(
       () => {
@@ -57,6 +61,35 @@ export class VersionsPlace extends Family {
       { injector: use.injector },
     );
     addEventListener('focus', () => this.page() && !this.looking() && void this.again());
+  }
+  /** When it was looked at for the first time. */
+  readonly settled: Promise<void>;
+  /** On a drive that is only looked at so far, the person is asked before something is written. */
+  override async ask<R>(q: { readonly do: string } & Readonly<Record<string, unknown>>, o: UseOptions = {}): Promise<R> {
+    if (WRITES.has(q.do) && !q['dry'] && this.link.drives && !(await this.link.drives.ask(this.place))) throw new VcolError(CODE.STOPPED, 'Nothing was written');
+    return super.ask<R>(q, o);
+  }
+  readonly going = signal<{ readonly word: string; readonly done: number; readonly total: number; readonly stop: () => void } | null>(null);
+  /** Why the last long work did not come to its end. */
+  readonly wrong = signal('');
+  /** Work that takes its time with a large file. undefined: it did not work, and `wrong` says why. */
+  async long<R>(word: string, q: { readonly do: string } & Readonly<Record<string, unknown>>): Promise<R | undefined> {
+    const c = new AbortController();
+    const put = (done: number, total: number): void => this.going.set({ word, done, total, stop: () => c.abort() });
+    this.wrong.set('');
+    put(0, 0);
+    try {
+      return (await this.shell.job('versions', word, (stop, on) => {
+        stop.addEventListener('abort', () => c.abort());
+        return this.ask<R>(q, { stop: c.signal, on: (p) => p.total && (on(p.done, p.total), put(p.done, p.total)) });
+      })) ?? (null as R); // some work answers nothing
+    } catch (e) {
+      if (c.signal.aborted) this.shell.say('Stopped');
+      else if (!(e instanceof VcolError && e.quiet)) this.wrong.set(messageOf(e));
+      return undefined;
+    } finally {
+      this.going.set(null);
+    }
   }
   /** What is known may be old: it is being asked for. */
   readonly looking = signal(false);
@@ -81,9 +114,10 @@ export class VersionsPlace extends Family {
     return { archive: 'Earlier packings', fs: 'Earlier states' }[one] ?? 'Versions';
   }
   all(): void {
-    this.show('list', this.use.id === 'versions' ? 'Versions' : this.title(this.sort));
+    this.show('list', this.use.id === 'versions' ? 'Versions' : this.one ? `${this.name}, versions` : this.title(this.sort));
   }
   compareWith(from: number, to: number = NOW, table?: string): void {
+    if (this.one) return this.two(this.name, from, to);
     this.look.set('numbers');
     this.show('compare', `${this.called(from)} and ${this.called(to)}`, { from, to, ...(table ? { table } : {}) });
   }
@@ -106,12 +140,15 @@ export class VersionsPlace extends Family {
     else this.compareWith(v.parent, v.version);
   }
   openOld(v: Version): void {
+    if (this.one) return void this.names(v.version).then(([f]) => this.view(v.version, f!));
     this.show('open', `${this.name}, ${v.note.split('\n')[0] || v.version}`, { version: v.version });
   }
   back(version: number, what?: string): void {
     this.show('back', this.sort === 'fs' ? 'A folder from before' : 'A table from before', { version, ...(what ? { what } : {}) });
   }
   file(path: string): void {
+    const v = this.one ? (this.chosen() ?? this.newest()) : null;
+    if (v) return void this.bring(v);
     this.show('file', nameOf(path), { path });
   }
   /** One file as it was in two versions. */
@@ -120,6 +157,7 @@ export class VersionsPlace extends Family {
   }
   /** The file of now, to be changed. */
   now(f: FileOf, want?: Way): void {
+    if (this.one) return void this.shell.other?.(this.place);
     const keeper: Keeper = {
       app: this.sort === 'archive' ? 'archive' : 'fs',
       holds: this.name,
@@ -134,12 +172,18 @@ export class VersionsPlace extends Family {
   /** Writes one file of now. */
   async write(path: string, data: Uint8Array): Promise<boolean> {
     const fs = this.sort === 'fs';
+    if (this.one) {
+      const ok = await this.shell.try(async () => (!this.link.drives || (await this.link.drives.ask(this.place))) && (await this.link.use('file', this.place, { do: 'write' }, { data }), true));
+      await this.again();
+      return !!ok;
+    }
     if ((await this.shell.try(() => this.link.use(fs ? 'fs' : 'archive', this.place, { do: fs ? 'write' : 'put', path, ...(fs ? { keep: true } : { mtime_ms: Date.now() }) }, { data }).then(() => true))) === undefined) return false;
     await this.again();
     return true;
   }
   /** A file of an older version is only looked at. */
   view(version: number, f: FileOf, want?: Way): void {
+    const v = this.find(version);
     const keeper: Keeper = {
       app: 'versions',
       holds: this.name,
@@ -147,8 +191,9 @@ export class VersionsPlace extends Family {
       keeps: ['', ''],
       why: () => `It is the file as it was in "${this.called(version)}". An older ${this.word} never changes`,
       takeOut: () => this.save(version, f.path),
+      ...(this.one && v ? { older: { said: `${this.name} as it was on ${moment(v.time)}, "${this.called(version)}". It can only be read.`, acts: [['Compare with now', () => this.compareWith(version)], ['Go back to this version ..', () => this.bring(v)]] as const } } : {}),
     };
-    openViewed(this.shell, this.use, new Viewed(this.link, this.shell, this.place, this.inside(version, f.path), [this.name, this.called(version), ...f.path.split('/').filter(Boolean)], keeper, f.size, f.mtime_ms ?? 0), want);
+    openViewed(this.shell, this.use, new Viewed(this.link, this.shell, this.place, this.inside(version, f.path), [this.name, this.called(version), ...(this.one ? [] : f.path.split('/').filter(Boolean))], keeper, f.size, f.mtime_ms ?? 0), want);
   }
   async save(version: number, path: string, as?: string): Promise<boolean> {
     const to = await chooseFile(this.shell, { title: `Save ${nameOf(path)}`, want: 'new', first: as ?? nameOf(path), button: 'Save it' });
@@ -159,8 +204,9 @@ export class VersionsPlace extends Family {
 
   // ---- what is done with versions
   async begin(note: string): Promise<void> {
-    if ((await this.shell.try(() => this.ask({ do: 'init', note, author: this.me() }))) === undefined) return;
+    if ((await this.long(`Begin with versions of ${this.name}`, { do: 'init', note, author: this.me() })) === undefined) return;
     await this.again();
+    void this.use.look();
     this.use.status.set(`${this.name} has versions now`);
   }
   me(): string {
@@ -184,18 +230,37 @@ export class VersionsPlace extends Family {
     await this.shell.try(() => this.ask({ do: 'keep', version: v.version, on }));
     await this.again();
   }
+  /** One version of a file. The service refuses the newest one and those that are kept for good. */
+  async drop(v: Version): Promise<void> {
+    if ((await ask(this.shell, `Delete "${this.called(v.version)}"?`, [`It is ${this.name} as it was on ${moment(v.time)}.`, 'All other versions stay. This one cannot be brought back.'], [['Keep it'], ['Delete it', true]])) !== 1) return;
+    if ((await this.shell.try(() => this.ask({ do: 'drop', version: v.version }).then(() => true))) === undefined) return;
+    await this.again();
+    this.shell.say('It is deleted');
+  }
+  /** The file was renamed by another program: its versions get the new name, too. */
+  async follow(): Promise<void> {
+    const was = this.was();
+    if ((await this.shell.try(() => this.ask({ do: 'follow', was }).then(() => true))) === undefined) return;
+    await this.again();
+    void this.use.look();
+    this.shell.say(`The versions of ${was} belong to ${this.name} now`);
+  }
   copyName(v: Version): void {
     void copyText(this.label(v)).then(() => this.shell.say('Copied'));
   }
   async export(v: Version): Promise<void> {
+    const end = ending(this.name);
+    if (this.one) return void (await this.save(v.version, this.name, end ? `${this.name.slice(0, -end.length - 1)}-${v.version}.${end}` : `${this.name}-${v.version}`));
     const to = await chooseFile(this.shell, { title: 'Save as a file', want: 'new', first: this.name.replace(/\.vcol$/, `-${v.version}.vcol`), end: '.vcol', button: 'Save' });
     if (to && (await this.shell.try(() => this.shell.job(this.use.id, `Save ${this.called(v.version)}`, (stop) => this.ask({ do: 'export', version: v.version }, { to, stop })))) !== undefined) this.shell.say(`${nameOf(to.path)} is saved`);
   }
   async bring(v: Version): Promise<void> {
-    if (!(await this.shell.window<boolean>(BringWhole, { f: this, v }))) return;
+    const gone = this.gone();
+    const r = await this.shell.window<{ readonly aside?: string }>(BringWhole, { f: this, v });
+    if (!r) return;
     await this.again();
     this.use.status.set(`${this.name} is as in "${this.called(v.version)}"`);
-    this.shell.say(`${this.name} is as it was. What it was before is kept, too`, 'Show', () => this.all());
+    this.shell.say(`${this.name} is as it was. ${r.aside ? `The damaged file lies beside it as ${r.aside}` : gone ? 'All its versions are still there' : 'What it was before is kept, too'}`, 'Show', () => this.all());
   }
   async undo(v: Version): Promise<void> {
     if ((await ask(this.shell, `Take only the change of "${this.called(v.version)}" back?`, ['Its values get what they had before. All that came later stays.', 'It becomes a new version, so this can be taken back, too.'], [['Cancel'], ['Take it back', true]])) !== 1) return;
@@ -300,22 +365,24 @@ export class VersionsPlace extends Family {
     const rows = !this.files;
     const db = this.sort === 'database' || this.sort === 'dataset';
     return [
-      { label: 'What changed', note: 'Enter', icon: 'edit', run: v.parent === null ? null : () => this.whatChanged(v), why: 'It is the first one' },
-      { label: this.files ? 'Look into it' : 'Open it', note: 'Space', icon: 'shown', run: () => this.openOld(v) },
+      { label: 'What changed', note: this.one ? undefined : 'Enter', icon: 'edit', run: v.parent === null ? null : () => this.whatChanged(v), why: 'It is the first one' },
+      { label: this.files && !this.one ? 'Look into it' : 'Open it', note: 'Space', icon: 'shown', run: () => this.openOld(v) },
       { label: 'Compare with now', icon: 'comp', run: () => this.compareWith(v.version) },
-      ...(this.sort === 'archive' ? [] : [{ label: db ? 'Get rows from it ..' : 'A folder from it ..', icon: 'undo' as const, line: true, run: () => this.back(v.version) }]),
-      { label: 'Bring all of it back ..', icon: 'undo', line: this.sort === 'archive', run: () => this.bring(v) },
+      ...(this.sort === 'archive' || this.one ? [] : [{ label: db ? 'Get rows from it ..' : 'A folder from it ..', icon: 'undo' as const, line: true, run: () => this.back(v.version) }]),
+      { label: `Go back to this ${this.word} ..`, icon: 'undo', line: this.sort === 'archive' || this.one, run: () => this.bring(v) },
       ...(rows ? [{ label: 'Take only its change back ..', icon: 'cross' as const, run: v.parent === null ? null : () => this.undo(v), why: 'It is the first one' }, { label: 'Trial copy from here ..', icon: 'trial' as const, line: true, run: () => this.newTrial(v) }] : []),
       { label: 'Save as a file ..', icon: 'unpack', line: !rows, run: () => this.export(v) },
-      { label: 'Copy its name', note: 'Ctrl C', icon: 'copy', run: () => this.copyName(v) },
-      { label: 'Name for other programs ..', note: 'F2', icon: 'input', line: true, run: () => this.rename(v) },
+      ...(this.one ? [] : [{ label: 'Copy its name', note: 'Ctrl C', icon: 'copy' as const, run: () => this.copyName(v) }, { label: 'Name for other programs ..', note: 'F2', icon: 'input' as const, line: true, run: () => this.rename(v) }]),
       v.keep ? { label: 'No longer for good', icon: 'lock', run: () => this.forGood(v, false) } : { label: 'Keep for good', icon: 'lock', run: () => this.forGood(v, true) },
+      ...(this.one ? [{ label: 'Delete this version ..', icon: 'trash' as const, line: true, run: v === this.newest() || v.keep ? null : () => this.drop(v), why: v.keep ? 'It is kept for good' : 'It is the newest one' }] : []),
     ];
   }
 
   // ---- what the app around it shows
   readonly standing = computed(() => {
     const s = this.status();
+    if (this.gone()) return `${this.name} is not there any more, its versions are`;
+    if (this.broken()) return `${this.name} is damaged, its versions are still there`;
     if (this.lost()) return 'The list of versions is missing';
     if (this.has() === false) return `${this.name} has no versions yet`;
     return !s ? '' : s.merge ? 'Something waits for your decision' : s.changed ? 'There are changes that are not kept yet' : 'Everything is kept, nothing has changed since';

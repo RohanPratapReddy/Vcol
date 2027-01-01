@@ -22,7 +22,7 @@ import type { TerminalUse } from './terminal/use';
 export const USES: readonly (readonly [UseId, string, IconName, string, string])[] = [
   ['database', 'Database', 'db', 'tables, queries, programs', 'tables, queries, programs'],
   ['dataset', 'Dataset', 'chart', 'sheets, pages, charts from a table', 'sheets, pages, charts'],
-  ['versions', 'Versions', 'clock', 'keep a file of Vcol as it is now', 'of all files of Vcol'],
+  ['versions', 'Versions', 'clock', 'keep any file as it is now', 'of every kind of file'],
   ['archive', 'Archive', 'box', 'pack a folder into one small file', 'folders in one small file'],
   ['explorer', 'Files', 'drive', 'folders with people and rights', 'people, rights, folders'],
   ['terminal', 'Terminal', 'term', 'every command of vcol', 'every command of vcol'],
@@ -98,7 +98,8 @@ export class Joint implements Joined {
       return true;
     }
     const u = this.use(id);
-    const ok = (await this.shell.try(() => u.openFile(at))) ?? false;
+    // versions are for files of every kind, also for those that no use opens as its own
+    const ok = (await this.shell.try(() => (u === this.versions ? this.versions.take(at).then(() => true) : u.openFile(at)))) ?? (u === this.versions);
     if (!ok) this.shell.say(`${nameOf(at.path)} cannot be opened as ${USES.find((x) => x[0] === id)![1]}`);
     return ok;
   }

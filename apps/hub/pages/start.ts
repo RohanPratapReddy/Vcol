@@ -13,7 +13,7 @@ import { Went, WORD, What, changedWords } from '../state';
 const NEEDS = [
   ['database', 'db', 'Tables that change every day', 'orders, customers, stock', 'Database'],
   ['dataset', 'chart', 'A list or a spreadsheet', 'to clean, count and draw', 'Dataset'],
-  ['versions', 'clock', 'A file of Vcol I must not lose', 'keep it as it is now, and compare later', 'Versions'],
+  ['versions', 'clock', 'A file I must not lose', 'keep it as it is now, compare and go back later', 'Versions'],
   ['archive', 'box', 'A folder I want to put away', 'small, whole, still readable', 'Archive'],
   ['explorer', 'drive', 'Documents of several people', 'with folders, people and rights', 'Files'],
   ['terminal', 'term', 'I know the commands', 'all of them, with help for each', 'Terminal'],
@@ -54,7 +54,6 @@ const NEEDS = [
             <v-list name="Go on where you were" [cols]="cols" [rows]="went()" [icon]="icon" [height]="40" [whole]="true" (opened)="go($event)" (chosenChange)="one.set([...$event][0] ?? null)" />
           </section>
         }
-        <v-computer-places [use]="u()" />
         <section class="block"><h2>Begin something new</h2>
           <div class="three" [style]="'gap: 12px'">
             @for (x of uses(); track x[0]) {
@@ -62,6 +61,7 @@ const NEEDS = [
             }
           </div>
         </section>
+        <v-computer-places [use]="u()" />
       </div>
       <div class="foot"><span class="said">Or drop a file or a folder anywhere in this window</span><button type="button" class="btn" (click)="u().joint.choose()">Open ..</button>
         @if (went()[0]; as w) {

@@ -1,10 +1,10 @@
 import { Component, booleanAttribute, computed, effect, inject, input, signal } from '@angular/core';
 import { moment, size } from '../data';
 import { Drops } from '../drop/drops';
-import { Computer, spotIcon } from '../pc/computer';
+import { Computer, LAST, spotIcon } from '../pc/computer';
 import { Shell } from '../frame/shell';
 import { DESK, desk } from '../wire/desk';
-import type { Spot } from '../pc/drives';
+import { type Spot, besideOf } from '../pc/drives';
 import { Link, Place, nameOf, under } from '../wire/link';
 import type { Entry } from '../wire/messages';
 import { iconOf } from './icon-of';
@@ -16,6 +16,9 @@ import { Win } from './win';
 const MADE = /\.(vcolx?|csv|jsonl|xlsx|sql|redis)$/;
 type Want = 'file' | 'folder' | 'new';
 
+/** Where the last file was chosen: the next one often lies beside it. Only for as long as the window is open. */
+let last: Place | null = null;
+
 /** Chooses a file, several, a folder, or a name for a new file, below the folders that the service offers. */
 @Component({
   selector: 'v-files',
@@ -23,7 +26,7 @@ type Want = 'file' | 'folder' | 'new';
   template: `
     <v-win [title]="title()" [width]="720" (closed)="shell.shut()">
       <v-path [of]="ways()" (went)="go($event)" />
-      <v-list class="gap" [style]="'height: 340px'" [name]="title()" [rows]="shown()" [cols]="cols" [icon]="icon" [many]="many()" [(chosen)]="chosen" [none]="busy() ? 'Looking ..' : 'Nothing here.'" (opened)="enter($event)" (keyed)="up($event)" />
+      <v-list class="gap" [style]="'height: 340px'" [name]="title()" [rows]="shown()" [cols]="cols()" [icon]="icon" [many]="many()" [(chosen)]="chosen" [none]="busy() ? 'Looking ..' : 'Nothing here.'" (opened)="enter($event)" (keyed)="up($event)" />
       @if (want() === 'new') {
         <label class="line gap"><span class="mut">Name</span><input #box class="field" [style]="'flex: 1'" autocomplete="off" [value]="name()" (input)="name.set(box.value)" /></label>
       }
@@ -68,20 +71,32 @@ export class FilesWindow {
     return s ? spotIcon(s) : e.folder ? ('folder' as const) : iconOf(e.path);
   };
   /** The rows of the first list, by what they stand for: two drives may have one name. */
-  private readonly tops = computed(() => new Map(this.pc.spots().map((s): [Entry, Spot] => [{ path: s.name, folder: true, size: s.free, mtime: 0 }, s])));
+  private readonly tops = computed(() => {
+    const there = new Set(this.pc.spots().map((s) => s.no));
+    // the folders that the person added themselves come first
+    const own = this.link.folders().flatMap((name, no): Spot[] => (there.has(no) ? [] : [{ no, name, kind: 'folder', as: '', system: '', size: 0, free: 0, read_only: false, state: 'here' }]));
+    return new Map([...own, ...this.pc.spots()].map((s): [Entry, Spot] => [{ path: s.name, folder: true, size: s.kind === 'place' ? 0 : s.free, mtime: 0 }, s]));
+  });
   private readonly spotOf = (e: Entry) => this.tops().get(e);
-  protected readonly cols: readonly Col<Entry>[] = [
+  private readonly inside: readonly Col<Entry>[] = [
     { title: 'Name', text: (e) => nameOf(e.path), order: (a, b) => a.path.localeCompare(b.path), grow: 3 },
     { title: 'Size', text: (e) => (e.folder ? '' : size(e.size)), width: 110, right: true, look: 'num', order: (a, b) => a.size - b.size },
-    { title: 'Changed', text: (e) => (!this.at() ? (e.size ? `${size(e.size)} free` : '') : moment(e.mtime)), width: 170, look: 'mut', order: (a, b) => a.mtime - b.mtime },
+    { title: 'Changed', text: (e) => moment(e.mtime), width: 170, look: 'mut', order: (a, b) => a.mtime - b.mtime },
   ];
+  private readonly outside: readonly Col<Entry>[] = [
+    { title: 'Name', text: (e) => e.path, grow: 3 },
+    { title: 'Free', text: (e) => (e.size ? size(e.size) : ''), width: 110, right: true, look: 'num' },
+  ];
+  protected readonly cols = computed(() => (this.at() ? this.inside : this.outside));
   protected readonly ways = computed(() => {
     const a = this.at();
     return a ? ['This computer', this.link.folderName(a.folder), ...(a.path ? a.path.split('/') : [])] : ['This computer'];
   });
   protected readonly shown = computed(() => {
     if (!this.at()) return [...this.tops().keys()];
-    const list = this.entries();
+    // what belongs to the versions of these files is no file to choose
+    const no = besideOf(this.entries().map((e) => nameOf(e.path)));
+    const list = this.entries().filter((e) => !no.has(nameOf(e.path)));
     const seen = this.want() === 'folder' ? list.filter((e) => e.folder) : this.end() ? list.filter((e) => e.folder || e.path.endsWith(this.end())) : list;
     return [...seen].sort((a, b) => Number(b.folder) - Number(a.folder) || a.path.localeCompare(b.path, 'en', { numeric: true }));
   });
@@ -93,10 +108,17 @@ export class FilesWindow {
     return [...this.chosen()].some((e) => !e.folder);
   });
 
+  private begun = false;
+
   constructor() {
+    effect(() => this.name.set(this.first()));
     effect(() => {
-      this.name.set(this.first());
-      const s = this.start() ?? (this.pc.spots().length === 1 ? { folder: this.pc.spots()[0]!.no, path: '' } : null);
+      const tops = [...this.tops().values()];
+      const one = tops.length === 1 ? { folder: tops[0]!.no, path: '' } : null;
+      const s = this.start() ?? (last && (last.folder > LAST || tops.some((t) => t.no === last!.folder)) ? last : one);
+      // the drives may answer while somebody is in a folder already
+      if (this.begun || (!s && !tops.length)) return;
+      this.begun = true;
       this.at.set(s);
     });
     effect((clean) => {
@@ -107,16 +129,18 @@ export class FilesWindow {
       let over = false;
       clean(() => (over = true));
       this.busy.set(true);
-      void this.shell.try(() => this.read(a)).then((e) => {
+      const again = a === last;
+      void (again ? this.read(a).catch(() => null) : this.shell.try(() => this.read(a))).then((e) => {
         if (over) return;
         this.busy.set(false);
         if (e) this.entries.set(e);
+        else if (again) this.at.set((last = null)); // that folder is gone
       });
     });
   }
 
   private async read(a: Place): Promise<readonly Entry[]> {
-    if (!this.pc.knows('list')) return this.link.list(a.folder, a.path, this.every() ? 'every' : true);
+    if (!this.pc.knows('list') || !this.pc.spots().some((s) => s.no === a.folder)) return this.link.list(a.folder, a.path, this.every() ? 'every' : true);
     let all: readonly Entry[] = [];
     await this.pc.list(a, false, new AbortController().signal, (l) => (all = l.filter((t) => t.kind === 'folder' || (t.kind === 'file' && (this.every() || MADE.test(t.name)))).map((t) => ({ path: t.path, folder: t.kind === 'folder', size: t.size, mtime: t.mtime }))));
     return all;
@@ -142,6 +166,7 @@ export class FilesWindow {
   protected take(): void {
     const a = this.at();
     if (!a || !this.ready()) return;
+    last = a;
     if (this.want() === 'folder') {
       const one = [...this.chosen()][0];
       this.shell.shut([one ? { folder: a.folder, path: one.path } : a]);

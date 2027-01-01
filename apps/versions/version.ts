@@ -1,11 +1,13 @@
 import { Injector, computed, signal } from '@angular/core';
 import { count, plural, size } from '../../packages/common/data';
 import { Shell } from '../../packages/common/frame/shell';
-import { Found, Handle, LeftGroup, Page, Picked, Side, Tool, Use } from '../../packages/common/frame/use';
+import { Computer } from '../../packages/common/pc/computer';
+import { Found, LeftGroup, Page, Side, Tool, Use } from '../../packages/common/frame/use';
 import { chooseFile } from '../../packages/common/ui/files';
 import type { IconName } from '../../packages/common/ui/icons';
 import type { MenuItem } from '../../packages/common/ui/menu';
-import type { Sort } from '../../packages/common/ver/family';
+import { briefOf } from '../../packages/common/ver/any';
+import type { Brief, Sort } from '../../packages/common/ver/family';
 import { VersionsPlace, sheetOf } from '../../packages/common/ver/place';
 import { Viewed } from '../../packages/common/view/viewed';
 import { commandOf, sidesOf } from '../../packages/common/view/view-page';
@@ -14,21 +16,11 @@ import { openGit } from './git/open';
 import { Inside, InsideSide } from './pages/inside';
 import { Overview } from './pages/overview';
 
-/** What the service says about a file without looking through all of its versions. */
-export interface Brief {
-  readonly sort: Sort;
-  readonly versions: number;
-  readonly note: string;
-  readonly time: number;
-  /** Changes since the newest version; 0: none. */
-  readonly changes: number;
-  readonly bytes: number;
-}
 export interface Known extends Brief {
   readonly place: Place;
   readonly name: string;
 }
-export const SORTS: readonly (readonly [Sort, string, string, IconName])[] = [['dataset', 'Datasets', 'dataset', 'tab'], ['database', 'Databases', 'database', 'db'], ['archive', 'Archives', 'archive', 'box'], ['fs', 'File systems', 'file system', 'drive']];
+export const SORTS: readonly (readonly [Sort, string, string, IconName])[] = [['dataset', 'Datasets', 'dataset', 'tab'], ['database', 'Databases', 'database', 'db'], ['archive', 'Archives', 'archive', 'box'], ['fs', 'File systems', 'file system', 'drive'], ['file', 'Other files', 'file', 'doc']];
 const keyOf = (p: Place): string => `${p.folder}:${p.path}`;
 
 /** The versions of everything: datasets, databases, archives, file systems. */
@@ -60,7 +52,7 @@ export class VersionUse extends Use {
     const f = this.one();
     return f ? `${plural(f.count(), 'version')} of ${f.name}` : `${plural(this.known().length, 'thing')} with versions`;
   });
-  override readonly count = computed(() => plural(this.known().reduce((a, k) => a + k.versions, 0), 'version'));
+  override readonly count = computed(() => plural(this.one()?.count() ?? this.known().reduce((a, k) => a + k.versions, 0), 'version'));
   override readonly chosen = computed(() => {
     const p = this.shell.now();
     if (p?.key === 'all') return 'all';
@@ -115,7 +107,10 @@ export class VersionUse extends Use {
     if (this.looking()) return;
     this.looking.set(true);
     const found: Place[] = [];
-    for (let f = 0; f < this.link.folders().length; f++) for (const e of (await this.shell.try(() => this.link.list(f, ''))) ?? []) if (!e.folder && e.path.endsWith('.vcol')) found.push({ folder: f, path: e.path });
+    // the service has looked into all folders already: then files of every kind, and of folders below, are there, too
+    const all = await this.link.use<{ files: readonly (Place & { readonly versions: number; readonly what: string })[] }>('places', { folder: 0, path: '' }, { do: 'files' }).then((r) => r.files, () => null);
+    if (all) for (const f of all) if (f.versions || (f.what === 'other' && f.path.endsWith('.vcol'))) found.push({ folder: f.folder, path: f.path });
+    if (!all) for (let f = 0; f < this.link.folders().length; f++) for (const e of (await this.shell.try(() => this.link.list(f, ''))) ?? []) if (!e.folder && e.path.endsWith('.vcol')) found.push({ folder: f, path: e.path });
     const out: Known[] = [];
     // a few at once: each is a file that has to be opened
     for (let k = 0; k < found.length; k += 8) for (const b of await Promise.all(found.slice(k, k + 8).map((place) => this.brief(place).then((x) => (x?.versions ? { ...x, place, name: nameOf(place.path) } : null))))) if (b) out.push(b);
@@ -143,22 +138,29 @@ export class VersionUse extends Use {
     for (const p of this.shell.pages()) if (p.use === this && p.key !== key && (p.key === 'all' || p.key.startsWith('ver:list:'))) void this.shell.close(p, true);
   }
   async choose(title = 'Open'): Promise<void> {
-    const p = await chooseFile(this.shell, { title, end: '.vcol' });
-    if (p) await this.openFile(p);
+    const p = await chooseFile(this.shell, { title });
+    if (p?.path.endsWith('.vcol')) await this.injector.get(Computer).open(this, p);
+    else if (p) await this.shell.try(() => this.take(p));
   }
   override searchedAs() {
     const s = this.one()?.sort;
     return s === 'archive' ? 2 : s === 'fs' ? 3 : s ? 4 : null;
   }
   override readonly own = (name: string): boolean => name.endsWith('.vcol');
-  override handles(of: readonly Picked[]): readonly Handle[] {
-    return of.length === 1 && of[0]!.file && this.own(of[0]!.name) ? [{ word: 'Show its versions', icon: 'clock', run: () => this.shell.try(() => this.openFile(of[0]!.at)) }] : [];
-  }
   async openFile(at: Place): Promise<boolean> {
     if (!at.path.endsWith('.vcol')) return false;
-    const b = await this.link.use<Brief>('versions', at, { do: 'brief' });
-    this.show(at, b.sort);
+    try {
+      await this.take(at);
+    } catch (e) {
+      // damaged or cut off: it is shown with what is wrong with it
+      if ((await this.link.use<{ what: string }>('places', at, { do: 'what' }).catch(() => null))?.what === 'other') return false;
+      throw e;
+    }
     return true;
+  }
+  /** The versions of any file, also of one that Vcol did not make. */
+  async take(at: Place): Promise<VersionsPlace> {
+    return this.show({ folder: at.folder, path: at.path }, (await briefOf(this.link, at)).sort);
   }
   inside(at: Place): void {
     this.shell.open(new Page(this, `inside:${keyOf(at)}`, 'Older states', Inside, { u: this, at }));

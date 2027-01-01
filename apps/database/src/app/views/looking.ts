@@ -4,7 +4,7 @@ import { Drops } from '../../../../../packages/common/drop/drops';
 import { Computer } from '../../../../../packages/common/pc/computer';
 import { PageBox } from '../../../../../packages/common/frame/page-box';
 import { Shell } from '../../../../../packages/common/frame/shell';
-import { Lent, Use } from '../../../../../packages/common/frame/use';
+import { Lent, Use, besides } from '../../../../../packages/common/frame/use';
 import { Icon } from '../../../../../packages/common/ui/icon';
 import { Menu } from '../../../../../packages/common/ui/menu';
 import type { Place } from '../../../../../packages/common/wire/link';
@@ -77,7 +77,15 @@ class Database extends Use {
             </div>
             <div class="right-body"><ng-container *ngTemplateOutlet="s.template" /></div>
           </aside>
-        } @else if (side()) {
+        } @else if (shell.right() && other(); as s) {
+          <aside class="right" [attr.aria-label]="s.title">
+            <div class="right-head">
+              <span class="cut">{{ s.title }}</span>
+              <button type="button" class="sq" aria-label="Hide the details" title="Hide the details" (click)="shell.turn('right')"><v-icon name="hide-details" /></button>
+            </div>
+            <div class="right-body"><ng-container *ngComponentOutlet="s.view; inputs: $any(s.inputs ?? {})" /></div>
+          </aside>
+        } @else if (side() || other()) {
           <button type="button" class="sq" [style]="'position: absolute; top: 8px; right: 8px'" aria-label="Show the details" title="Show the details" (click)="shell.turn('right')"><v-icon name="hide-details" /></button>
         }
       </div>
@@ -105,6 +113,9 @@ export class Looking {
   protected readonly work = inject(Workspace);
   protected readonly side = computed<Lent | null>(() => this.shell.now()?.lent().find((l) => l.title()) ?? null);
 
+  /** What a page says itself, such as the versions of a file. */
+  protected readonly other = computed(() => (this.side() ? null : (besides(this.shell.now(), [])[0] ?? null)));
+
   constructor() {
     const { shell, work } = this;
     const drops = inject(Drops);
@@ -115,6 +126,7 @@ export class Looking {
       shell.uses.set([use]);
       shell.use.set(use);
       shell.other = (at) => drops.file(at);
+      shell.older = (at, keep) => drops.older(at, keep);
     }
     // how the window looks is led by this app
     effect(() => {

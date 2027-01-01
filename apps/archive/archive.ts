@@ -5,6 +5,7 @@ import { Drops } from '../../packages/common/drop/drops';
 import type { PatternHit } from '../../packages/common/find/patterns';
 import { Note, NoteText, Notes, textOf, titlesOf } from '../../packages/common/notes/notes';
 import { NoteWindow } from '../../packages/common/notes/part';
+import { Computer } from '../../packages/common/pc/computer';
 import { Shell } from '../../packages/common/frame/shell';
 import { Found, Handle, LeftGroup, LeftRow, Mode, Page, Picked, Side, Tool, Use } from '../../packages/common/frame/use';
 import { ask, askText } from '../../packages/common/ui/ask';
@@ -165,7 +166,7 @@ export class ArchiveUse extends Use {
   }
   async choose(): Promise<void> {
     const p = await chooseFile(this.shell, { title: 'Open an archive', end: '.vcol' });
-    if (p && !(await this.openFile(p))) this.shell.say(`${nameOf(p.path)} is not an archive`);
+    if (p) await this.injector.get(Computer).open(this, p); // what is something else, or damaged, is shown as what it is
   }
   async openFile(at: Place, strange = false): Promise<boolean> {
     if (!at.path.endsWith('.vcol') || !(await this.link.use<boolean>('archive', at, { do: 'is' }))) return false;

@@ -38,6 +38,8 @@ export interface Keeper {
   /** "3 of 41". */
   readonly which?: (v: Viewed) => string;
   readonly saved?: (v: Viewed) => void;
+  /** It is an older state of a file: what is said about it, and what can be done. */
+  readonly older?: { readonly said: string; readonly acts: readonly (readonly [string, () => unknown])[] };
 }
 
 export interface State {
@@ -154,7 +156,8 @@ export class Viewed {
     readonly bytes: number,
     readonly mtime = 0,
   ) {
-    this.name = nameOf(inside || place.path);
+    // "@7:" before it: the version
+    this.name = nameOf(inside.replace(/^@\d+:/, '') || place.path);
     this.text = new Session(link);
     this.hex = new Session(link);
     this.paper = new Session(link);
@@ -198,7 +201,7 @@ export class Viewed {
     const w = await this.link.use<{ what: string }>('places', this.place, { do: 'what' }).catch(() => null);
     if (w?.what !== 'other') return;
     this.damaged.set(begins ? 'It begins as a file of Vcol, but what belongs to it is missing or damaged. It may have been cut off while it was copied.' : 'Its name says that it is a file of Vcol, but it does not begin as one.');
-    this.shell.note(`${this.name} is damaged, or no file of Vcol`);
+    this.shell.note(this.damaged(), 'Go back to a kept version of the file, or take another copy of it.', this.name);
   }
 
   /** The session of a viewer; opened when it is wanted for the first time. */

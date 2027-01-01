@@ -3,8 +3,23 @@ import { byName, sum } from '../data';
 import { CODE, VcolError } from '../wire/connection';
 import { Link, Place, UseOptions, nameOf } from '../wire/link';
 
-/** What the file is used as. It decides the words and which sheets there are. */
-export type Sort = 'dataset' | 'database' | 'archive' | 'fs';
+/** What the file is used as. It decides the words and which sheets there are. 'file': any that Vcol did not make. */
+export type Sort = 'dataset' | 'database' | 'archive' | 'fs' | 'file';
+/** What the service says about a file without looking through all of its versions. */
+export interface Brief {
+  readonly sort: Sort;
+  readonly versions: number;
+  readonly note: string;
+  readonly time: number;
+  /** Changes since the newest version; 0: none. */
+  readonly changes: number;
+  readonly bytes: number;
+  /** The file is not there any more, or cannot be read: only its versions. */
+  readonly gone?: boolean;
+  readonly damaged?: boolean;
+  /** The folder or file that holds the versions. */
+  readonly where?: string;
+}
 
 export interface TableChange {
   readonly table: string;
@@ -34,6 +49,8 @@ export interface Version {
   readonly columns: number;
   readonly bytes: number;
   readonly file_bytes: number;
+  /** Of any file: what its content is. */
+  readonly sha256?: string;
   readonly labels: readonly string[];
   readonly changes: readonly TableChange[];
 }
@@ -165,6 +182,12 @@ export class Family {
   readonly status = signal<Status | null>(null);
   /** Versions are there, but the list of them is not. */
   readonly lost = signal(false);
+  /** The file itself is not there any more. Its versions are. */
+  readonly gone = signal(false);
+  /** The file is there but cannot be read any more; its versions can. '': it is whole. */
+  readonly broken = signal('');
+  /** It seems to have had this name before: its versions still lie there. */
+  readonly was = signal('');
   readonly count = computed(() => this.list().length);
   readonly newest = computed(() => this.list()[0] ?? null);
   readonly main = computed(() => this.trials().find((t) => t.prime === null)?.name ?? 'main');
@@ -181,7 +204,11 @@ export class Family {
     return nameOf(this.place.path);
   }
   get files(): boolean {
-    return this.sort === 'archive' || this.sort === 'fs';
+    return this.sort === 'archive' || this.sort === 'fs' || this.sort === 'file';
+  }
+  /** A file that Vcol did not make: a version of it is the file itself, as it was. */
+  get one(): boolean {
+    return this.sort === 'file';
   }
   /** What one version is called for this use. */
   get word(): string {
@@ -194,10 +221,23 @@ export class Family {
     return this.link.use<R>('versions', this.place, q, o);
   }
   async load(): Promise<void> {
+    let gone = false;
+    let broken = '';
+    // a file that is not there, or damaged, needs its versions most
+    const now = async (): Promise<Status | null> => {
+      try {
+        return await this.ask<Status>({ do: 'status' });
+      } catch (e) {
+        if (!(e instanceof VcolError) || e.quiet || e.code === CODE.PERM || e.code === CODE.BUSY) throw e;
+        if (e.code === CODE.NOTFOUND) gone = true;
+        else broken = e.message;
+        return null;
+      }
+    };
     try {
       const has = await this.ask<boolean>({ do: 'is' });
       if (has) {
-        const [list, trials, status] = await Promise.all([this.ask<readonly Version[]>({ do: 'list' }), this.ask<readonly Trial[]>({ do: 'branches' }), this.ask<Status>({ do: 'status' })]);
+        const [list, trials, status] = await Promise.all([this.ask<readonly Version[]>({ do: 'list' }), this.ask<readonly Trial[]>({ do: 'branches' }), now()]);
         this.list.set(list);
         this.trials.set(trials);
         this.status.set(status);
@@ -206,12 +246,16 @@ export class Family {
         this.trials.set([]);
         this.status.set(null);
       }
-      this.lost.set(!has && (await this.ask<{ lost: number }>({ do: 'lost' })).lost > 0);
+      const lost = has ? null : await this.ask<{ lost: number; was?: string }>({ do: 'lost' });
+      this.was.set(lost?.was ?? '');
+      this.lost.set(!!lost && lost.lost > 0 && !lost.was);
       this.has.set(has);
     } catch (e) {
-      if (e instanceof VcolError && e.code === CODE.NOTFOUND) this.has.set(false);
+      if (e instanceof VcolError && e.code === CODE.NOTFOUND) this.has() && this.one ? (gone = true) : this.has.set(false);
       else throw e;
     } finally {
+      this.gone.set(gone);
+      this.broken.set(broken);
       this.lists.delete(String(NOW));
     }
   }
@@ -240,6 +284,7 @@ export class Family {
   }
   /** All files of a version of an archive or a file system. */
   names(version: number): Promise<readonly FileOf[]> {
+    if (this.one) return this.alone(version).then((f) => [f]);
     const key = String(version);
     let l = this.lists.get(key);
     if (!l) {
@@ -249,16 +294,24 @@ export class Family {
     }
     return l;
   }
+  /** The file as the only one in the list of a version. */
+  private async alone(version: number): Promise<FileOf> {
+    const v = this.find(version);
+    if (v) return { path: this.name, kind: 'file', size: v.bytes, mtime_ms: v.time, content: v.sha256 ?? `version ${v.version}` };
+    const [now, s] = await Promise.all([this.link.use<{ size: number; mtime: number }>('file', this.place, { do: 'facts' }), this.ask<Status>({ do: 'status' })]);
+    const last = this.find(s.version);
+    return { path: this.name, kind: 'file', size: now.size, mtime_ms: now.mtime, content: !s.changed && last ? (last.sha256 ?? `version ${last.version}`) : 'now' };
+  }
   async between(from: number, to: number): Promise<readonly FileChange[]> {
     const [a, b] = await Promise.all([this.names(from), this.names(to)]);
     return filesBetween(a, b);
   }
   bytesOf(version: number, path: string, stop?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
-    return this.link.useBytes('file', this.place, { do: 'read', inside: this.inside(version, path) }, { stop });
+    return this.link.useBytes('file', this.place, { do: 'read', ...(this.inside(version, path) ? { inside: this.inside(version, path) } : {}) }, { stop });
   }
   /** How a file of an older version is named to the service. */
   inside(version: number, path: string): string {
-    return version ? `@${version}:${path}` : path;
+    return this.one ? (version ? `@${version}:` : '') : version ? `@${version}:${path}` : path;
   }
 }
 export const tableName = (t: { readonly database?: string; readonly table: string }): string => (t.database ? `${t.database}.${t.table}` : t.table);

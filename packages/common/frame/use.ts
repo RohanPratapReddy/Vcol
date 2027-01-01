@@ -191,3 +191,9 @@ export abstract class Use {
     return false;
   }
 }
+/** Pages that are the same in every app say themselves what stands beside them, when the app says nothing. */
+export function besides(p: Page | null, own: readonly Side[]): readonly Side[] {
+  if (own.length) return own;
+  const f = p?.inputs['f'] as { sides?: (p: Page) => readonly Side[] } | undefined;
+  return p && typeof f?.sides === 'function' ? f.sides(p) : own;
+}

@@ -24,7 +24,7 @@ import type { VersionsPlace } from './place';
       @if (v.parent !== null) {
         <section class="part"><h3>Compared with the one before</h3>
           @if (f.files) {
-            <v-kv [of]="files.value() ?? [['Comparing ..', '']]" />
+            <v-kv [of]="f.one ? sizes() : (files.value() ?? [['Comparing ..', '']])" />
           } @else {
             @for (c of v.changes; track c.table) {
               <v-kv [of]="[[name(c), told(c)]]" />
@@ -38,18 +38,30 @@ import type { VersionsPlace } from './place';
       @if (v.keep) {
         <section class="part"><h3>Kept for good</h3><div class="line"><v-icon name="lock" /><span class="small">Cleaning never takes it.</span></div></section>
       }
+      <section class="part"><button type="button" class="btn" (click)="f.bring(v)">Go back to this {{ f.word }} ..</button></section>
+      @if (!f.one) {
       <section class="part"><h3>Name for other programs</h3><p class="mono cut">{{ f.label(v) }}</p><p class="small">A report that reads this name gets the same numbers every time.</p><button type="button" class="link" (click)="f.copyName(v)">Copy the name</button><button type="button" class="link" (click)="f.rename(v)">Another name ..</button></section>
+      }
       @if (f.sort === 'database') {
         <section class="part"><h3>Programs in the database</h3><p class="small">They are kept apart from the data. A version does not hold them.</p></section>
       }
     } @else {
       <section class="part">
-        <h3>{{ f.looking() ? 'Looking ..' : f.status()?.changed ? 'Not kept yet' : 'Everything is kept' }}</h3>
+        <h3>{{ f.looking() ? 'Looking ..' : f.gone() ? f.name + ' is not there any more' : f.broken() ? f.name + ' is damaged' : f.status()?.changed ? 'Not kept yet' : 'Everything is kept' }}</h3>
         @if (f.looking()) {
           <p class="small">whether something has changed since.</p>
+        } @else if (f.gone()) {
+          <p class="small">It was deleted, moved or renamed. Its versions are still here: choose one and go back to it.</p>
+        } @else if (f.broken()) {
+          <p class="small">It cannot be read: {{ f.broken() }}. Its versions are still here: choose one and go back to it.</p>
         } @else if (f.status()?.changed) {
           <v-kv [of]="open()" />
-          <button type="button" class="btn main" (click)="f.show('unkept', 'Not kept yet')">Look and keep</button>
+          @if (f.one) {
+            <button type="button" class="btn main" (click)="f.keepNow()">Keep now ..</button>
+            <button type="button" class="link" (click)="f.compareWith(f.newest()!.version)">What is different?</button>
+          } @else {
+            <button type="button" class="btn main" (click)="f.show('unkept', 'Not kept yet')">Look and keep</button>
+          }
         } @else {
           <p class="small">Nothing has changed since {{ f.called(f.newest()?.version ?? 0) }}.</p>
         }
@@ -79,6 +91,11 @@ export class ListSide {
   protected readonly name = tableName;
   protected readonly note = computed(() => this.f().chosen()?.note.split('\n').slice(1).join('\n').trim() ?? '');
   protected readonly told = (c: Parameters<typeof did>[0][number]): string => (c.new ? 'new' : c.gone ? 'gone' : [c.rows_in ? `+${count(c.rows_in)}` : '', c.rows_out ? `-${count(c.rows_out)}` : '', c.cells ? `${count(c.cells)} changed` : ''].filter(Boolean).join(', ') || 'structure');
+  protected readonly sizes = computed<readonly (readonly [string, string])[]>(() => {
+    const v = this.f().chosen();
+    const was = this.f().find(v?.parent ?? 0);
+    return v && was ? [['Size before', size(was.bytes)], ['Size', size(v.bytes)]] : [['The one before', 'is not there any more']];
+  });
   protected readonly facts = computed<readonly (readonly [string, string])[]>(() => {
     const v = this.f().chosen()!;
     return this.f().files ? [['Size', size(v.bytes)], ['Takes', size(v.file_bytes)]] : [['Rows', count(v.rows)], ['Tables', count(v.tables)], ['Columns', count(v.columns)], ['Takes', size(v.file_bytes)]];
@@ -86,7 +103,7 @@ export class ListSide {
   protected readonly files = resource({
     params: () => {
       const v = this.f().chosen();
-      return this.f().files && v?.parent != null ? v : undefined;
+      return this.f().files && !this.f().one && v?.parent != null ? v : undefined;
     },
     loader: async ({ params: v }): Promise<readonly (readonly [string, string])[]> => {
       const l = await this.f().between(v.parent!, v.version);
@@ -239,7 +256,7 @@ export class JoinSide {
 export class RoomSide {
   private readonly shell = inject(Shell);
   readonly f = input.required<VersionsPlace>();
-  protected readonly folder = computed(() => `${this.f().name.replace(/\.vcol$/, '')}.versions`);
+  protected readonly folder = computed(() => (this.f().one ? `${this.f().name}.kept` : `${this.f().name.replace(/\.vcol$/, '')}.versions`));
   protected readonly limits = resource({ params: () => this.f(), loader: ({ params: f }) => f.ask<{ most_diffs: number; most_percent: number }>({ do: 'limits' }) });
   protected async set(most_diffs: number, most_percent: number): Promise<void> {
     if ((await this.shell.try(() => this.f().ask({ do: 'limits', most_diffs, most_percent }).then(() => true))) === undefined) return;

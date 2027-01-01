@@ -10,6 +10,7 @@ import { Left } from './left';
 import { PageBox } from './page-box';
 import { Shell } from './shell';
 import type { Lent, Side } from './use';
+import { besides } from './use';
 import { Top } from './top';
 
 /** The window of every app: with one use as an app by itself, with several and the bar at the left as the hub. */
@@ -106,10 +107,27 @@ import { Top } from './top';
         }
       </div>
     </div>
-    @if (shell.below() && shell.joined()) {
+    @if (shell.below() && shell.joined() && !shell.listed()) {
       <section class="below term" aria-label="Terminal below the page"><ng-container *ngComponentOutlet="shell.joined()!.below" /></section>
-    } @else if (shell.below()) {
+    } @else if (shell.listed() || shell.below()) {
       <section class="below" aria-label="Problems and jobs">
+        <div class="row">
+          <b class="val">{{ shell.problems().length ? 'Problems' : 'No problems' }}</b>
+          @if (shell.problems().length > 1) {
+            <button type="button" class="btn" (click)="shell.settle()">All seen</button>
+          }
+          <button type="button" class="btn" (click)="shut()">Close</button>
+        </div>
+        @for (p of shell.problems(); track p) {
+          <div class="row">
+            <span class="mut">{{ time(p.at) }}</span><v-icon name="warn" class="amb" /><b class="half cut" [title]="p.of">{{ p.of }}</b>
+            <span class="val">{{ p.text }}<br /><span class="mut">{{ p.advice }}</span></span>
+            @if (p.page && shell.pages().includes(p.page) && p.page !== shell.now()) {
+              <button type="button" class="btn" (click)="shell.go(p.page)">Go there</button>
+            }
+            <button type="button" class="btn" title="Takes it off the list" (click)="shell.settle(p)">Seen</button>
+          </div>
+        }
         @for (j of shell.jobs(); track j.no) {
           <div class="row">
             <span class="mut">{{ time(j.at) }}</span><span class="half">{{ j.name }}</span>
@@ -118,13 +136,8 @@ import { Top } from './top';
               <button type="button" class="btn" (click)="j.stop()">Stop</button>
             }
           </div>
-        }
-        @for (p of shell.problems(); track $index) {
-          <div class="row"><span class="mut">{{ time(p.at) }}</span><v-icon name="warn" class="amb" /><span class="val">{{ p.text }}</span></div>
         } @empty {
-          @if (!shell.jobs().length) {
-            <div class="wait">No problems, and no jobs since the start.</div>
-          }
+          <div class="wait">No jobs since the start.</div>
         }
       </section>
     } @else {
@@ -133,7 +146,10 @@ import { Top } from './top';
     <footer class="state">
       <span>{{ link.state() === 'lost' ? 'No connection' : (shell.joined()?.where() ?? 'This computer') }}</span>
       <span>{{ shell.use()?.count() }}</span>
-      <button type="button" (click)="problems()">Problems {{ shell.problems().length }}{{ shell.going() ? ', ' + jobs(shell.going()) : '' }}</button>
+      <button type="button" (click)="problems()">Problems {{ shell.problems().length }}</button>
+      @if (shell.going()) {
+        <button type="button" (click)="running()">{{ jobs(shell.going()) }}</button>
+      }
       @if (shell.joined()?.commands() && shell.use()?.command(); as c) {
         <button type="button" class="command cut" title="Open it in the terminal" (click)="shell.joined()?.type(c)">&gt; {{ c }}</button>
       }
@@ -172,7 +188,7 @@ export class Frame {
   protected readonly jobs = (n: number): string => `${plural(n, 'job')} running`;
   protected readonly sides = computed<readonly (Partial<Side> & { readonly title: string; readonly template?: Lent['template'] })[]>(() => {
     const lent = this.shell.now()?.lent() ?? [];
-    return lent.length ? lent.map((l) => ({ title: l.title(), template: l.template })).filter((l) => l.title) : this.shell.now()?.key === PAGE ? [] : (this.shell.use()?.side() ?? []);
+    return lent.length ? lent.map((l) => ({ title: l.title(), template: l.template })).filter((l) => l.title) : this.shell.now()?.key === PAGE ? [] : besides(this.shell.now(), this.shell.use()?.side() ?? []);
   });
   protected readonly side = computed(() => this.sides()[this.shell.use()?.sideAt() ?? 0] ?? this.sides()[0]);
   private readonly tabs = viewChild<ElementRef<HTMLElement>>('tabs');
@@ -188,9 +204,17 @@ export class Frame {
     if (this.shell.narrow() && t.closest('.left-row') && !t.closest('.fold')) this.shell.left.set(false);
   }
   protected problems(): void {
+    if (this.shell.listed()) this.shut();
+    else this.shell.listed.set(true);
+  }
+  protected shut(): void {
+    this.shell.listed.set(false);
+    if (!this.shell.joined()) this.shell.below.set(false);
+  }
+  protected running(): void {
     const j = this.shell.joined();
     if (j) j.jobs();
-    else this.shell.turn('below');
+    else this.shell.listed.set(true);
   }
   @HostListener('window:resize')
   protected again(): void {

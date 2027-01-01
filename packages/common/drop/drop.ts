@@ -24,6 +24,7 @@ export class DropPlace {
   protected readonly shown = signal(false);
   constructor() {
     this.shell.other = (at) => this.drops.file(at);
+    this.shell.older = (at, keep) => this.drops.older(at, keep);
     onNews((n) => {
       if (n.is === 'over') this.shown.set(n.on && this.free());
       else if (n.is === 'brought') void this.drops.brought(n.what);

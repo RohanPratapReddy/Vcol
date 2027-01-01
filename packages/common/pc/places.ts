@@ -1,4 +1,4 @@
-import { Component, inject, input } from '@angular/core';
+import { Component, computed, inject, input } from '@angular/core';
 import { size } from '../data';
 import type { Use } from '../frame/use';
 import { Icon } from '../ui/icon';
@@ -15,9 +15,16 @@ import { Spot, kindWord } from './drives';
   template: `
     <section class="block">
       <h2>This computer</h2>
+      @if (known().length) {
+        <div class="line gap" [style]="'flex-wrap: wrap; gap: 8px; margin-bottom: 12px'">
+          @for (s of known(); track s.no) {
+            <button type="button" class="btn" [style]="'display: inline-flex; align-items: center; gap: 8px'" (click)="pc.visit(use(), s)"><v-icon [name]="icon(s)" />{{ s.name }}</button>
+          }
+        </div>
+      }
       @if (pc.spots().length) {
         <div class="rows">
-          @for (s of pc.spots(); track s.no) {
+          @for (s of drives(); track s.no) {
             <button type="button" class="row bold" (click)="pc.visit(use(), s)">
               <v-icon [name]="icon(s)" /><span class="key cut" [style.width.px]="190">{{ s.name }}</span>
               <span class="val cut">{{ about(s) }}</span>
@@ -50,6 +57,9 @@ export class ComputerPlaces {
   protected readonly pc = inject(Computer);
   protected readonly link = inject(Link);
   readonly use = input.required<Use>();
+  /** Documents, Downloads ..: they lie on a drive that stands below with its free space. */
+  protected readonly known = computed(() => this.pc.spots().filter((s) => s.kind === 'place'));
+  protected readonly drives = computed(() => this.pc.spots().filter((s) => s.kind !== 'place'));
   protected readonly desktop = DESK;
   protected readonly icon = spotIcon;
   protected readonly size = size;

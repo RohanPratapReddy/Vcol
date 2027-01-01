@@ -8,8 +8,10 @@ import {
 import { PbWriter } from './pb';
 
 /** Codes below 0 are those of the service (`VU_E_..` in backend/utils/utils.h); above 0 they are this page's own. */
-export const CODE = { NOTFOUND: -2, EXISTS: -3, PERM: -4, ARG: -1, BUSY: -6, LIMIT: -11, CONFLICT: -12, LOST: 1, STOPPED: 2 } as const;
+export const CODE = { NOTFOUND: -2, EXISTS: -3, PERM: -4, ARG: -1, BUSY: -6, LIMIT: -11, CONFLICT: -12, UNSUPPORTED: -14, LOST: 1, STOPPED: 2 } as const;
 
+/** How the service begins when a drive is only looked at (backend/utils/app/drop.c). */
+const LOOKS = 'This window only looks at the files of this computer';
 export class VcolError extends Error {
   constructor(
     readonly code: number,
@@ -430,6 +432,9 @@ export class Connection {
     }
   }
 
+  /** The drives are only looked at so far, and something wants to write there: may it? The person is asked in the place where they are. */
+  mayWrite: (() => Promise<boolean>) | null = null;
+
   protected send(kind: AskKind, body: PbWriter, on: (b: Body) => void, stop?: AbortSignal, waits = false): { id: number; promise: Promise<void> } {
     const id = ++this.last;
     const promise = new Promise<void>((ok, bad) => {
@@ -446,11 +451,22 @@ export class Connection {
         bad(new VcolError(CODE.STOPPED, 'Stopped.'));
       };
       const over = (): void => stop?.removeEventListener('abort', abort);
-      this.waiting.set(id, { on, ok: () => (over(), ok()), bad: (e) => (over(), bad(e)) });
+      const end = (e: Error): void => (over(), bad(e));
+      const go = (again: boolean): void => {
+        const s = this.socket;
+        if (!s || !s.open) return end(new VcolError(CODE.LOST, 'No connection to the service.'));
+        // refused before anything was done: after a yes the same is asked once more
+        const no = (e: Error): void => {
+          if (again || !this.mayWrite || !(e instanceof VcolError) || e.code !== CODE.PERM || !e.message.startsWith(LOOKS)) return end(e);
+          this.mayWrite().then((yes) => (yes && !stop?.aborted ? go(true) : end(new VcolError(CODE.STOPPED, 'Nothing was written.'))), end);
+        };
+        this.waiting.set(id, { on, ok: () => (over(), ok()), bad: no });
+        const loud = this.touched > this.told;
+        if (loud) this.told = performance.now();
+        s.send(encodeAsk(id, kind, body, this.signIn() && !loud));
+      };
       stop?.addEventListener('abort', abort, { once: true });
-      const loud = this.touched > this.told;
-      if (loud) this.told = performance.now();
-      s.send(encodeAsk(id, kind, body, this.signIn() && !loud));
+      go(false);
     });
     return { id, promise };
   }

@@ -16,10 +16,30 @@ interface Over {
   readonly inputs: Readonly<Record<string, unknown>>;
   readonly done: (v: unknown) => void;
 }
+/** Something is wrong with a file, a drive or the program itself. A click that was refused is none: that is said at once, and over. */
 export interface Problem {
   readonly at: number;
   readonly text: string;
+  /** The file, or the page where it happened. */
+  readonly of: string;
+  readonly advice: string;
+  /** Where it was; its page may be closed by now. */
+  readonly page: Page | null;
 }
+/** Codes of the service that speak of a fault (backend/utils/utils.h), and what the person can do. */
+const FAULTS: ReadonlyMap<number, string> = new Map([
+  [-5, 'Look whether the drive is still connected, then try again.'],
+  [-7, 'Make room on the drive, then try again.'],
+  [-8, 'Go back to a kept version of the file, or take another copy of it.'],
+  [-15, 'Try again. If it happens again, close Vcol and start it once more.'],
+]);
+/** What was asked for could not be done with this file: only long work that ended so is kept in the list. */
+const UNFIT: ReadonlyMap<number, string> = new Map([
+  [-9, 'Look whether it is the right file: its columns are not the expected ones.'],
+  [-10, 'Correct the value that is named, then do it again.'],
+  [-11, 'It is larger than allowed. Do it in smaller parts.'],
+]);
+const adviceOf = (e: unknown, work = false): string | undefined => (e instanceof VcolError ? (e.message === 'stopped' ? undefined : FAULTS.get(e.code) ?? (work ? UNFIT.get(e.code) : undefined)) : FAULTS.get(-15));
 /** Long work that goes on beside the pages. */
 export interface Job {
   readonly no: number;
@@ -93,6 +113,8 @@ export class Shell {
   readonly menuAt = signal<{ readonly x: number; readonly y: number; readonly items: readonly MenuItem[] } | null>(null);
   readonly toast = signal<{ readonly text: string; readonly word?: string; readonly run?: () => void } | null>(null);
   readonly problems = signal<readonly Problem[]>([]);
+  /** The list of them is shown, also where the terminal stands below the page. */
+  readonly listed = signal(false);
   readonly jobs = signal<readonly Job[]>([]);
   readonly going = computed(() => this.jobs().filter((j) => j.state === 'runs').length);
   /** Copies of files of this computer that were changed and not saved back. */
@@ -230,12 +252,22 @@ export class Shell {
   fail(e: unknown): void {
     if (e instanceof VcolError && e.quiet) return;
     const text = messageOf(e);
-    this.note(text);
+    const advice = adviceOf(e);
+    if (advice) this.note(text, advice);
     this.say(text);
   }
-  /** Into the list of problems, without a message over the page. */
-  note(text: string): void {
-    this.problems.update((all) => [{ at: Date.now(), text }, ...all].slice(0, 200));
+  /** Into the list of problems, without a message over the page. The same one again only gets the new time. */
+  note(text: string, advice: string, of?: string): void {
+    const page = this.now();
+    this.problems.update((all) => {
+      const old = all.find((p) => p.text === text);
+      const p = old && !of ? { ...old, at: Date.now() } : { at: Date.now(), text, advice, page, of: of ?? page?.title() ?? '' };
+      return [p, ...all.filter((x) => x !== old)].slice(0, 200);
+    });
+  }
+  /** Off the list: the person has seen it. */
+  settle(p?: Problem): void {
+    this.problems.update((all) => (p ? all.filter((x) => x !== p) : []));
   }
   /** Runs it and says what went wrong. undefined: it did not work. */
   async try<R>(f: () => Promise<R>): Promise<R | undefined> {
@@ -257,13 +289,18 @@ export class Shell {
       put({ state: 'done' });
       return r;
     } catch (e) {
-      put({ state: c.signal.aborted ? 'stopped' : 'failed', text: c.signal.aborted ? '' : messageOf(e) });
+      const ended = c.signal.aborted || (e instanceof VcolError && e.code === CODE.STOPPED);
+      put({ state: ended ? 'stopped' : 'failed', text: ended ? '' : messageOf(e) });
+      const advice = ended || (e instanceof VcolError && e.quiet) ? undefined : adviceOf(e, true);
+      if (advice) this.note(messageOf(e), advice, name);
       throw e;
     }
   }
 
   /** Shows a file that no use takes. */
   other: ((at: Place) => Promise<void>) | null = null;
+  /** Shows the versions of any file. `keep`: keeps it as it is now. */
+  older: ((at: Place, keep?: boolean) => Promise<void>) | null = null;
   /** Files that were named when the program began. */
   arrive(files: readonly Place[]): void {
     void (async () => {

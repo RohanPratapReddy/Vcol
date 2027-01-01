@@ -12,7 +12,7 @@ import { At, Drives, Spot, Thing } from './drives';
 export const PAGE = 'pc';
 /** The numbers of the drives and places lie between these: 900 holds dropped files. */
 const DROPPED = 900;
-const LAST = 999;
+export const LAST = 999;
 const SIGNS: Readonly<Record<Spot['kind'], IconName>> = { place: 'folder', disk: 'drive', usb: 'drive', network: 'server', cd: 'drive', linux: 'term', folder: 'folder' };
 const PLACES: Readonly<Record<string, IconName>> = { home: 'home', pictures: 'pic', music: 'sound', videos: 'film', documents: 'doc', downloads: 'import', desktop: 'tab' };
 export const spotIcon = (s: Spot): IconName => PLACES[s.as] ?? SIGNS[s.kind];
@@ -26,6 +26,7 @@ export const isDump = (name: string): boolean => kindOf(name) === 'database' || 
 @Injectable({ providedIn: 'root' })
 export class Computer extends Drives {
   private readonly shell: Shell;
+  private readonly link: Link;
   constructor() {
     const link = inject(Link);
     super({
@@ -34,10 +35,12 @@ export class Computer extends Drives {
       list: (folder, path) => link.list(folder, path, 'every'),
     });
     this.shell = inject(Shell);
+    this.link = link;
     effect(() => {
       link.folders();
       if (link.ready()) untracked(() => void this.shell.try(() => this.look()));
     });
+    link.mayWrite ??= () => this.question();
     link.drives = { looks: (at) => this.looks(at), ask: (at) => this.allowed(at) };
     effect(() => link.spots.set(new Map(this.spots().map((s) => [s.no, s.name]))));
   }
@@ -50,7 +53,14 @@ export class Computer extends Drives {
   }
   /** Whether a file on a drive may be written. The person says it once for the window, not for every file. */
   private async allowed(at: Place): Promise<boolean> {
-    if (!this.looks(at)) return true;
+    return !this.looks(at) || this.question();
+  }
+  private asking: Promise<boolean> | null = null;
+  /** Several that want to write at once are asked for together. */
+  private question(): Promise<boolean> {
+    return (this.asking ??= this.put().finally(() => (this.asking = null)));
+  }
+  private async put(): Promise<boolean> {
     const k = await ask(this.shell, 'Change files on this computer?', ['So far this window only looks at them.', 'After this, what you save here counts at once, in the files themselves. You can switch back under This computer.'], [['Cancel'], ['Change', true]]);
     if (k === 1) await this.turn(true);
     return this.change();
@@ -79,7 +89,8 @@ export class Computer extends Drives {
       if (await use.openFile(at)) return true;
       const j = this.shell.joined();
       if (j) return j.open(at);
-      if (kindOf(at.path) === 'vcol') {
+      // one that is cut off or damaged is shown with what is wrong with it
+      if (kindOf(at.path) === 'vcol' && (await this.link.use<{ what: string }>('places', at, { do: 'what' }).catch(() => null))?.what !== 'other') {
         this.shell.say(`${nameOf(at.path)} is a file of Vcol, but none for this app. The hub opens all of them`);
         return true;
       }

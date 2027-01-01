@@ -148,7 +148,7 @@ export class HomeUse extends Use {
       holds: this.hub.servers.nameOf(at.folder),
       saves: 'Saving writes the file itself',
       keeps: ['The file of before stays only if you kept it as a version', 'The file is written anew as a whole.'],
-      why: () => (at.path.endsWith('.vcol') ? 'A file of Vcol is only looked at this way. Its own page changes it' : this.change() ? null : 'The file is open in "Look". Switch to "Change" at the top right to write'),
+      why: () => (at.path.endsWith('.vcol') ? 'A file of Vcol is only looked at this way. Its own page changes it' : this.change() || (at.folder > 900 && at.folder < 1000) ? null : 'The file is open in "Look". Switch to "Change" at the top right to write'),
       up: (k) => this.folder({ folder: at.folder, path: names.slice(0, k).join('/') }),
       saved: () => void this.hub.look(),
     }, f?.size ?? 0, f?.mtime ?? 0), want);
@@ -196,12 +196,12 @@ export class HomeUse extends Use {
   }
   /** One file as it is now becomes a version. */
   async keep(at: Place): Promise<void> {
-    if (!(await this.joint.openIn('versions', at))) return;
-    void this.joint.versions.one()?.keepNow();
+    await this.shell.older?.(at, true);
   }
   async compare(at: Place): Promise<void> {
     if (!(await this.joint.openIn('versions', at))) return;
     const v = this.joint.versions.one();
+    await v?.settled;
     if (v?.newest()) v.compareWith(v.newest()!.version);
   }
   /** What a query says becomes a file of its own. */

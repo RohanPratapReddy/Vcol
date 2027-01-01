@@ -1,5 +1,5 @@
 import { Component, computed, input, signal } from '@angular/core';
-import { count, day, plural, size } from '../../../packages/common/data';
+import { count, moment, plural, size } from '../../../packages/common/data';
 import { ComputerPlaces } from '../../../packages/common/pc/places';
 import { Icon } from '../../../packages/common/ui/icon';
 import { Col, List } from '../../../packages/common/ui/list';
@@ -14,7 +14,7 @@ import { Known, SORTS, VersionUse } from '../version';
   template: `
     <div class="body">
       <div class="head"><h1>Versions</h1><span class="mut">of everything on this computer that has some</span></div>
-      <div class="line" [style]="'justify-content: space-between; margin-bottom: 16px'"><v-seg name="Which" [of]="kinds()" [width]="122" [(value)]="sort" /><input #t class="field" [style]="'width: 200px'" type="search" placeholder="Find a name" [value]="text()" (input)="text.set(t.value)" /></div>
+      <div class="line" [style]="'justify-content: space-between; margin-bottom: 16px'"><v-seg name="Which" [of]="kinds()" [width]="106" [(value)]="sort" /><input #t class="field" [style]="'width: 200px'" type="search" placeholder="Find a name" [value]="text()" (input)="text.set(t.value)" /></div>
       <v-list [whole]="true" name="Everything with versions" [height]="46" [rows]="shown()" [cols]="cols" [icon]="icon" [(chosen)]="chosen" [none]="u().looking() ? 'Looking ..' : 'Nothing has versions yet.'" (opened)="u().show($event.place, $event.sort)" />
       <p class="small gap">Room: all versions together. What two versions have in common is kept once.</p>
       <v-computer-places [style]="'display: block; margin-top: 32px'" [use]="u()" />
@@ -23,7 +23,7 @@ import { Known, SORTS, VersionUse } from '../version';
         <div class="line" [style]="'min-height: 26px'"><v-icon [name]="g[0]" /><b [style]="'width: 94px'">{{ g[1] }}</b><span class="mut">{{ g[2] }}</span></div>
       }
     </div>
-    <div class="foot"><span class="said">Any other .vcol file can get versions, too</span><button type="button" class="btn" (click)="u().choose('Begin for a file')">Begin for a file ..</button>
+    <div class="foot"><span class="said">Any file can get versions, whatever program it is from</span><button type="button" class="btn" (click)="u().choose('Begin for a file')">Begin for a file ..</button>
       @if (one(); as k) {
         <button type="button" class="btn main" (click)="u().show(k.place, k.sort)">Open {{ k.name }}</button>
       }
@@ -43,15 +43,16 @@ export class Overview {
     { title: 'Name', text: (k) => k.name, order: (a, b) => a.name.localeCompare(b.name) },
     { title: 'What it is', width: 130, look: 'mut', text: (k) => SORTS.find((s) => s[0] === k.sort)![2] },
     { title: 'Newest version', grow: 2, text: (k) => k.note.split('\n')[0]! },
-    { title: 'Kept on', width: 120, look: 'mut', text: (k) => day(k.time), order: (a, b) => a.time - b.time },
+    { title: 'Kept on', width: 150, look: 'mut', text: (k) => moment(k.time), order: (a, b) => a.time - b.time },
     { title: 'Versions', width: 90, right: true, look: 'num', text: (k) => count(k.versions), order: (a, b) => a.versions - b.versions },
-    { title: 'Since then', width: 130, text: (k) => (k.changes ? plural(k.changes, k.sort === 'archive' || k.sort === 'fs' ? 'file' : 'change') : 'nothing') },
+    { title: 'Since then', width: 130, text: (k) => (!k.changes ? 'nothing' : k.sort === 'file' ? 'changed' : plural(k.changes, k.sort === 'archive' || k.sort === 'fs' ? 'file' : 'change')) },
     { title: 'Room', width: 100, right: true, look: 'num', text: (k) => size(k.bytes), order: (a, b) => a.bytes - b.bytes },
   ];
   protected readonly good = [
     ['tab', 'Dataset', 'count again with the numbers of last month, and see what changed since'],
     ['db', 'Database', 'bring a table back that somebody emptied, see when a column came in'],
     ['box', 'Archive', 'get a file from an earlier packing, prove what was in it at the end of the year'],
+    ['doc', 'Any file', 'keep a text, a picture or a table as it is now, compare later, and go back'],
     ['drive', 'File system', 'bring a folder back as it was, see who changed files and rights'],
   ] as const;
 }

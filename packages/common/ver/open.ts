@@ -38,7 +38,8 @@ const PAGE = 200;
         <button type="button" class="btn" [disabled]="i.kind === 'folder'" (click)="f.save(version(), i.path)">Save it ..</button>
       }
       <button type="button" class="btn" (click)="f.export(v()!)">Save as a file ..</button>
-      <button type="button" class="btn main" (click)="f.compareWith(version())">Compare with now</button>
+      <button type="button" class="btn" (click)="f.compareWith(version())">Compare with now</button>
+      <button type="button" class="btn main" (click)="f.bring(v()!)">Go back to this {{ f.word }} ..</button>
     </div>
   `,
 })
