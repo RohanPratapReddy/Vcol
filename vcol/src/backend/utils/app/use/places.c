@@ -568,7 +568,8 @@ static int whb_release(const WuAsk *q) { WuState *s = q->state; if (!s->held || 
 
 /* ---- a file to look at */
 static int whb_example(const WuAsk *q, WJBuf *out) {
-    WuAsk w = wu_twin(q); w.folder = 0; w.rel = (char *)(uintptr_t)"example.vcol"; char *path = NULL, e[300]; Vdb *d = NULL; if (q->a->nfolder && !wu_own(&w, RG_SELECT, WU_THERE, &path)) { free(path); vu_s(out, "{\"folder\":0,\"path\":\"example.vcol\"}"); return VU_OK; }
+    static const char said[] = "{\"folder\":899,\"path\":\"example.vcol\"}"; if (!wap_own_dir(1)) return vu_fail(WU_ERR(q), VU_E_IO, "there is no place for an example");
+    WuAsk w = wu_twin(q); w.folder = WAP_MINE; w.rel = (char *)(uintptr_t)"example.vcol"; char *path = NULL, e[300]; Vdb *d = NULL; if (!wu_own(&w, RG_SELECT, WU_THERE, &path)) { free(path); vu_s(out, said); return VU_OK; }
     *q->err = 0; vt_code = 0; int rc = wu_own(&w, RG_CREATE, WU_NEW, &path); if (rc) return rc;
     static const char *const shop[] = {"Rome", "Lyon", "Bern", "Oslo"}, *const item[] = {"tea", "coffee", "cocoa", "juice", "water"}; static const double price[] = {2.4, 2.9, 3.2, 2.1, 1.2}; WJBuf s = {NULL, 0, 0};
     vu_s(&s, "CREATE TABLE shops (shop INTEGER PRIMARY KEY, city TEXT, opened DATE); INSERT INTO shops VALUES "); for (int k = 0; k < 4; k++) vu_f(&s, "%s(%d, '%s', '20%02d-%02d-01')", k ? ", " : "", k + 1, shop[k], 8 + 3 * k, 2 * k + 3);
@@ -582,7 +583,7 @@ static int whb_example(const WuAsk *q, WJBuf *out) {
         "{\"number\":0,\"kind\":\"dataset\",\"name\":\"dataset\",\"text\":{\"title\":\"An example\",\"first\":5,\"pages\":[5]}}]}";
     s.n = 0; if (!rc) rc = vcol_dataset_at(d, 0, page, &s, WU_ERR(q));
     if (d) { const int z = vdb_close(d, e, sizeof e); if (!rc && z) rc = vu_fail(WU_ERR(q), z, "%s", e); }
-    if (rc) { v9_unlink(path); tmp_beside(path); } else vu_s(out, "{\"folder\":0,\"path\":\"example.vcol\"}");
+    if (rc) { v9_unlink(path); tmp_beside(path); } else vu_s(out, said);
     free(s.p); free(path); return rc;
 }
 /* ---- a file from a server becomes one here: as a backup that is made there, so it is one state of it (far.c). Of this computer: the same without the way */

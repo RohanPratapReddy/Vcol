@@ -705,7 +705,8 @@ def pages_of(d):                         # a smaller file with only what some pa
 def beside(d):                           # what lies in Config.vcol, packages, and what may be done with a file
     os.mkdir(os.path.join(d, "own"), 0o700)
     s, p, at = begin(d, data=os.path.join(d, "own"))
-    Use(p, "places", "")("example")
+    e = Use(p, "places", "")("example")
+    Use(p, "places", e["path"], folder=e["folder"])("fetch", to="example.vcol")
     c = Use(p, "config", "example.vcol")
     l = c("list")
     assert [f["name"] for f in l["files"]] == ["example.dvcol"] and at("") not in json.dumps(l), l
@@ -971,7 +972,9 @@ def places(d):                           # what the hub asks: all files together
     assert q("kept") == {"settings": {"days": 7}}
     refused(q, "keep", text="[1]")
     ex = q("example")
-    assert ex == {"folder": 0, "path": "example.vcol"} == q("example")
+    assert ex == {"folder": 899, "path": "example.vcol"} == q("example") and not os.path.exists(at("example.vcol"))      # never among the files of the person
+    assert Use(p, "places", "example.vcol", folder=899)("what")["tables"] == 2
+    Use(p, "places", "example.vcol", folder=899)("fetch", to="example.vcol")
     k = ask("example.vcol", "what")
     assert (k["what"], k["tables"], k["rows"], k["pages"], k["versions"], k["changed"]) == ("database", 2, 484, 1, 0, None), k
     os.makedirs(at("trip"))

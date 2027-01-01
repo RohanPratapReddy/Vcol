@@ -88,7 +88,8 @@ static int wap_out(WapConn *c, WJBuf *o, int end) {
     if (!c->broken && vso_say(c->l, VSO_M_SAID, 0, o->p, o->n, e, sizeof e)) { c->broken = 1; vso_fd_stop(c->fd); }
     const int bad = c->broken; pthread_mutex_unlock(&c->lm); return bad ? -1 : 0;
 }
-static void wap_mute(const Wap *a, char *text) { if (a->hide) vso_hide(text, a->hide); if (a->drop) vso_hide(text, a->drop); for (uint32_t k = 0; k < a->nfolder; k++) vso_hide(text, a->folder[k].root); }
+static const char *wap_own_dir(int make);
+static void wap_mute(const Wap *a, char *text) { { const char *own = wap_own_dir(0); if (own) vso_hide(text, own); } if (a->hide) vso_hide(text, a->hide); if (a->drop) vso_hide(text, a->drop); for (uint32_t k = 0; k < a->nfolder; k++) vso_hide(text, a->folder[k].root); }
 static int wap_fail_for(WapConn *c, WJBuf *o, uint64_t id, int64_t rc, char *text, const WJBuf *rows) {
     if (c->root) vso_hide(text, c->root);
     wap_mute(c->a, text);
@@ -205,6 +206,7 @@ static void wap_do(WapLane *l, const WapJob *j, WJBuf *o) {
 /* the folder of this service in which a whole path is, and what stands behind it; < 0: in none */
 static int wap_inside(const struct Wap *a, const char *path, const char **rel) {
     int at = -1; size_t most = 0; if (wdr_in(__atomic_load_n(&a->drop, __ATOMIC_ACQUIRE), path, rel)) return WAP_DROP;
+    if (wdr_in(wap_own_dir(0), path, rel)) return WAP_MINE;
     for (uint32_t k = 0; k < a->nfolder; k++) { const char *root = a->folder[k].root; const size_t n = strlen(root); if (n >= most && !strncmp(path, root, n) && (path[n] == '/' || path[n] == '\\')) { at = (int)k; most = n; *rel = path + n + 1; } }
     if (at < 0 && wap_pc_ok(a)) { const uint32_t no = pc_place_of(path, rel); if (no) return (int)no; }
     return at;

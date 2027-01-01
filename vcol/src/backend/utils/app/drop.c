@@ -3,6 +3,19 @@
  * They lie in a private folder in the cache of this account, which is folder WAP_DROP for the pages and in no list of folders. Below it is one folder for each time something was brought, with a name of 128 random
  * bits: only the page that brought it hears that name, and who knows it may do everything with what is in there. It goes when the page goes; what a killed service left goes when the next one makes such a folder */
 #define WAP_DROP 900
+/* the folder of this account in which Vcol puts an example, so that nothing is written among the files of the person: folder WAP_MINE for the pages, in no list of folders. NULL: there is none yet, and make is 0 */
+#define WAP_MINE 899
+static const char *wap_own_dir(int make) {
+    static char *at; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; char *d = NULL, *p, e[300]; pthread_mutex_lock(&mu);
+    if (!at && !vos_dir(VOS_DATA, make, &d, e, sizeof e)) {
+        p = vu_path(d, "examples"); free(d); if (make) (void)v9_mkdir_own(p);
+        V9Stat st; if (!v9_stat(p, &st) && V9_ISDIR(st.st_mode)) at = p; else free(p);      /* it stays as long as the program runs */
+#ifdef _WIN32
+        for (char *q = at; q && *q; q++) if (*q == '\\') *q = '/';
+#endif
+    }
+    const char *r = at; pthread_mutex_unlock(&mu); return r;
+}
 static pthread_mutex_t wdr_mu = PTHREAD_MUTEX_INITIALIZER;
 static void wap_sweep(const char *dir, int deep);
 static int wdr_id(const char *rel) { return rel && strspn(rel, "0123456789abcdef") == 32 && rel[32] == '/' && rel[33]; }
@@ -25,6 +38,7 @@ static int wap_pc_change(const struct Wap *a, uint64_t folder, const char *path,
 /* the folder behind a number; NULL: there is none, or this name is not one for it */
 static const char *wap_root_of(const struct Wap *a, uint64_t folder, const char *rel) {
     if (folder >= PC_FIRST && folder <= PC_LAST) return wap_pc_ok(a) ? pc_root_of(folder) : NULL;
+    if (folder == WAP_MINE) return wap_own_dir(0);
     if (folder == WAP_DROP) return wdr_id(rel) ? __atomic_load_n(&a->drop, __ATOMIC_ACQUIRE) : NULL;
     return folder < a->nfolder ? a->folder[folder].root : NULL;
 }
