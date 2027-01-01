@@ -1,4 +1,4 @@
-import { computed, signal } from '@angular/core';
+import { computed, effect, signal, untracked } from '@angular/core';
 import { copyText, plural } from '../data';
 import { Drops } from '../drop/drops';
 import { Shell } from '../frame/shell';
@@ -49,13 +49,27 @@ export class VersionsPlace extends Family {
     this.shell = use.injector.get(Shell);
     this.notes = use.injector.get(Drops).of(place) ? null : new Notes(this.shell, this.link, place, 'versions');
     void this.again();
+    // another page, app or program may have changed the file meanwhile
+    effect(
+      () => {
+        if (this.page()) untracked(() => this.looking() || void this.again());
+      },
+      { injector: use.injector },
+    );
+    addEventListener('focus', () => this.page() && !this.looking() && void this.again());
   }
+  /** What is known may be old: it is being asked for. */
+  readonly looking = signal(false);
+  private turns = 0;
   async again(): Promise<void> {
+    const turn = ++this.turns;
+    this.looking.set(true);
     await this.shell.try(async () => {
       await this.load();
       if (this.has()) await this.notes?.load();
       this.aside.set(this.files || !this.list().length ? [] : ((await this.ask<{ readonly details?: readonly Aside[] }>({ do: 'stashes' })).details ?? []));
     });
+    if (turn === this.turns) this.looking.set(false);
     const c = this.chosen();
     this.chosen.set((c && this.find(c.version)) ?? null);
   }

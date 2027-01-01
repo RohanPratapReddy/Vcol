@@ -230,8 +230,12 @@ export class Shell {
   fail(e: unknown): void {
     if (e instanceof VcolError && e.quiet) return;
     const text = messageOf(e);
-    this.problems.update((all) => [{ at: Date.now(), text }, ...all].slice(0, 200));
+    this.note(text);
     this.say(text);
+  }
+  /** Into the list of problems, without a message over the page. */
+  note(text: string): void {
+    this.problems.update((all) => [{ at: Date.now(), text }, ...all].slice(0, 200));
   }
   /** Runs it and says what went wrong. undefined: it did not work. */
   async try<R>(f: () => Promise<R>): Promise<R | undefined> {

@@ -13,7 +13,7 @@ import { Went, WORD, What, changedWords } from '../state';
 const NEEDS = [
   ['database', 'db', 'Tables that change every day', 'orders, customers, stock', 'Database'],
   ['dataset', 'chart', 'A list or a spreadsheet', 'to clean, count and draw', 'Dataset'],
-  ['versions', 'clock', 'A file I must not lose', 'keep it as it is, and compare later', 'Versions'],
+  ['versions', 'clock', 'A file of Vcol I must not lose', 'keep it as it is now, and compare later', 'Versions'],
   ['archive', 'box', 'A folder I want to put away', 'small, whole, still readable', 'Archive'],
   ['explorer', 'drive', 'Documents of several people', 'with folders, people and rights', 'Files'],
   ['terminal', 'term', 'I know the commands', 'all of them, with help for each', 'Terminal'],
@@ -42,7 +42,7 @@ const NEEDS = [
             <button type="button" class="btn" (click)="example()">Look at an example</button>
             <button type="button" class="btn" (click)="u().addServer()">Add a server ..</button>
           </div>
-          <p class="mut gap" [style]="'text-align: center'">{{ u().browser ? 'The files stay on the server.' : 'Nothing leaves this computer.' }}</p>
+          <p class="mut gap" [style]="'text-align: center'">{{ u().browser ? 'The files stay on the server.' : 'Vcol sends nothing to the internet.' }}</p>
         </div>
       </div>
       <div class="foot"><span class="said">Or drop anything into this window</span></div>

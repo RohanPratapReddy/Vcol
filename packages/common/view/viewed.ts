@@ -108,6 +108,8 @@ export class Viewed {
   reads: Readonly<Record<string, unknown>> = {};
   readonly change = signal(false);
   readonly problem = signal('');
+  /** A file of Vcol that cannot be read as one; what is said about it. */
+  readonly damaged = signal('');
   /** The service of a viewer needs to be there first. */
   readonly ready = signal(false);
   /** More of the same file at once: letters, bytes, pages. */
@@ -179,6 +181,7 @@ export class Viewed {
         // then its name has to do
       }
     }
+    if (!this.inside && /\.vcolx?$/i.test(this.name)) await this.intact(k === 'vcol');
     // a table is opened to see whether it is one: a .json can be anything
     if (['table', 'sheet', 'text'].includes(k) && waysOf(k, this.name).includes('table') && (!want || want === 'table')) await this.session('data').catch(() => this.plain.set(true));
     this.kind.set(k);
@@ -188,6 +191,14 @@ export class Viewed {
     const way = want ?? (k === 'text' && !alone && this.data.state() ? undefined : (taste().first[k] ?? (alone ? 'text' : undefined)));
     this.way.set(way && this.ways().includes(way) ? way : this.ways()[0]!);
     this.ready.set(true);
+  }
+
+  /** A file of Vcol that is cut off or damaged is not shown as bytes without a word. */
+  private async intact(begins: boolean): Promise<void> {
+    const w = await this.link.use<{ what: string }>('places', this.place, { do: 'what' }).catch(() => null);
+    if (w?.what !== 'other') return;
+    this.damaged.set(begins ? 'It begins as a file of Vcol, but what belongs to it is missing or damaged. It may have been cut off while it was copied.' : 'Its name says that it is a file of Vcol, but it does not begin as one.');
+    this.shell.note(`${this.name} is damaged, or no file of Vcol`);
   }
 
   /** The session of a viewer; opened when it is wanted for the first time. */
@@ -202,8 +213,14 @@ export class Viewed {
     return p;
   }
 
+  /** It lies on a drive that is only looked at so far: writing asks first. */
+  waits(): boolean {
+    return !!this.link.drives?.looks(this.place);
+  }
+
   /** Begins to write. What was opened only to look at is opened once more, for changes. */
   async write(s: Session, kind: ViewKind): Promise<boolean> {
+    if (this.keeper.why() === null && this.link.drives && !(await this.shell.try(() => this.link.drives!.ask(this.place)))) return false;
     if (s.state()?.change === false && this.keeper.why() === null && !(await this.shell.try(() => this.throwAway(s, kind).then(() => true)))) return false;
     if (s.state()?.change === false) {
       this.shell.say(`${this.name} can only be looked at`);

@@ -63,7 +63,7 @@ import type { Report } from '../model';
         <div class="center">
           <span class="ring"><v-icon name="pack" /></span>
           <h1>{{ name() }} is there</h1>
-          <p>{{ files(report()!.files) }}, {{ size(report()!.bytes) }}, packed in {{ size(report()!.packed) }}: {{ percent(report()!.packed, report()!.bytes) }} of its size.{{ report()!.notes.length ? ' ' + files(report()!.notes.length) + ' could not be read and are not in it.' : '' }}</p>
+          <p>{{ files(report()!.files) }}, {{ size(report()!.bytes) }}, packed in {{ size(took()) }}{{ took() > report()!.bytes ? ': too small to become smaller, the archive itself takes a few kB.' : ': ' + percent(took(), report()!.bytes) + ' of its size.' }}{{ report()!.notes.length ? ' ' + files(report()!.notes.length) + ' could not be read and are not in it.' : '' }}</p>
           <div class="line"><button type="button" class="btn main" (click)="show()">Open it</button><button type="button" class="btn" (click)="close()">Done</button></div>
           @if (report()!.notes.length) {
             <div class="wide">
@@ -97,6 +97,8 @@ export class NewArchive {
   protected readonly total = signal(0);
   protected readonly phase = signal('');
   protected readonly report = signal<Report | null>(null);
+  /** The size of the finished file. */
+  protected readonly took = signal(0);
   protected stop = new AbortController();
   protected readonly size = size;
   protected readonly percent = percent;
@@ -155,6 +157,8 @@ export class NewArchive {
         s.addEventListener('abort', () => this.stop.abort());
         return this.u().link.use<Report>('archive', to, { do: 'pack', lepton: this.lepton(), sha256: this.sha(), keep_packed: !this.open(), owners: this.owners(), ...(this.together() ? {} : { group: 1 }), ...(this.test() ? { prove: true } : {}) }, { to: this.folder()!, stop: this.stop.signal, on: (p) => (this.phase.set(p.phase), this.done.set(p.done), this.total.set(p.total), on(p.done, p.total)) });
       });
+      // the whole file, with the list of names and all that belongs to it
+      this.took.set((await this.u().link.use<{ size: number }>('file', to, { do: 'facts' }).catch(() => null))?.size ?? r.packed);
       this.report.set(r);
       this.step.set('end');
     } catch (e) {

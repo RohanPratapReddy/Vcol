@@ -33,6 +33,9 @@ const MEDIA = ['picture', 'sound', 'film'];
     }
     <div class="sheet" [style.flex]="1" [hidden]="v().openIn() || v().saveAs()">
       <v-view-head [v]="v()" />
+      @if (v().damaged(); as d) {
+        <div class="note" role="alert" [style]="'flex: none; margin: 0 24px 10px'"><b>{{ v().name }} cannot be opened</b><span>{{ d }} Below are its bytes; nothing was changed. An older copy or version helps best. What can still be saved, says <span class="mono">vcol repair {{ v().name }}</span></span></div>
+      }
       @if (!v().ready()) {
         <p class="wait">Looking what it is ..</p>
       } @else {

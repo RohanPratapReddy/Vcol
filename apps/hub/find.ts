@@ -3,6 +3,7 @@ import { plural } from '../../packages/common/data';
 import { Shell } from '../../packages/common/frame/shell';
 import type { Found } from '../../packages/common/frame/use';
 import { Icon } from '../../packages/common/ui/icon';
+import { iconOf } from '../../packages/common/ui/icon-of';
 import type { IconName } from '../../packages/common/ui/icons';
 import { Seg } from '../../packages/common/ui/parts';
 import { Place, nameOf } from '../../packages/common/wire/link';
@@ -19,8 +20,10 @@ interface Hit {
   readonly inside?: string;
   readonly table?: string;
 }
+/** Files of all other kinds are a part of their own. */
+type Part = UseId | 'plain';
 interface Group {
-  readonly use: UseId;
+  readonly use: Part;
   readonly word: string;
   readonly icon: IconName;
   readonly all: number;
@@ -36,7 +39,7 @@ interface Group {
     <div class="shade" (pointerdown)="close()"></div>
     <div class="find" role="dialog" aria-modal="true" aria-label="Find anything">
       <div class="find-box"><v-icon name="search" /><input #box type="text" aria-label="Find anything, in all files" autocomplete="off" role="combobox" aria-controls="find-list" aria-expanded="true" [attr.aria-activedescendant]="flat().length ? 'find-' + at() : null" [value]="text()" (input)="text.set(box.value)" (keydown)="key($event)" /></div>
-      <v-seg name="Which use" [of]="parts()" [(value)]="part" [width]="122" />
+      <v-seg name="Which use" [of]="parts()" [(value)]="part" [width]="106" />
       <div class="find-list" id="find-list" role="listbox">
         @for (g of shown(); track g.use) {
           <h3>{{ g.word }}</h3>
@@ -59,7 +62,7 @@ export class FindWindow {
   private readonly shell = inject(Shell);
   private readonly j = inject(Joint);
   protected readonly text = signal('');
-  protected readonly part = signal<UseId | 'all'>('all');
+  protected readonly part = signal<Part | 'all'>('all');
   private readonly box = viewChild.required<ElementRef<HTMLInputElement>>('box');
   protected readonly inside = resource({
     params: () => this.text().trim(),
@@ -75,15 +78,18 @@ export class FindWindow {
     if (!t) return [];
     const j = this.j;
     const got = this.inside.hasValue() ? this.inside.value() : null;
-    return USES.map(([use, word, icon]): Group => {
+    const plain = j.hub.files().filter((f) => (f.what === 'import' || f.what === 'other') && nameOf(f.path).toLowerCase().includes(t)).map((f) => ({ icon: iconOf(f.path), name: nameOf(f.path), note: 'the file', where: j.hub.placeWords(f), run: () => void j.open(f) }));
+    const others: Group = { use: 'plain', word: 'Other files', icon: 'doc', all: plain.length, hits: plain };
+    const uses = USES.map(([use, word, icon]): Group => {
       const names: (Found & { note?: string })[] = use === 'terminal' || use === 'versions' ? [] : j.hub.vcol().filter((f) => j.own(f) === use && f.path.toLowerCase().includes(t)).map((f) => ({ icon, name: nameOf(f.path), note: 'the file', where: j.hub.placeWords(f), run: () => void j.openIn(use, f) }));
       const hits = (got?.hits ?? []).filter((h) => h.use === use).map((h) => ({ icon, name: h.name, note: h.note, where: nameOf(h.at.path), run: () => void this.go(h) }));
       const own = use === 'terminal' ? this.commands(t) : [];
       const all = [...names, ...hits, ...own];
       return { use, word: use === 'terminal' ? 'Terminal and commands' : word, icon, all: names.length + own.length + Math.max(hits.length, got?.all[use] ?? 0), hits: all };
-    }).filter((g) => g.hits.length);
+    });
+    return [others, ...uses].filter((g) => g.hits.length);
   });
-  protected readonly parts = computed(() => [['all', `All ${this.groups().reduce((a, g) => a + g.all, 0)}`] as const, ...USES.filter((u) => u[0] !== 'terminal').map(([id, word]) => [id, `${word} ${this.groups().find((g) => g.use === id)?.all ?? 0}`] as const)] as readonly (readonly [UseId | 'all', string])[]);
+  protected readonly parts = computed(() => [['all', `All ${this.groups().reduce((a, g) => a + g.all, 0)}`] as const, ...([...USES.filter((u) => u[0] !== 'terminal'), ['plain', 'Others']] as const).map(([id, word]) => [id, `${word} ${this.groups().find((g) => g.use === id)?.all ?? 0}`] as const)] as readonly (readonly [Part | 'all', string])[]);
   protected readonly shown = computed(() => {
     const p = this.part();
     return p === 'all' ? this.groups().map((g) => ({ ...g, hits: g.hits.slice(0, 4) })) : this.groups().filter((g) => g.use === p);

@@ -22,7 +22,7 @@ import type { TerminalUse } from './terminal/use';
 export const USES: readonly (readonly [UseId, string, IconName, string, string])[] = [
   ['database', 'Database', 'db', 'tables, queries, programs', 'tables, queries, programs'],
   ['dataset', 'Dataset', 'chart', 'sheets, pages, charts from a table', 'sheets, pages, charts'],
-  ['versions', 'Versions', 'clock', 'keep any file as it is now', 'of every kind of file'],
+  ['versions', 'Versions', 'clock', 'keep a file of Vcol as it is now', 'of all files of Vcol'],
   ['archive', 'Archive', 'box', 'pack a folder into one small file', 'folders in one small file'],
   ['explorer', 'Files', 'drive', 'folders with people and rights', 'people, rights, folders'],
   ['terminal', 'Terminal', 'term', 'every command of vcol', 'every command of vcol'],

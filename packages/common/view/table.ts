@@ -120,7 +120,7 @@ export class TableModel {
         <button type="button" class="btn" [disabled]="!s()?.changed" (click)="away()">Throw my changes away</button>
         <button type="button" class="btn main" [disabled]="!s()?.changed" (click)="save()">Save</button>
       } @else {
-        <button type="button" class="btn main" [disabled]="v().keeper.why() !== null || !s()?.change" (click)="v().write(v().data, 'data')">Write</button>
+        <button type="button" class="btn main" [disabled]="v().keeper.why() !== null || !(s()?.change || v().waits())" (click)="v().write(v().data, 'data')">Write</button>
       }
     </div>
   `,

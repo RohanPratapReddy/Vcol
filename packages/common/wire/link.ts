@@ -52,8 +52,8 @@ const PIECE = 1 << 20;
 /** The connection, with the questions of all five uses. */
 @Injectable({ providedIn: 'root' })
 export class Link extends Connection {
-  /** Asked before a file is opened to be changed (common/pc/computer.ts). */
-  allowed: ((at: Place) => Promise<boolean>) | null = null;
+  /** Files on the drives are only looked at, until somebody says otherwise (common/pc/computer.ts). */
+  drives: { looks(at: Place): boolean; ask(at: Place): Promise<boolean> } | null = null;
   private views = 0;
   private terms = 0;
 
@@ -103,13 +103,12 @@ export class Link extends Connection {
   }
 
   async viewOpen<S>(o: ViewOpen): Promise<{ readonly view: number; readonly kind: ViewKind; readonly state: S }> {
-    if (o.change && o.at && this.allowed && !(await this.allowed(o.at))) throw new VcolError(CODE.STOPPED, 'Stopped.');
     const no = ++this.views;
     const w = new PbWriter().uint(1, no).uint(2, 1);
     if (o.at) w.uint(3, o.at.folder).text(4, o.at.path);
     if (o.inside) w.text(5, o.inside);
     if (o.kind) w.text(6, o.kind);
-    if (o.change) w.bool(7, true);
+    if (o.change && !(o.at && this.drives?.looks(o.at))) w.bool(7, true);
     if (o.make) w.bool(8, true);
     if (o.password) w.text(10, o.password);
     if (o.more) w.text(11, JSON.stringify(o.more));

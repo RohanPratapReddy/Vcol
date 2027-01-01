@@ -208,6 +208,7 @@ export class HexSide {
     const m = this.m();
     const v = this.v();
     void this.shell.try(async () => {
+      if (!(await v.write(v.hex, 'hex'))) return;
       const made = await v.hex.ask<{ n: number; hex: string }>(this.kind() === 'text' ? { do: 'make', text, as: m.letters() } : { do: 'make', hex: text });
       const size = v.hex.state()?.size ?? 0;
       await m.change(v, m.at0(), made.hex.replace(/\s/g, ''), m.insert() ? 0 : Math.min(made.n, size - m.at0()), m.insert());
@@ -228,6 +229,7 @@ export class HexSide {
     const m = this.m();
     if (!h) return;
     void this.shell.try(async () => {
+      if (!(await this.v().write(this.v().hex, 'hex'))) return;
       await m.change(this.v(), m.at0(), h, h.length / 2, false);
       this.value.set('');
       this.after.set('');

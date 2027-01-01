@@ -38,16 +38,19 @@ export class Computer extends Drives {
       link.folders();
       if (link.ready()) untracked(() => void this.shell.try(() => this.look()));
     });
-    link.allowed = (at) => this.allowed(at);
+    link.drives = { looks: (at) => this.looks(at), ask: (at) => this.allowed(at) };
     effect(() => link.spots.set(new Map(this.spots().map((s) => [s.no, s.name]))));
   }
 
   may(change: boolean): void {
     void this.shell.try(() => this.turn(change));
   }
+  private looks(at: Place): boolean {
+    return at.folder > DROPPED && at.folder <= LAST && this.knows('may') && !this.change();
+  }
   /** Whether a file on a drive may be written. The person says it once for the window, not for every file. */
   private async allowed(at: Place): Promise<boolean> {
-    if (at.folder <= DROPPED || at.folder > LAST || !this.knows('may') || this.change()) return true;
+    if (!this.looks(at)) return true;
     const k = await ask(this.shell, 'Change files on this computer?', ['So far this window only looks at them.', 'After this, what you save here counts at once, in the files themselves. You can switch back under This computer.'], [['Cancel'], ['Change', true]]);
     if (k === 1) await this.turn(true);
     return this.change();

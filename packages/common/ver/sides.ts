@@ -44,8 +44,10 @@ import type { VersionsPlace } from './place';
       }
     } @else {
       <section class="part">
-        <h3>{{ f.status()?.changed ? 'Not kept yet' : 'Everything is kept' }}</h3>
-        @if (f.status()?.changed) {
+        <h3>{{ f.looking() ? 'Looking ..' : f.status()?.changed ? 'Not kept yet' : 'Everything is kept' }}</h3>
+        @if (f.looking()) {
+          <p class="small">whether something has changed since.</p>
+        } @else if (f.status()?.changed) {
           <v-kv [of]="open()" />
           <button type="button" class="btn main" (click)="f.show('unkept', 'Not kept yet')">Look and keep</button>
         } @else {
