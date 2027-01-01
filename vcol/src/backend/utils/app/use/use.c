@@ -160,7 +160,10 @@ static int wu_split(const WuAsk *q, const char *inside, uint64_t *version, const
 static int wu_config(WuAsk *q, WJBuf *out) {
     WJBuf w = {NULL, 0, 0}; char *path = NULL, *other = NULL; const int change = !wu_in(" list check out ", q->what); int rc = wu_own(q, change ? WU_CHANGE : RG_SELECT, WU_THERE, &path);
     if (!rc && !wu_in(" list check out take drop tidy aside move ", q->what)) rc = wu_unknown(q);
-    if (!rc && wu_is(q, "out")) rc = wu_target(q, &other);
+    if (!rc && wu_is(q, "out")) {
+        char *name = wu_text(q, "name"); if (name && wap_ends(name, ".fvcol") && q->a->o->users && !q->manage) rc = vu_fail(WU_ERR(q), VU_E_PERM, "what is said about a file system can be about files that are not for you to see: ask for 'descriptions'");
+        free(name); if (!rc) rc = wu_target(q, &other);
+    }
     if (!rc && wu_in(" aside move ", q->what)) {                      /* another name for it: that of other data in the same folder, or one that belongs to none */
         char *name = wu_text(q, "name"), *of = wu_text(q, "of"), *as = NULL; WJBuf x = {NULL, 0, 0}; const char *end = NULL;
         static const char *const ends[] = {".vcol.hist", ".vcol.sig", ".vcol.log", ".vcol.db", ".ptn.lku", ".ver.lku", ".dvcol", ".avcol", ".vvcol", ".fvcol", ".qvcol"};

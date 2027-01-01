@@ -26,13 +26,18 @@ static void vu_q(WJBuf *b, const char *t) {                          /* a messag
     char *s = (char *)edit_xmalloc(n + 1); memcpy(s, t, n + 1); for (size_t k = 0; k < n;) { size_t w = 4 < n - k ? 4 : n - k; while (w && !wj_utf8((const uint8_t *)s + k, w)) w--; if (w) k += w; else s[k++] = '?'; }
     wj_quote((const uint8_t *)s, n, 1, b); free(s);
 }
-static void vu_f(WJBuf *b, const char *f, ...) {                     /* numbers and other short things */
+static void vu_f(WJBuf *b, const char *f, ...) {                     /* numbers and other things that need no quoting */
     char t[256];
     va_list a;
     va_start(a, f);
-    vsnprintf(t, sizeof t, f, a);
+    const int n = vsnprintf(t, sizeof t, f, a);
     va_end(a);
-    vu_s(b, t);
+    if (n < (int)sizeof t) { vu_s(b, t); return; }
+    char *all = (char *)edit_xmalloc((size_t)n + 1);                  /* never cut off */
+    va_start(a, f);
+    vsnprintf(all, (size_t)n + 1, f, a);
+    va_end(a);
+    vu_s(b, all); free(all);
 }
 static inline char *vu_dup(const void *p, size_t n) { char *q = (char *)edit_xmalloc(n + 1); if (n) memcpy(q, p, n); q[n] = 0; return q; }
 static char *vu_join(const char *a, const char *b) { size_t n = strlen(a), m = strlen(b); char *q = (char *)edit_xmalloc(n + m + 1); memcpy(q, a, n); memcpy(q + n, b, m + 1); return q; }

@@ -69,16 +69,36 @@ static void archive(void) {
     }
     printf("  %d of %d damaged ones were mended\n", mended, tries); IS(!wrong && mended, "%d of %d damaged ones said something else", wrong, tries); free(b);
 }
+static int said(const char *file, const char *kind, const char *name, const char *title) {      /* is there an object of this kind and name with this title? */
+    char q[200], h[500]; snprintf(q, sizeof q, ",\"texts\":true,\"kind\":\"%s\"", kind); OK(N(file, q)); snprintf(h, sizeof h, "\"kind\":\"%s\",\"name\":\"%s\",\"text\":{\"title\":\"%s\"", kind, name, title); return strstr((char *)o.p, h) != NULL;
+}
+static void renamed(void) {                                           /* what is said about a file in an archive goes along when it gets another name */
+    Vac *a = NULL; VacReport r; memset(&r, 0, sizeof r); VacOpen w; memset(&w, 0, sizeof w); w.flags = VAC_WRITE; VacPut it[4]; memset(it, 0, sizeof it); const char *const at[4] = {"d/x.txt", "d/in/y.txt", "dx.txt", "e.txt"};
+    for (int k = 0; k < 4; k++) { it[k].path = at[k]; it[k].data = "abc"; it[k].n = 3; }
+    OK(vac_create(in("src"), in("mv.vcol"), NULL, &r, err, sizeof err)); OK(vac_open(in("mv.vcol"), &w, &a, err, sizeof err)); OK(vac_put(a, it, 4, NULL, &r, err, sizeof err));
+    OK(vac_move(a, "e.txt", "e1.txt", err, sizeof err)); OK(conf("{\"do\":\"list\"}")); HASNT("mv.avcol");      /* nothing was said: nothing is made */
+    OK(N("mv.vcol", ",\"do\":\"save\",\"revision\":0,\"objects\":[{\"kind\":\"entry\",\"name\":\"d\",\"text\":{\"title\":\"D\"}},{\"kind\":\"entry\",\"name\":\"d/x.txt\",\"text\":{\"title\":\"X\"}},{\"kind\":\"entry\",\"name\":\"d/in/y.txt\",\"text\":{\"title\":\"Y\"}},{\"kind\":\"entry\",\"name\":\"dx.txt\",\"text\":{\"title\":\"DX\"}},{\"kind\":\"entry\",\"name\":\"f/x.txt\",\"text\":{\"title\":\"Old\"}},{\"kind\":\"search\",\"name\":\"d\",\"text\":{\"for\":\"d\"}}]"));
+    OK(vac_move(a, "d", "f", err, sizeof err)); IS(said("mv.vcol", "entry", "f", "D") && said("mv.vcol", "entry", "f/x.txt", "X") && said("mv.vcol", "entry", "f/in/y.txt", "Y") && said("mv.vcol", "entry", "dx.txt", "DX"), "all below it, and no other");
+    IS(said("mv.vcol", "entry", "d/x.txt", "Old"), "what had the new name is not lost"); HAS("\"revision\":2"); OK(N("mv.vcol", ",\"kind\":\"search\"")); IS(count("\"number\":") == 1 && strstr((char *)o.p, "\"name\":\"d\""), "a search keeps its name");
+    /* in a transaction: only when it is done */
+    OK(vac_begin(a, err, sizeof err)); OK(vac_move(a, "dx.txt", "g.txt", err, sizeof err)); IS(said("mv.vcol", "entry", "dx.txt", "DX"), "not yet"); OK(vac_rollback(a, err, sizeof err)); IS(said("mv.vcol", "entry", "dx.txt", "DX"), "never");
+    OK(vac_begin(a, err, sizeof err)); OK(vac_move(a, "dx.txt", "t.txt", err, sizeof err)); OK(vac_move(a, "f/x.txt", "dx.txt", err, sizeof err)); OK(vac_move(a, "t.txt", "f/x.txt", err, sizeof err)); OK(vac_commit(a, &r, err, sizeof err));
+    IS(said("mv.vcol", "entry", "dx.txt", "X") && said("mv.vcol", "entry", "f/x.txt", "DX"), "two change places");
+    NO(vac_move(a, "none", "z", err, sizeof err), VU_E_NOTFOUND, ""); OK(vac_close(a, err, sizeof err)); OK(N("mv.vcol", ",\"check\":true")); const char *m = strstr((char *)o.p, "\"missing\""); IS(m && strstr(m, "d/x.txt") && !strstr(m, "\"f"), "only the old one is missing");
+    NO(N("mv.vcol", ",\"kind\":\"branch\""), VU_E_ARG, "branch");
+    { WJBuf b = {0}; char x[100]; wjb_put(&b, ",\"do\":\"save\",\"revision\":3,\"objects\":[", 37); for (int k = 0; k < 200; k++) { snprintf(x, sizeof x, "%s{\"kind\":\"entry\",\"name\":\"n%d\",\"text\":{}}", k ? "," : "", k); wjb_put(&b, x, strlen(x)); } wjb_put(&b, "]", 2); OK(N("mv.vcol", (const char *)b.p)); HAS(",200,"); IS(strstr((char *)o.p, "]}"), "the numbers of many"); free(b.p); }
+}
 static void versions(void) {
-    Vdb *d = data("ver.vcol"); OK(run(d, "CREATE TABLE t (a int); INSERT INTO t VALUES (1)")); OK(vdb_close(d, err, sizeof err)); Vvr *v = NULL; OK(vvr_init(in("ver.vcol"), NULL, &v, err, sizeof err)); vvr_close(v);
-    OK(N("ver.vcol", ",\"do\":\"save\",\"revision\":0,\"objects\":[{\"kind\":\"version\",\"name\":\"1\",\"text\":{\"title\":\"First\"}},{\"kind\":\"version\",\"name\":\"99\",\"text\":{}},{\"kind\":\"branch\",\"name\":\"77\",\"text\":{\"place\":2}},{\"kind\":\"versions\",\"text\":{\"title\":\"Sales\"}}]"));
-    OK(N("ver.vcol", ",\"check\":true")); HAS("\"of\":\"versions\""); const char *m = strstr((const char *)o.p, "\"missing\""); IS(m && strstr(m, "\"99\"") && strstr(m, "\"77\"") && !strstr(m, "\"1\""), "two are missing");
+    Vdb *d = data("ver.vcol"); OK(run(d, "CREATE TABLE t (a int); INSERT INTO t VALUES (1)")); OK(vdb_close(d, err, sizeof err)); Vvr *v = NULL; OK(vvr_init(in("ver.vcol"), NULL, &v, err, sizeof err)); { VvrBranch nb = {VVR_B_NEW, "dev", NULL, NULL, 0}; OK(vvr_branch(v, &nb, err, sizeof err)); } vvr_close(v);
+    OK(N("ver.vcol", ",\"do\":\"save\",\"revision\":0,\"objects\":[{\"kind\":\"version\",\"name\":\"1\",\"text\":{\"title\":\"First\"}},{\"kind\":\"version\",\"name\":\"99\",\"text\":{}},{\"kind\":\"branch\",\"name\":\"1\",\"text\":{\"title\":\"Trial\"}},{\"kind\":\"branch\",\"name\":\"77\",\"text\":{\"place\":2}},{\"kind\":\"versions\",\"text\":{\"title\":\"Sales\"}}]"));
+    OK(N("ver.vcol", ",\"check\":true")); HAS("\"of\":\"versions\""); const char *m = strstr((const char *)o.p, "\"missing\""); IS(m && strstr(m, "\"99\"") && strstr(m, "\"77\"") && !strstr(m, "\"1\""), "two are missing, and neither the version nor the branch 1");
     NO(N("ver.vcol", ",\"do\":\"save\",\"revision\":1,\"objects\":[{\"kind\":\"branch\",\"name\":\"main\",\"text\":{}}]"), VU_E_ARG, "its number"); NO(N("ver.vcol", ",\"do\":\"save\",\"revision\":1,\"objects\":[{\"kind\":\"branch\",\"name\":\"5\",\"text\":{\"place\":-1}}]"), VU_E_ARG, "number from 0");
 }
 static void files(void) {
     OK(vfs_make(in("fs.vcol"), VFS_LINUX, 0, err, sizeof err)); Vfs *s = NULL; OK(vfs_open(in("fs.vcol"), NULL, &s, err, sizeof err)); OK(vfs_folder(s, "/a", VFS_LINUX, 0755, err, sizeof err)); OK(vfs_put(s, "/a/f.txt", (const uint8_t *)"hello", 5, err, sizeof err)); VfsEntry e; memset(&e, 0, sizeof e); OK(vfs_stat(s, "/a/f.txt", &e, err, sizeof err)); const unsigned long long id = e.id; char q[600];
     snprintf(q, sizeof q, ",\"do\":\"save\",\"revision\":0,\"objects\":[{\"kind\":\"path\",\"name\":\"%llu\",\"text\":{\"title\":\"F\",\"path\":\"/a/f.txt\"}},{\"kind\":\"path\",\"name\":\"900\",\"text\":{\"path\":\"/a/none\"}},{\"kind\":\"view\",\"name\":\"/a\",\"text\":{\"as\":\"list\"}}]", id); OK(N("fs.vcol", q));
-    OK(N("fs.vcol", ",\"check\":true")); HAS("\"of\":\"files\""); const char *m = strstr((const char *)o.p, "\"missing\""); IS(m && strstr(m, "\"900\"") && count("\"number\":") == 4, "one is missing");
+    OK(N("fs.vcol", ",\"check\":true")); HAS("\"of\":\"files\""); const char *m = strstr((const char *)o.p, "\"missing\""); IS(m && strstr(m, "\"900\"") && count("\"number\":") == 4, "one is missing"); HAS("\"filtered\":true");
+    OK(vfs_folder(s, "/b", -1, 0, err, sizeof err)); OK(vfs_move(s, "/a/f.txt", "/b/g.txt", 0, err, sizeof err)); OK(N("fs.vcol", ",\"check\":true")); IS(count("\"number\":") == 4, "moved is not gone");
     NO(N("fs.vcol", ",\"do\":\"save\",\"revision\":1,\"objects\":[{\"kind\":\"mount\",\"name\":\"m\",\"text\":{\"path\":\"/mnt\"}}]"), VU_E_ARG, "no business"); OK(N("fs.vcol", ",\"do\":\"save\",\"revision\":1,\"objects\":[{\"kind\":\"mount\",\"name\":\"m\",\"text\":{\"read_only\":true,\"cache\":64}}]")); OK(vfs_close(s, err, sizeof err));
 }
 static void identity(void) {
@@ -117,7 +137,7 @@ static void many(void) {                                              /* program
 int main(int n, char **a) {
     if (n < 2) return 2;
     snprintf(dir, sizeof dir, "%s", a[1]);
-    archive(); versions(); files(); identity(); logged();
+    archive(); renamed(); versions(); files(); identity(); logged();
 #ifndef _WIN32
     many();
 #endif

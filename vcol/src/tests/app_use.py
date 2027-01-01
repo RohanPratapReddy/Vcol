@@ -823,6 +823,58 @@ def users(d):                            # with a file of users: nobody gets by 
     s.end()
 
 
+def told(d):                             # what is said about the files of a file system: only about those that somebody sees in there
+    data, files, master, _ = with_users(d, ("boss", "all, grant, users"), ("one", "all"))
+    s = Service(files, more=("--master-file", master), data=data)
+    boss = Page(s)
+    login(boss, "boss")
+    one = Page(s, secret=boss.secret)
+    login(one, "one")
+    f = Use(boss, "fs", "fs.vcol")
+    f("make", mode="mask16", first="boss", keep=0)
+    o = Use(one, "fs", "fs.vcol")                                      # nobody in there yet, with every right on the file: the administrator, who sees all
+    o("user_add", name="one", kind="user", signin=[u["signin"] for u in o("facts")["users"] if u["name"] == "boss"][0] + 1)
+    all_, look, none = 0xFFFF, 0x1111, 0
+    perm = lambda path, o: f("perm", path=path, mode="mask16", perm=all_ << 32 | o)
+    perm("/", look)
+    for p, o in ("/open", look), ("/shut", none), ("/blind", 0x0010):                 # blind: it may be entered, and nobody sees that it is there
+        f("folder", path=p)
+        for n, r in ("seen", look), ("mine", look | 0x0200), ("dark", none):
+            f("write", path=p + "/" + n, data=b"x")
+            perm(p + "/" + n, r)
+        perm(p, o)
+    n = {x["path"]: x["id"] for x in f("walk", path="/")}
+    b = Use(boss, "descriptions", "fs.vcol")
+    obj = [{"kind": "path", "name": str(i), "text": {"title": "T " + p, "path": p, "later": 1}} for p, i in sorted(n.items())]
+    obj += [{"kind": "view", "name": p, "text": {"as": "list"}} for p in ("/", "/open", "/shut")]
+    obj += [{"kind": "search", "name": p, "text": {"for": "x", **({"below": p} if p != "all" else {})}} for p in ("all", "/open", "/shut")]
+    r = b("save", revision=0, objects=obj)
+    no = {(o["kind"], o["name"]): k for o, k in zip(obj, r["numbers"])}
+    l = b("list", texts=True)
+    assert l["filtered"] is True and len(l["objects"]) == len(obj), l
+    q = Use(one, "descriptions", "fs.vcol")
+    assert Use(one, "fs", "fs.vcol")("facts")["user"]["name"] == "one"
+    l = q("list", texts=True, check=True)
+    assert {(o["kind"], o["text"].get("path", o["name"])) for o in l["objects"]} == {("path", "/open"), ("path", "/open/seen"), ("path", "/open/mine"), ("view", "/"), ("view", "/open"), ("search", "all"), ("search", "/open")}, l
+    assert l["missing"] == [] and l["filtered"] is True and "shut" not in str(l) and "dark" not in str(l) and "blind" not in str(l), l
+    assert len(q("list", kind="path")["objects"]) == 3 and "text" not in q("list")["objects"][0]
+    hid, mine, seen = (no["path", str(n[p])] for p in ("/shut/seen", "/open/mine", "/open/seen"))
+    fails(-2, lambda: q("get", number=hid))
+    assert q("get", number=mine)["text"] == {"title": "T /open/mine", "path": "/open/mine", "later": 1}
+    for k in (dict(objects=[{"number": hid, "text": {"title": "x"}}]), dict(objects=[{"number": seen, "text": {"title": "x"}}]), dict(objects=[{"kind": "path", "name": str(n["/shut/dark"]), "text": {}}]),
+              dict(objects=[{"kind": "path", "name": "99999", "text": {"path": "/open/seen"}}]), dict(objects=[{"number": mine, "name": str(n["/open/dark"])}]), dict(objects=[{"kind": "view", "name": "/blind", "text": {}}])):
+        fails(-4, lambda: q("save", revision=1, **k))
+    fails(-4, lambda: q("drop", revision=1, numbers=[mine, hid]))
+    fails(-4, lambda: Use(one, "config", "fs.vcol")("out", name="fs.fvcol", to="x.bin"))
+    assert q("save", revision=1, objects=[{"number": mine, "text": {"title": "New"}}])["revision"] == 2
+    # moved by somebody: the place that was written down is an old one, and where it came from is told to nobody
+    f("move", path="/shut/seen", as_="/open/came")
+    t = q("get", number=hid)["text"]
+    assert t["title"] == "T /shut/seen" and t["path"] == "/open/came", t
+    assert b("list", check=True)["missing"] == []
+    s.end()
+
+
 def places(d):                           # what the hub asks: all files together
     os.mkdir(os.path.join(d, "own"), 0o700)
     s, p, at = begin(d, data=os.path.join(d, "own"))      # what the hub keeps does not go among the settings of whoever runs this
@@ -1314,7 +1366,7 @@ def inside_of(at):
     return at("")
 
 
-TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows, doubts, pages_of, beside, users, places, tools, terminal, drop, cells)}
+TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows, doubts, pages_of, beside, users, places, told, tools, terminal, drop, cells)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

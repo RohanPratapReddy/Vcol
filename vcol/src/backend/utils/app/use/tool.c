@@ -132,6 +132,13 @@ static int wu_settings(WuAsk *q, WJBuf *out) {
     if (!rc) vu_f(out, "{\"changed\":%d}", one + two);
     return rc;
 }
+static int wu_vfs_who(const WuAsk *q, const char *path, int change, Vfs **v, uint64_t *own, uint64_t *user, int *both);
+/* what is said about a file system: only about what the one who asks sees in there */
+static int wt_notes(const WuAsk *q, const char *path, const WJBuf *w, WJBuf *out) {
+    VHead h; char e[300]; if (hdr_head(path, &h) <= 0 || !(h.flags & VCOL_F_FS)) return vcol_notes((const char *)w->p, w->n, out, WU_ERR(q));
+    Vfs *v; uint64_t own, user; int both, rc = wu_vfs_who(q, path, 0, &v, &own, &user, &both); if (rc) return rc;
+    rc = nt_ask((const char *)w->p, w->n, !own && (both || !user) ? NULL : v, out, WU_ERR(q)); (void)vfs_close(v, e, sizeof e); return rc;
+}
 static int wu_tool(WuAsk *q, WJBuf *out) {
     const WuTool *t = wt_of(q->of, q->what); char *path = NULL, *other = NULL; int rc = VU_OK; if (wu_is(q, "can")) { wt_can(q->of, out); return VU_OK; }
     if (!t) return wu_unknown(q);
@@ -167,9 +174,9 @@ static int wu_tool(WuAsk *q, WJBuf *out) {
     if (!rc) {
         int (*const go)(const char *, uint64_t, WJBuf *, char *, size_t) = seal ? vcol_seal : set ? vcol_partitions : age ? vcol_tidy : many ? vcol_files : graph ? vcol_graphs : copies ? vcol_replica :
             !strcmp(t->of, "folder") ? vcol_folder : !strcmp(t->of, "tree") ? vcol_nodes : !strcmp(t->of, "machine") ? vcol_machine : !strcmp(t->of, "addons") ? vcol_addon_do :
-            !strcmp(t->of, "identity") ? vcol_identity : !strcmp(t->of, "descriptions") ? vcol_notes : flog ? vcol_filelog : vcol_about;      /* about, and the pair of sign */
+            !strcmp(t->of, "identity") ? vcol_identity : !strcmp(t->of, "descriptions") ? NULL : flog ? vcol_filelog : vcol_about;      /* about, and the pair of sign */
         if ((t->flags & WT_CHANGE) && path && t->how == WU_THERE) whb_lend(q, path);
-        if (!(rc = go((const char *)w.p, w.n, out, WU_ERR(q)))) wu_mute(q->a, out);
+        if (!(rc = go ? go((const char *)w.p, w.n, out, WU_ERR(q)) : wt_notes(q, path, &w, out))) wu_mute(q->a, out);
     }
     if (w.p) OPENSSL_cleanse(w.p, (size_t)w.n);                        /* a password may be in it */
     free(w.p); free(path); free(other); return rc;

@@ -66,6 +66,10 @@ vcol describe backup.vcol set entry 2026/plan.txt '{"title":"The plan","tags":["
 vcol describe backup.vcol
 ```
 
+What gets another name in an archive (`vcol archive FILE mv OLD NEW`, or in a page) takes its `entry` along, and a folder those of all below it. In a file system nothing has to go along: a `path` is called by its number.
+
+`vcol app` tells each person only about files and folders that they can see inside the file system, and nobody can describe others. Whoever has the `.vcol` and its `Config.vcol` themselves can read everything that is said in there.
+
 In programs: the task `descriptions` ([`utils/notes/notes.h`](../../../vcol/src/backend/utils/notes/notes.h)).
 
 ---

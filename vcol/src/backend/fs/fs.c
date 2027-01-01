@@ -305,13 +305,13 @@ int vfs_stat(Vfs *v, const char *path, VfsEntry *out, char *err, size_t errlen) 
     return fsk_end(v, &w, "fs.stat", path, 0, rc, err, errlen);
 }
 
-typedef struct { Vfs *v; FsWalk *w; const uint64_t *path; uint32_t npath; const char *after; uint64_t nafter; int (*each)(void *, const VfsEntry *); void *who; int stop; } FsList2;
+typedef struct { Vfs *v; FsWalk *w; const uint64_t *path; uint32_t npath; const char *after; uint64_t nafter; int (*each)(void *, const VfsEntry *); void *who; int stop, any; } FsList2;      /* any: rights are not asked */
 static int fsk_list(FsList2 *l, const FsBranch *b, int32_t parent, const FsNode *low, const FsNode *high, uint32_t deep, char *err, size_t errlen) {
     uint32_t first;
     const uint32_t n = fsb_kids(b, parent, &first);
     if (deep > FSB_DEEP) return FST_BAD("file system: the ranges of a folder lie in a circle");
     uint8_t can[VFS_NODES_MOST];                                      /* 0: this one is certainly not seen. 1: ask */
-    const int many = n >= 32 && n <= VFS_NODES_MOST && !fsb_index(b);
+    const int many = !l->any && n >= 32 && n <= VFS_NODES_MOST && !fsb_index(b);
     if (many) fsr_seen(l->v->people, &l->w->carry, &b->node[first], n, can);
     for (uint32_t k = first; k < first + n && !l->stop; k++) {
         const FsNode *x = &b->node[k];
@@ -342,30 +342,32 @@ static int fsk_list(FsList2 *l, const FsBranch *b, int32_t parent, const FsNode 
         const uint16_t right = w->why.right;
         w->carry = carry; w->here = here; w->x = was; w->why = why; w->tenant = tenant; w->nstep = nstep; w->step[nstep - 1] = last;
         if (rc) return rc;
-        if (y.mode != VFS_LINUX && !(right & VFS_DISCOVER)) continue;      /* with Linux the folder alone decides which names are seen */
+        if (!l->any && y.mode != VFS_LINUX && !(right & VFS_DISCOVER)) continue;      /* with Linux the folder alone decides which names are seen */
         VfsEntry e;
         fsk_entry(&y, s, right, &e);
         if (l->each(l->who, &e)) l->stop = 1;
     }
     return VU_OK;
 }
-int vfs_list(Vfs *v, const char *path, const char *after, int (*each)(void *who, const VfsEntry *e), void *who, char *err, size_t errlen) {
+/* any: also what the one who asks may not see. Only to find out whether something is still there: nothing of it goes to them */
+static int fsk_list_of(Vfs *v, const char *path, const char *after, int any, int (*each)(void *who, const VfsEntry *e), void *who, char *err, size_t errlen) {
     FSK_ARGS(path && each);
-    rc = fsk_begin(v, &w, path, 0, err, errlen);
+    rc = fsk_begin(v, &w, path, any ? FSK_ANY : 0, err, errlen);
     if (!rc && w.x.kind != VFS_FOLDER) rc = FST_ARG("'%s' is no folder", path);
-    if (!rc && !(w.why.right & VFS_READ)) rc = fsk_no(err, errlen, "to list this folder");
+    if (!rc && !any && !(w.why.right & VFS_READ)) rc = fsk_no(err, errlen, "to list this folder");
     if (!rc) {
         uint64_t *ids = (uint64_t *)box_xmalloc(((size_t)w.npath + 1) * 8);
         uint32_t n = w.npath;
         if (n) memcpy(ids, w.path, (size_t)n * 8);
         if (w.p.at >= 0) ids[n++] = w.x.key;
-        FsList2 l = {v, &w, ids, n, after, after ? strlen(after) : 0, each, who, 0};
+        FsList2 l = {v, &w, ids, n, after, after ? strlen(after) : 0, each, who, 0, any};
         if (!w.x.link) rc = fsk_list(&l, w.p.b, (int32_t)w.p.at, NULL, NULL, 0, err, errlen);
         else { FsBranch *b; if (!(rc = fsw_branch(v, w.x.link, 0, ids, n, NULL, NULL, &b, err, errlen))) rc = fsk_list(&l, b, -1, NULL, NULL, 0, err, errlen); }
         free(ids);
     }
     return fsk_end(v, &w, "fs.list", path, 0, rc, err, errlen);
 }
+int vfs_list(Vfs *v, const char *path, const char *after, int (*each)(void *who, const VfsEntry *e), void *who, char *err, size_t errlen) { return fsk_list_of(v, path, after, 0, each, who, err, errlen); }
 
 /* ================================================================ new entries, and those that go */
 

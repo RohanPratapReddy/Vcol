@@ -374,6 +374,7 @@ struct Vac {
     int held, tied;                                                   /* so many calls hold the state of the file (vac_hold); tied: one of them is the open transaction */
     uint64_t followed;                                                /* the newer state whose places the contents of ix have, 0: none (vac_follow) */
     uint64_t *lost, nlost;                                            /* groups of ix that are not there any more */
+    char **mv; uint64_t nmv, capmv;                                   /* from, to, from, to ..: names that this transaction changes. What is said about them goes along when it is done (notes.c) */
     char *said;                                                       /* the texts of vac_stat */
     int old, wrote;                                                   /* old: bytes that nothing needs may be in the file */
     pthread_t idle; pthread_mutex_t mu; pthread_cond_t cv; int running, stop, waits; double due;      /* the thread of part 5 */
@@ -2151,6 +2152,8 @@ int vac_rollback(Vac *a, char *err, size_t errlen) {
     VU_ERR;
     if (!a) return vu_fail(err, errlen, VU_E_ARG, "no archive is open");
     if (a->in) vao_end(a);
+    for (uint64_t k = 0; k < a->nmv; k++) free(a->mv[k]);
+    a->nmv = 0;
     return VU_OK;
 }
 static int vac_purge(Vac *a, VacReport *report, char *err, size_t errlen);
@@ -2174,6 +2177,8 @@ static void vao_shared(const VaxIndex *was, const VaxIndex *now, VacReport *r) {
     }
     free(n); free(m); free(by);
 }
+static void nt_moved(Vdb *d, const char *file, char *const *mv, uint64_t n);
+static void vac_moved(Vac *a, int done) { if (done && a->nmv) nt_moved(a->d, a->file, a->mv, a->nmv); for (uint64_t k = 0; k < a->nmv; k++) free(a->mv[k]); a->nmv = 0; }
 static int vac_commit_as(Vac *a, int mine, VacReport *report, char *err, size_t errlen) {
     VacReport same = {0};
     int old = 0, some = a->nop > 0;
@@ -2195,7 +2200,9 @@ int vac_commit(Vac *a, VacReport *report, char *err, size_t errlen) {
     VU_ERR;
     int rc = vac_may(a, err, errlen);
     if (rc) return rc;
-    return a->in ? vac_commit_as(a, 1, report, err, errlen) : vu_fail(err, errlen, VU_E_ARG, "no transaction is open");
+    if (!a->in) return vu_fail(err, errlen, VU_E_ARG, "no transaction is open");
+    rc = vac_commit_as(a, 1, report, err, errlen); if (!a->in) vac_moved(a, !rc);
+    return rc;
 }
 static int vao_prove(Vac *a, const VaoOp *op, char *err, size_t errlen);
 /* one operation, in the open transaction or in one of its own. Takes op */
@@ -2470,7 +2477,10 @@ int vac_move(Vac *a, const char *from, const char *to, char *err, size_t errlen)
     VaoOp *op = (VaoOp *)box_xcalloc(sizeof *op);
     op->kind = VAO_MOVE; op->npath = 2; op->path = (char **)box_xcalloc(2 * sizeof *op->path);
     op->path[0] = vac_dup(from); op->path[1] = vac_dup(to);
-    return vao_done(vao_do(a, op, NULL, NULL, err, errlen), err, errlen);
+    const int own = !a->in; if (own) vac_moved(a, 0);
+    rc = vao_done(vao_do(a, op, NULL, NULL, err, errlen), err, errlen);
+    if (!rc) { VAC_PUSH(a->mv, a->nmv, a->capmv, vac_dup(from)); VAC_PUSH(a->mv, a->nmv, a->capmv, vac_dup(to)); if (own) vac_moved(a, 1); }
+    return rc;
 }
 int vac_remove(Vac *a, const char *const *paths, uint64_t n, VacReport *report, char *err, size_t errlen) {
     VU_ERR;
@@ -2749,7 +2759,7 @@ int vac_close(Vac *a, char *err, size_t errlen) {
     for (uint64_t k = 0; k < a->nraw; k++) free(a->raw[k].p);
     pthread_mutex_destroy(&a->mu); pthread_cond_destroy(&a->cv);
     vac_newest(a);
-    vax_free(&a->ix); free(a->raw); free(a->op); free(a->said); free(a->file); free(a);
+    vax_free(&a->ix); free(a->raw); free(a->op); vac_moved(a, 0); free(a->mv); free(a->said); free(a->file); free(a);
     return rc;
 }
 int vac_refresh(Vac *a, char *err, size_t errlen) {
