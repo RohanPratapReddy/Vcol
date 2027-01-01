@@ -239,7 +239,7 @@ impl Conditions {
         }
         if let Some(d) = self.days { if d >> now.weekday & 1 == 0 { return no("it is not allowed on this day of the week".into()); } }
         if let Some(w) = self.askers { if w & place.asker.number() == 0 { return no(format!("not from {}", place.asker)); } }
-        if !self.inside.is_empty() && !place.path.as_deref().is_some_and(|p| self.inside.iter().any(|i| Path::new(p).starts_with(i))) { return no("only in certain files".into()); }
+        if !self.inside.is_empty() && !place.path.as_deref().is_some_and(|p| self.inside.iter().any(|i| Path::new(p).starts_with(i) || std::fs::canonicalize(i).is_ok_and(|real| Path::new(p).starts_with(real)))) { return no("only in certain files".into()); }
         if !self.accounts.is_empty() && !place.account.as_deref().is_some_and(|a| self.accounts.iter().any(|x| x == a)) { return no("not for this account".into()); }
         if !self.systems.is_empty() {
             let here = this_system().replace('_', "-");

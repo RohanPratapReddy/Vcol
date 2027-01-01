@@ -12,10 +12,13 @@ VCOL, EXAMPLES = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 
 class Home:
     def __init__(self):
-        self.dir = tempfile.mkdtemp(prefix="lists")
+        self.dir = os.path.realpath(tempfile.mkdtemp(prefix="lists"))
         self.cfg = self.dir + "/cfg/vcol"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("VCOL") and k != "BROWSER"}
         self.env.update(HOME=self.dir, XDG_CONFIG_HOME=self.dir + "/cfg", TMPDIR=self.dir)
+        if not sys.platform.startswith("linux"):
+            os.makedirs(self.cfg, mode=0o700)
+            self.env["VCOL_CONFIG_DIR"] = self.cfg
 
     def __call__(self, *args, code=0):
         r = subprocess.run([VCOL, *args], cwd=self.dir, env=self.env, capture_output=True, text=True, timeout=60)

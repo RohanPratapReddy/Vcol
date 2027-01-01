@@ -93,6 +93,16 @@ static int vlb_itself(const char *real, const char *name) {
 static int vlb_which(const char *name, char *out, size_t outlen) {
     const char *path = getenv("PATH");
     int found = -1; if (!path || outlen < PATH_MAX) return -1;
+#ifdef __APPLE__
+    if (!strcmp(name, "java")) {                                     /* /usr/bin/java is there on every Mac and only looks for a real one */
+        static const char all[] = "/Library/Java/JavaVirtualMachines"; char c[PATH_MAX]; const char *home = getenv("JAVA_HOME");
+        if (home && *home == '/' && (size_t)snprintf(c, sizeof c, "%s/bin/java", home) < sizeof c && !access(c, X_OK) && v9_realpath(c, out)) return 0;
+        DIR *d = opendir(all); int got = 0;
+        for (struct dirent *e; d && !got && (e = readdir(d));) got = e->d_name[0] != '.' && (size_t)snprintf(c, sizeof c, "%s/%s/Contents/Home/bin/java", all, e->d_name) < sizeof c && !access(c, X_OK) && v9_realpath(c, out);
+        if (d) closedir(d);
+        if (got) return 0;
+    }
+#endif
     for (const char *p = path; *p;) {
         const char *e = strchr(p, ':'); const size_t n = e ? (size_t)(e - p) : strlen(p);
         char c[PATH_MAX];

@@ -864,7 +864,7 @@ def main():
              python_exact, python_package, words_defaults, lazy_inputs, large_blocks, stored, javascript_exact, java_exact, kotlin, ruby, stand_in, cpp_exact, rust_exact, limits, office_types]
     if sys.argv[3:]:
         tests = [t for t in tests if t.__name__ in sys.argv[3:]]
-    base, bad = tempfile.mkdtemp(prefix="af"), 0
+    base, bad = os.path.realpath(tempfile.mkdtemp(prefix="af")), 0
     for t in tests:
         start = time.time()
         try:

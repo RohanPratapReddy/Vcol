@@ -262,15 +262,21 @@ static int la_lock(const LaAsk *a) {
     if ((a->without & (LA_FILES | LA_NETWORK | LA_PROGRAMS)) == (LA_FILES | LA_NETWORK | LA_PROGRAMS)) return 0;
     char *prefix = a->with ? la_prefix(a->with) : NULL, *why = NULL, *folder = realpath(a->folder, NULL), *work = realpath(a->work, NULL), *run = realpath(a->run, NULL), *with = a->with ? realpath(a->with, NULL) : NULL, *second = with ? la_prefix(with) : NULL;
     if (!folder || !work || !run || (a->with && !with)) return la_no("the files of the add-on are not there: %s", strerror(errno));
-    const char *const p[] = {"FOLDER", folder, "WORK", work, "RUN", run, "WITH", with ? with : run, "PREFIX", prefix ? prefix : folder, "SECOND", second ? second : folder, NULL};
-    char t[4096];
-    snprintf(t, sizeof t, "(version 1)\n(deny default)\n(allow sysctl-read)\n(allow signal (target self))\n(allow file-read-metadata)\n(allow file-map-executable)\n%s%s%s%s",
+    /* the python of a framework (python.org, Homebrew) only becomes another program of the same folder */
+    char app[PATH_MAX + 64];
+    snprintf(app, sizeof app, "%s/Resources/Python.app/Contents/MacOS/Python", second ? second : "/nowhere");
+    /* an interpreter of Homebrew takes its libraries from the packages beside it. Only these folders: etc and var hold settings and data of the user */
+    const char *brew = !with ? "" : !strncmp(with, "/opt/homebrew/", 14) ? "(allow file-read* (subpath \"/opt/homebrew/opt\") (subpath \"/opt/homebrew/Cellar\") (subpath \"/opt/homebrew/lib\"))\n"
+        : !strncmp(with, "/usr/local/Cellar/", 18) ? "(allow file-read* (subpath \"/usr/local/opt\") (subpath \"/usr/local/Cellar\") (subpath \"/usr/local/lib\"))\n" : "";
+    const char *const p[] = {"FOLDER", folder, "WORK", work, "RUN", run, "WITH", with ? with : run, "PREFIX", prefix ? prefix : folder, "SECOND", second ? second : folder, "APP", app, NULL};
+    char t[8192];
+    snprintf(t, sizeof t, "(version 1)\n(deny default)\n(allow sysctl-read)\n(allow signal (target self))\n(allow file-read-metadata)\n(allow file-map-executable)\n%s%s%s%s%s",
              a->without & LA_FILES ? "(allow file*)\n" :
              "(allow file-read* (literal \"/\") (subpath (param \"FOLDER\")) (subpath (param \"WORK\")) (literal (param \"WITH\")) (subpath (param \"PREFIX\")) (subpath (param \"SECOND\")) (subpath \"/usr/lib\") (subpath \"/usr/share\")"
              " (subpath \"/System/Library\") (subpath \"/System/Volumes/Preboot/Cryptexes\") (subpath \"/private/var/db/dyld\") (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\"))\n"
              "(allow file-write-data (literal \"/dev/null\"))\n",
-             a->without & LA_NETWORK ? "(allow network*)\n(allow system-socket)\n" : "",
-             a->without & LA_PROGRAMS ? "(allow process*)\n" : a->helpers ? "(allow process-fork)\n(allow process-exec (subpath (param \"FOLDER\")) (literal (param \"WITH\")))\n" : "(allow process-exec (literal (param \"RUN\")) (literal (param \"WITH\")))\n",
+             a->without & LA_FILES ? "" : brew, a->without & LA_NETWORK ? "(allow network*)\n(allow system-socket)\n" : "",
+             a->without & LA_PROGRAMS ? "(allow process*)\n" : a->helpers ? "(allow process-fork)\n(allow process-exec (subpath (param \"FOLDER\")) (literal (param \"WITH\")) (literal (param \"APP\")))\n" : "(allow process-exec (literal (param \"RUN\")) (literal (param \"WITH\")) (literal (param \"APP\")))\n",
              !a->devices ? "" : a->devices == LA_NPU ? "(allow iokit-open)\n(allow mach-lookup (global-name \"com.apple.appleneuralengine\"))\n" :
              "(allow iokit-open)\n(allow mach-lookup (global-name \"com.apple.MTLCompilerService\") (global-name \"com.apple.cvmsServ\") (global-name \"com.apple.appleneuralengine\") (global-name \"com.apple.coremedia.videodecoder\"))\n");
     const int bad = sandbox_init_with_parameters(t, 0, p, &why);

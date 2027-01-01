@@ -44,7 +44,12 @@ impl WorkDir {
     pub fn path(&self) -> &Path { &self.0 }
 }
 impl Drop for WorkDir {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    fn drop(&mut self) {
+        // Windows lets a folder go only when the last process that started in it has quite ended, a moment after it was told to
+        for _ in 0..if cfg!(windows) { 40 } else { 1 } {
+            match std::fs::remove_dir_all(&self.0) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(if cfg!(windows) { 25 } else { 0 })), _ => return }
+        }
+    }
 }
 
 /// What the launcher has to know. No text of a query and no name of a file of the user is among it.

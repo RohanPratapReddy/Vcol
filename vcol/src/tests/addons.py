@@ -769,7 +769,7 @@ if __name__ == "__main__":
     tests = [commands, conditions, damaged, faults, films, others, again, wishes, upgrade, setup, programs, hashes, fresh, compilers] + ([locks, orphans, helpers] if LINUX else [locks_there, orphans_there])
     if sys.argv[3:]:
         tests = [t for t in tests if t.__name__ in sys.argv[3:]]
-    base, bad = tempfile.mkdtemp(prefix="ad"), 0
+    base, bad = os.path.realpath(tempfile.mkdtemp(prefix="ad")), 0
 
     def go(t):
         s = time.time()
