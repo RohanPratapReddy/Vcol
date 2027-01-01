@@ -176,7 +176,7 @@ static int wu_tool(WuAsk *q, WJBuf *out) {
             !strcmp(t->of, "folder") ? vcol_folder : !strcmp(t->of, "tree") ? vcol_nodes : !strcmp(t->of, "machine") ? vcol_machine : !strcmp(t->of, "addons") ? vcol_addon_do :
             !strcmp(t->of, "identity") ? vcol_identity : !strcmp(t->of, "descriptions") ? NULL : flog ? vcol_filelog : vcol_about;      /* about, and the pair of sign */
         if ((t->flags & WT_CHANGE) && path && t->how == WU_THERE) whb_lend(q, path);
-        if (!(rc = go ? go((const char *)w.p, w.n, out, WU_ERR(q)) : wt_notes(q, path, &w, out))) wu_mute(q->a, out);
+        if (!(rc = go ? go((const char *)w.p, w.n, out, WU_ERR(q)) : wt_notes(q, path, &w, out))) wu_mute(q, out);
     }
     if (w.p) OPENSSL_cleanse(w.p, (size_t)w.n);                        /* a password may be in it */
     free(w.p); free(path); free(other); return rc;

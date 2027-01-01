@@ -80,23 +80,25 @@ static int wap_ended(WapConn *c, WJBuf *o, uint64_t id, PbIn r) {
     pthread_mutex_unlock(&a->em);
     pb_shut(o, at); return wap_out(c, o, 1);
 }
+/* what of an open file is looked at, and what changes it */
+static const uint8_t whm_look[] = {VDB_DO_USE, VDB_DO_VERIFY, VDB_DO_STATE, VDB_DO_DATABASES, VDB_DO_TABLES, VDB_DO_BLOCK, VDB_DO_CODE_LIST, VDB_DO_CODE_CHECK, VDB_DO_CODE_LOOK, VDB_DO_CODE_SET, VDB_DO_CODE_CHANGES, VDB_DO_CODE_USES,
+    VDB_DO_CODE_STEP, VDB_DO_CODE_TEXT, VDB_DO_LOGIN, VDB_DO_FAULTS};
+static int wap_changes(uint32_t kind, int change, uint64_t what, PbIn r) {
+    int need = change || kind == 20 || kind == 21;
+    if (kind == 4) while (pb_next(&r)) need |= r.f == 3 && r.v;
+    if (kind == 22) while (pb_next(&r)) { if (r.f == 5) need |= r.v != 0; else if (r.f == 2 && r.w == 2) need |= !(r.v == 6 && (!memcmp(r.s, "export", 6) || !memcmp(r.s, "backup", 6) || !memcmp(r.s, "verify", 6))); }
+    return need || (kind == 10 && !memchr(whm_look, (int)what, sizeof whm_look));
+}
 /* may this client ask that? The rights inside of the file are asked by the engine */
 static int wap_host_may(const WapConn *c, uint32_t kind, int change, uint64_t what, PbIn r, char *err, size_t errlen) {
-    static const uint8_t look[] = {VDB_DO_USE, VDB_DO_VERIFY, VDB_DO_STATE, VDB_DO_DATABASES, VDB_DO_TABLES, VDB_DO_BLOCK, VDB_DO_CODE_LIST, VDB_DO_CODE_CHECK, VDB_DO_CODE_LOOK, VDB_DO_CODE_SET, VDB_DO_CODE_CHANGES, VDB_DO_CODE_USES,
-        VDB_DO_CODE_STEP, VDB_DO_CODE_TEXT, VDB_DO_LOGIN, VDB_DO_FAULTS},
-        alter[] = {VDB_DO_BEGIN, VDB_DO_BEGIN_NOW, VDB_DO_COMMIT, VDB_DO_ROLLBACK, VDB_DO_SAVEPOINT, VDB_DO_RELEASE, VDB_DO_CREATE_DB, VDB_DO_RENAME_DB, VDB_DO_DROP_DB, VDB_DO_RENAME, VDB_DO_DROP, VDB_DO_FOLD},
+    static const uint8_t alter[] = {VDB_DO_BEGIN, VDB_DO_BEGIN_NOW, VDB_DO_COMMIT, VDB_DO_ROLLBACK, VDB_DO_SAVEPOINT, VDB_DO_RELEASE, VDB_DO_CREATE_DB, VDB_DO_RENAME_DB, VDB_DO_DROP_DB, VDB_DO_RENAME, VDB_DO_DROP, VDB_DO_FOLD},
         prog[] = {VDB_DO_CODE_APPROVE, VDB_DO_CODE_PUT, VDB_DO_CODE_DROP, VDB_DO_CODE_ALTER, VDB_DO_CODE_IMPORT, VDB_DO_CODE_RIGHTS, VDB_DO_CODE_SHEET, VDB_DO_TRIAL};
     if (kind == 32) return vu_fail(err, errlen, VU_E_PERM, "when a file is saved is set on its computer");
     if (kind == 31) return vu_fail(err, errlen, VU_E_PERM, "a cluster of files is changed on its computer");
     if (kind == 29 && change) return vu_fail(err, errlen, VU_E_PERM, "the history of a file is switched on and off only on the computer where the file is");
-    int need = change || kind == 20 || kind == 21;
-    if (kind == 4) while (pb_next(&r)) need |= r.f == 3 && r.v;
-    if (kind == 22) while (pb_next(&r)) { if (r.f == 5) need |= r.v != 0; else if (r.f == 2 && r.w == 2) need |= !(r.v == 6 && (!memcmp(r.s, "export", 6) || !memcmp(r.s, "backup", 6) || !memcmp(r.s, "verify", 6))); }
-    if (kind == 10 && !memchr(look, (int)what, sizeof look)) {
-        if (what > 255 || (!memchr(alter, (int)what, sizeof alter) && !(c->prog && memchr(prog, (int)what, sizeof prog)))) return vu_fail(err, errlen, VU_E_PERM, "this key may not change or approve programs on this server: they belong to the computer where the file is");
-        need = 1;
-    }
-    return need && !c->may ? vu_fail(err, errlen, VU_E_PERM, "this key may only read on this server") : VU_OK;
+    if (kind == 10 && !memchr(whm_look, (int)what, sizeof whm_look) && (what > 255 || (!memchr(alter, (int)what, sizeof alter) && !(c->prog && memchr(prog, (int)what, sizeof prog)))))
+        return vu_fail(err, errlen, VU_E_PERM, "this key may not change or approve programs on this server: they belong to the computer where the file is");
+    return wap_changes(kind, change, what, r) && !c->may ? vu_fail(err, errlen, VU_E_PERM, "this key may only read on this server") : VU_OK;
 }
 
 static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known);

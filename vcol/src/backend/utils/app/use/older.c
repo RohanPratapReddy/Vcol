@@ -340,7 +340,7 @@ static int wu_older(WuAsk *q, WJBuf *out) {
     else if (wu_is(q, "inside_undo")) { char *part = NULL; rc = vrc_undo(path, &part, WU_ERR(q)); free(part); }
     else if (now && wu_is(q, "tables")) { VvdChain c; if (!(rc = vvd_chain_open((const char *const *)&path, 1, NULL, &c, WU_ERR(q)))) { vvr_tables_json(vvd_top(&c), out); vvd_chain_free(&c); } }
     else if ((read || change) && !set && !wu_in(mine, q->what)) {
-        WJBuf w = {NULL, 0, 0}; if (!(rc = wu_words(q, &w, " now ", " path to_path "))) { wu_q(&w, "path", path); vu_s(&w, "}"); if (!(rc = vcol_port_versions((const char *)w.p, w.n, out, WU_ERR(q)))) wu_mute(q->a, out); }
+        WJBuf w = {NULL, 0, 0}; if (!(rc = wu_words(q, &w, " now ", " path to_path "))) { wu_q(&w, "path", path); vu_s(&w, "}"); if (!(rc = vcol_port_versions((const char *)w.p, w.n, out, WU_ERR(q)))) wu_mute(q, out); }
         free(w.p);
     }
     else if (!now && (rc = vvr_open(path, &v, WU_ERR(q)))) {}

@@ -6,10 +6,33 @@
 static pthread_mutex_t wdr_mu = PTHREAD_MUTEX_INITIALIZER;
 static void wap_sweep(const char *dir, int deep);
 static int wdr_id(const char *rel) { return rel && strspn(rel, "0123456789abcdef") == 32 && rel[32] == '/' && rel[33]; }
+/* Drives of this computer (utils/pc, use/pc.c), folders PC_FIRST to PC_LAST: only in the program with a window, which alone sets `desk` (vdk_open), and there, when there is a file of users, only while somebody is
+ * signed in who may manage them (wap_ask). On macOS not before somebody has tried it on a Mac */
+static int wap_pc_ok(const struct Wap *a) {
+#ifdef __APPLE__
+    (void)a; return 0;
+#else
+    return a->desk && !a->host_side && __atomic_load_n(&a->pc_who, __ATOMIC_ACQUIRE);
+#endif
+}
+static int wap_is_pc(uint64_t folder) { return folder >= PC_FIRST && folder <= PC_LAST; }
+/* something is to be written there: only after the person has switched this window to Change, and never into Vcol's own folders. path: NULL, or the whole name */
+static int wap_pc_change(const struct Wap *a, uint64_t folder, const char *path, char *err, size_t errlen) {
+    if (!wap_is_pc(folder)) return VU_OK;
+    if (!__atomic_load_n(&a->pc_change, __ATOMIC_ACQUIRE)) return vu_fail(err, errlen, VU_E_PERM, "This window only looks at the files of this computer. Switch to Change under This computer first.");
+    return path && pc_ours(path) ? vu_fail(err, errlen, VU_E_PERM, "this is a folder of Vcol itself, with settings or keys: nothing is changed in it from here") : VU_OK;
+}
 /* the folder behind a number; NULL: there is none, or this name is not one for it */
 static const char *wap_root_of(const struct Wap *a, uint64_t folder, const char *rel) {
+    if (folder >= PC_FIRST && folder <= PC_LAST) return wap_pc_ok(a) ? pc_root_of(folder) : NULL;
     if (folder == WAP_DROP) return wdr_id(rel) ? __atomic_load_n(&a->drop, __ATOMIC_ACQUIRE) : NULL;
     return folder < a->nfolder ? a->folder[folder].root : NULL;
+}
+/* a name below it -> the whole name; no link on the way. kind: 0: only files of Vcol, as vso_path */
+static int wap_below(uint64_t folder, const char *root, const char *rel, int kind, char **out, char *err, size_t errlen) {
+    if (!wap_is_pc(folder)) return vso_path(root, rel, strlen(rel), kind, out, err, errlen);
+    const int rc = pc_path(root, rel, out, NULL, err, errlen); if (rc || kind || vso_kind_ok(*out, strlen(*out))) return rc;
+    free(*out); *out = NULL; return vu_fail(err, errlen, VU_E_PERM, "only files .vcol, .vcolx, .lku and .sig are opened this way");
 }
 static int wdr_in(const char *root, const char *path, const char **rel) { const size_t n = root ? strlen(root) : 0; if (!n || strncmp(path, root, n) || (path[n] != '/' && path[n] != '\\')) return 0; *rel = path + n + 1; return 1; }
 static void wdr_old(const char *top) {                                /* folders of services that are gone: nobody holds their lock */

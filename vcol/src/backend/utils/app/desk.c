@@ -46,6 +46,7 @@ int vdk_page(VdkDesk *d, void (*say)(void *ctx, const uint8_t *p, uint64_t n), v
     vdk_page_end(d);
     VdkPage *g = (VdkPage *)edit_xcalloc(sizeof *g); WapConn *c = g->c = (WapConn *)edit_xcalloc(sizeof *c); Wap *a = &d->a;
     g->d = d; g->last = &g->first; pthread_cond_init(&g->some, NULL);
+    __atomic_store_n(&a->pc_change, 0, __ATOMIC_RELEASE); __atomic_store_n(&a->pc_who, 0, __ATOMIC_RELEASE);      /* a window begins with Look */
     c->a = a; c->fd = VSO_NOFD; c->say = say; c->say_ctx = ctx; pthread_mutex_init(&c->lm, NULL);
     pthread_mutex_lock(&a->mu); while (a->on[c->slot]) c->slot++; a->on[c->slot] = 1; a->n++; pthread_mutex_unlock(&a->mu);      /* the one before it has gone: there is room */
     pthread_mutex_lock(&d->mu);

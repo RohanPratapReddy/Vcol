@@ -69,7 +69,7 @@ static int wu_arc(WuAsk *q, WJBuf *out) {
             if (wu_is(q, "unpack")) wu_q(&w, "to", other);
             vu_s(&w, "}"); q->bytes = wu_is(q, "read");
             rc = vcol_port_archive((const char *)w.p, w.n, data, n, out, WU_ERR(q)); if (rc) q->bytes = 0;
-            if (!rc && put) wu_mute(q->a, out);
+            if (!rc && put) wu_mute(q, out);
             if (!rc && wu_is(q, "clean")) {                           /* it takes the groups apart; the room comes back with this */
                 Vdb *d = NULL; VdbOpt v; memset(&v, 0, sizeof v); if (!(rc = vdb_open(path, &v, &d, WU_ERR(q)))) { rc = vdb_vacuum(d, NULL, WU_ERR(q)); vdb_close(d, e, sizeof e); }
             }

@@ -875,6 +875,42 @@ def told(d):                             # what is said about the files of a fil
     s.end()
 
 
+def drives(d):                           # in a browser: the folders of the service, never the drives of the computer
+    s = Service(d)
+    p = Page(s)
+    os.makedirs(os.path.join(d, "in"))
+    for n, b in (("a.txt", b"five5"), (".hidden", b"h"), ("in/b.txt", b"123")):
+        open(os.path.join(d, n), "wb").write(b)
+    os.symlink("/etc", os.path.join(d, "out"))
+    q = Use(p, "pc", "")
+    o = q("drives")
+    assert o["whole"] is False and [x["no"] for x in o["places"]] == [0] and o["places"][0]["kind"] == "folder" and "list" in o["can"], o
+    l = q("list", hidden=True)["entries"]
+    assert [x["name"] for x in l][:2] == ["in", "a.txt"] and not {".hidden", "out"} & {x["name"] for x in l}, l
+    assert Use(p, "pc", "a.txt")("info")["size"] == 5 and Use(p, "pc", "in")("size")["bytes"] == 3
+    for f in 901, 910, 950, 999:
+        for of, ask in ("pc", {"do": "list"}), ("pc", {"do": "info"}), ("pc", {"do": "size"}), ("file", {"do": "facts"}), ("file", {"do": "below"}):
+            try:
+                r = Use(p, of, "etc" if of == "file" else "", folder=f)(ask["do"])
+            except Exception as e:
+                assert "123" not in str(e)
+            else:
+                raise AssertionError((f, of, ask, r))
+    for ask in {}, {"change": True}:
+        try:
+            q("may", **ask)
+        except Exception as e:
+            assert "window" in str(e), e
+        else:
+            raise AssertionError("may")
+    for path in "..", "out", "out/passwd", ".hidden", "/etc":
+        try:
+            r = Use(p, "pc", path)("list")
+        except Exception:
+            continue
+        raise AssertionError((path, r))
+
+
 def tenants(d):                          # descriptions for people of a tenant: their folder is "/" for them
     data, files, master, _ = with_users(d, ("boss", "all, grant, users"), ("ada", "all"), ("bea", "all"), ("adm", "all"))
     s = Service(files, more=("--master-file", master), data=data)
@@ -1415,7 +1451,7 @@ def inside_of(at):
     return at("")
 
 
-TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows, doubts, pages_of, beside, users, places, told, tenants, tools, terminal, drop, cells)}
+TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows, doubts, pages_of, beside, users, places, told, tenants, drives, tools, terminal, drop, cells)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

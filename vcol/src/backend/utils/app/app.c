@@ -66,7 +66,7 @@ typedef struct Wap {
     const WapServe *o; pthread_mutex_t mu; pthread_cond_t gone; uint32_t n, pages; uint64_t alone; char on[WAP_CONNS]; int closing;      /* alone: since when nobody is there */
     char code[33], secret[65], host[32], origin[48]; uint64_t code_until; WapFolder *folder; uint32_t nfolder;
     pthread_mutex_t wm; WapWork *work; uint64_t works; WapFile *left; char again[65], *door;      /* wm: the list of work; left: files whose page has gone, with mu; again: who shows this gets a new code; door: the file in which it stands, while somebody may need it */
-    int host_side, desk; char *drop; int drop_lock; char *hide; uint8_t run[16]; pthread_mutex_t em; struct WapEnd *ends; struct WapConn *conn; WapWaits *waits;      /* host.c; em: ends, conn and waits */
+    int host_side, desk, pc_who, pc_change; char *drop; int drop_lock; char *hide; uint8_t run[16]; pthread_mutex_t em; struct WapEnd *ends; struct WapConn *conn; WapWaits *waits;      /* host.c; em: ends, conn and waits. pc_who: who is there may see the drives, pc_change: and has switched to Change (drop.c) */
     pthread_mutex_t sm; struct WapServer *server; uint32_t nserver, server_next;      /* far.c: the servers of this person; sm: all of them */
     pthread_mutex_t mm; pthread_cond_t mcond; struct WapMount *mount;      /* use/disk.c: file systems that are folders of this computer as long as this service runs */
     struct { char state[65], *code, *iss; int no; } away[WAP_CONNS];      /* by slot: what the page of a provider has brought back. no: it said no */
@@ -206,13 +206,14 @@ static void wap_do(WapLane *l, const WapJob *j, WJBuf *o) {
 static int wap_inside(const struct Wap *a, const char *path, const char **rel) {
     int at = -1; size_t most = 0; if (wdr_in(__atomic_load_n(&a->drop, __ATOMIC_ACQUIRE), path, rel)) return WAP_DROP;
     for (uint32_t k = 0; k < a->nfolder; k++) { const char *root = a->folder[k].root; const size_t n = strlen(root); if (n >= most && !strncmp(path, root, n) && (path[n] == '/' || path[n] == '\\')) { at = (int)k; most = n; *rel = path + n + 1; } }
+    if (at < 0 && wap_pc_ok(a)) { const uint32_t no = pc_place_of(path, rel); if (no) return (int)no; }
     return at;
 }
 static int wap_reach(void *ctx, const char *path, char *err, size_t errlen) {      /* Vdb.reach: only files that the page could open, too */
     const struct Wap *a = (const struct Wap *)ctx; const char *rel = ""; const int k = wap_inside(a, path, &rel); char *t, *full; int rc;
     if (k < 0) return vu_fail(err, errlen, VU_E_PERM, "a node of this cluster is in none of the folders that vcol app was started with");
     t = vu_dup(rel, strlen(rel)); for (char *p = t; *p; p++) if (*p == '\\') *p = '/';
-    { const char *root = wap_root_of(a, (uint64_t)k, t); rc = root ? vso_path(root, t, strlen(t), 0, &full, err, errlen) : vu_fail(err, errlen, VU_E_PERM, "a broken name"); if (!rc) free(full); } free(t);
+    { const char *root = wap_root_of(a, (uint64_t)k, t); rc = root ? wap_below((uint64_t)k, root, t, 0, &full, err, errlen) : vu_fail(err, errlen, VU_E_PERM, "a broken name"); if (!rc) free(full); } free(t);
     return rc;
 }
 /* the same for who has signed in. The rights of a file count for its whole cluster (cl_link), so each node has to give this user all that this file does: else a cluster would open what is closed */
@@ -444,7 +445,7 @@ static int wap_place(const WapConn *c, PbIn r, int folder, uint32_t *no, char **
     if (!*rel) *rel = vu_dup("", 0);
     const char *root = c->l ? c->root : wap_root_of(c->a, at, *rel); if (bad || r.bad || (c->l && at) || !root) return vu_fail(err, errlen, VU_E_ARG, "a broken question");
     *no = (uint32_t)at;
-    return vso_path(root, *rel, strlen(*rel), folder, out, err, errlen);
+    return wap_below(c->l ? 0 : at, root, *rel, folder, out, err, errlen);
 }
 static int wap_viewable(const char *name);
 static int wap_shown(const char *name, size_t m, int all) {            /* the files that pages may see. all: also those that exports make; 2: every file that a view opens (view.c) */
@@ -484,6 +485,7 @@ static int wap_begin(WapConn *c, WJBuf *o, uint64_t id, PbIn r, char *err, size_
     int rc = wap_place(c, r, 0, &no, &path, &rel, err, errlen);
     while (pb_next(&r)) if (r.f == 3) create = r.v != 0; else if (r.f == 4 && c->l) as = r.v; else if (r.f == 5) protect = r.v != 0;
     while (k < WAP_FILES && c->file[k]) k++;
+    if (!rc && create && !c->l) rc = wap_pc_change(c->a, no, path, err, errlen);
     if (!rc && own && !rg_text_on(own, path, 0, &whole)) rc = vu_fail(err, errlen, VU_E_PERM, "this user has no rights there");      /* before it is looked whether it is there */
     if (!rc && own && create && !(whole & RG_CREATE)) rc = vu_fail(err, errlen, VU_E_PERM, "this user has no right to create");
     if (!rc && protect && (!create || !u)) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "only a new file is made protected here, and only with a file of users");
@@ -761,6 +763,7 @@ static int wap_autosave(WapConn *c, WapFile *f, PbIn r, WJBuf *out, char *err, s
         const char *what = lp_text(&p, "do");
         if (p.rc) rc = p.rc;
         else if (c->a->o->users && !c->now.manage && (!what || strcmp(what, "show"))) rc = vu_fail(err, errlen, VU_E_PERM, "these times count for everybody who has the file open: only who may manage the users changes them");
+        else if (what && strcmp(what, "show") && (rc = wap_pc_change(c->a, f->line ? 0 : f->folder, f->path, err, errlen))) {}
         else { size_t n = strlen(s); while (n && s[n - 1] != '}') n--; wjb_put(&q, s, n ? n - 1 : 0); vu_s(&q, p.d.node[p.x].n ? ",\"path\":" : "\"path\":"); wj_quote((const uint8_t *)f->path, strlen(f->path), 0, &q); vu_s(&q, "}"); rc = vcol_autosave((const char *)q.p, q.n, out, err, errlen);
             uint64_t at = 0; while (!rc && at + 8 < out->n && memcmp(out->p + at, ",\"path\":", 8)) at++;      /* where the file lies here is no business of the page */
             if (!rc && at + 8 < out->n) { out->n = at; vu_s(out, "}"); } }
@@ -777,6 +780,7 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
     PbIn r = pb_in(q->p, q->n);
     while (pb_next(&r)) { if (r.f == 1 && r.w == 0) id = r.v; else if (r.f == 30 && r.w == 0) quiet = r.v != 0; else if (r.w == 2 && r.f > 1) { kind = r.f; p = r.s; n = r.v; } }
     if (r.bad || !id || (!*known && kind != 2)) return -1;
+    if (c->a->desk) __atomic_store_n(&c->a->pc_who, !c->a->o->users || (c->user && !c->must && c->now.manage), __ATOMIC_RELEASE);
     if (!*known) { *known = wap_hello(c, o, id, pb_in(p, n)); return *known ? 0 : -1; }
     if (!quiet) c->asked = sys_mono_ms();                             /* the page did not ask by itself: somebody is there */
     if (kind >= 12 && kind <= 14) { rc = wap_sign(c, o, id, (int)kind, pb_in(p, n), err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }
@@ -792,6 +796,7 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
     if (kind != 3 && kind != 4 && kind != 25 && kind != 26 && kind != 28) { while (pb_next(&in)) { if (in.f == 1) no = in.v; if (in.f == 2) one = in.v; if ((kind == 6 && in.f == 4) || (kind == 10 && in.f == 5)) change = in.v; } if (kind == 29) change = one == 2 || one == 3; if (kind == 31) change = one != 5; if (kind == 32) change = 0; if (in.bad) rc = vu_fail(err, sizeof err, VU_E_ARG, "a broken question"); }
     WapFile *f = kind == 9 || kind == 24 || (kind > 24 && kind != 29 && kind != 31 && kind != 32) ? NULL : wap_of(c, no);
     if (!rc && c->l) rc = wap_host_may(c, kind, change != 0, one, pb_in(p, n), err, sizeof err);
+    if (!rc && !c->l && f && !f->line && wap_is_pc(f->folder) && wap_changes(kind, change != 0, one, pb_in(p, n))) rc = wap_pc_change(c->a, f->folder, f->path, err, sizeof err);
     if (!rc && !c->l && wap_far(c, q, id, kind, pb_in(p, n), f, change != 0, &rc, o, err, sizeof err)) {}
     else if (rc) {}
     else if (kind == 3) rc = wap_list(c, o, id, pb_in(p, n), err, sizeof err);

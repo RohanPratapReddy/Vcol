@@ -36,7 +36,8 @@ static int wap_view_file(Wap *a, const char *text, uint64_t folder, const char *
     V9Stat st; uint32_t whole = 0; int rc; *path = NULL;
     if (folder >= WAP_FAR) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "files on servers are not opened this way: get the file first");
     const char *root = rel && *rel ? wap_root_of(a, folder, rel) : NULL; if (!root) return vu_fail(err, errlen, VU_E_ARG, "a broken question");
-    if ((rc = vso_path(root, rel, strlen(rel), 1, path, err, errlen))) return rc;
+    if ((rc = wap_below(folder, root, rel, 1, path, err, errlen))) return rc;
+    if ((make || (need & ~(uint32_t)RG_SELECT)) && (rc = wap_pc_change(a, folder, *path, err, errlen))) { free(*path); *path = NULL; return rc; }
     const int is = !v9_stat(*path, &st);
     if (!wap_viewable(wap_tail(rel)) || strstr(rel, ".take-")) rc = vu_fail(err, errlen, VU_E_PERM, "this file is not shown here");
     else if (is && !V9_ISREG(st.st_mode)) rc = vu_fail(err, errlen, VU_E_ARG, "%s: this is no file", rel);

@@ -49,6 +49,7 @@
 #include "../utils/identity/identity.h"
 #include "../utils/filelog/filelog.h"
 #include "../utils/notes/notes.h"
+#include "../utils/pc/pc.h"
 #include "../utils/autosave/autosave.h"
 #include "../utils/viewing/viewing.h"
 #include "../utils/viewers/hex/hex.h"

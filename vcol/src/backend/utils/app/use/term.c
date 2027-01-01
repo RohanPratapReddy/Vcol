@@ -140,9 +140,9 @@ static int wtm_ask(WapConn *c, WapTerm **all, uint64_t id, PbIn r, char *err, si
         }
     } else if (at >= 0) rc = vu_fail(err, errlen, VU_E_CONFLICT, "there is a terminal with this number");
     else if (room < 0) rc = vu_fail(err, errlen, VU_E_LIMIT, "%d terminals are open already: end one first", WTM_MOST);
-    else if (folder >= c->a->nfolder) rc = vu_fail(err, errlen, folder >= WAP_FAR ? VU_E_UNSUPPORTED : VU_E_NOTFOUND, folder >= WAP_FAR ? "a terminal is only for files of this computer" : "there is no such folder");
-    else if (rel && *rel) rc = vso_path(c->a->folder[folder].root, rel, strlen(rel), 1, &path, err, errlen);
-    else path = vu_dup(c->a->folder[folder].root, strlen(c->a->folder[folder].root));
+    else if (folder >= c->a->nfolder && !(wap_is_pc(folder) && wap_root_of(c->a, folder, ""))) rc = vu_fail(err, errlen, folder >= WAP_FAR ? VU_E_UNSUPPORTED : VU_E_NOTFOUND, folder >= WAP_FAR ? "a terminal is only for files of this computer" : "there is no such folder");
+    else if (ask && (rc = wap_pc_change(c->a, folder, NULL, err, errlen))) {}
+    else rc = wap_below(folder, wap_root_of(c->a, folder, rel ? rel : ""), rel ? rel : "", 1, &path, err, errlen);
     if (!rc && does == WTM_OPEN && !(prog = wtm_program())) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "the program vcol is not known to this service: there is no terminal");
     if (!rc && does == WTM_OPEN) {
         WapTerm *t = (WapTerm *)edit_xcalloc(sizeof *t); t->c = c; t->no = no; t->id = id; t->cols = (uint32_t)cols; t->rows = (uint32_t)rows; pthread_mutex_init(&t->mu, NULL);

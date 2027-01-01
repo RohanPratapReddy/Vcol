@@ -223,6 +223,7 @@ static int flg_check(const char *log, char *err, size_t errlen);      /* utils/f
 #include "utils/socks/client.c"
 #include "utils/socks/pb.c"                          /* results as Protocol Buffers */
 #include "utils/users/oauth.c"                       /* signing in at a provider, for vcol app */
+#include "utils/pc/pc.c"                              /* the drives of this computer, through the system */
 #include "utils/app/app.c"                          /* the local service of the database app (vcol app) */
 #include "utils/viewers/linker.c"                     /* files in a .vcol, opened in other programs. The last ones: the headers of the desktop that it needs have many names */
 #include "utils/viewers/external/libreoffice/libreoffice.c"      /* a LibreOffice of the user, when it was linked */

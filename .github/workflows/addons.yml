@@ -10,6 +10,8 @@ on:
       - "vcol/src/backend/_safe/addons/**"
       - "vcol/src/tests/addon*"
       - "vcol/src/tests/start_lists.py"
+      - "vcol/src/backend/utils/pc/**"
+      - "vcol/src/tests/pc.py"
   workflow_dispatch:
 
 permissions:
@@ -111,3 +113,7 @@ jobs:
         if: always() && runner.os == 'macOS'
         shell: bash
         run: python3 vcol/src/tests/start_lists.py .dmp/build/vcol .dmp/trial
+      - name: the drives of the computer (tests/pc.py)
+        if: always()
+        shell: bash
+        run: python3 vcol/src/tests/pc.py .dmp/build/vcol$([ "$RUNNER_OS" = Windows ] && echo .exe)

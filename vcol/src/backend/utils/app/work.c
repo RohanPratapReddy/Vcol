@@ -639,11 +639,11 @@ static void wap_work(WapLane *l, const WapJob *job) {
             { char *p = vu_join(k->dir, "/"); vso_hide(err, p); free(p); }
         } else if (to) {
             char *aside = NULL; const int whole = *what == 'b' || (wap_flag(&j, top, "all") && ov_get(&j, top, "format") >= 0 && ov_is(&j, ov_get(&j, top, "format"), "vcol"));
-            if (!rel || !*rel || (host ? !vso_part_ok(rel, strlen(rel)) : !stays && folder >= a->nfolder)) rc = vu_fail(err, sizeof err, VU_E_ARG, "under which name?");
+            if (!rel || !*rel || (host ? !vso_part_ok(rel, strlen(rel)) : !stays && folder >= a->nfolder && !(wap_is_pc(folder) && wap_root_of(a, folder, rel)))) rc = vu_fail(err, sizeof err, VU_E_ARG, "under which name?");
             else if (whose && whole && (rc = vdb_whole_file(l->f->path, l->f->who, err, sizeof err))) {}      /* it would be all of the file, byte by byte */
             else if (host && !(aside = wap_aside(l->f->path, err, sizeof err))) rc = VU_E_IO;
             else if (aside && (wap_note_take(l->f->note, aside), 0)) {}
-            else if (!(rc = vso_path(stays ? l->f->root : host ? aside : a->folder[folder].root, rel, strlen(rel), 1, &path, err, sizeof err))) {
+            else if (!(rc = wap_below(stays || host ? 0 : folder, stays ? l->f->root : host ? aside : wap_root_of(a, folder, rel), rel, 1, &path, err, sizeof err)) && !(rc = wap_pc_change(a, stays || host ? 0 : folder, path, err, sizeof err))) {
                 if (stays && l->f->note) wap_note_begin(l->f->note, job->id, 1, 1, l->f->path, path);
                 if (*what == 'e') rc = wap_export(&t, path, rel, &j, top, &out, err, sizeof err);
                 else if (!wap_ends(path, ".vcol")) rc = vu_fail(err, sizeof err, VU_E_ARG, "the name has to end with .vcol");
