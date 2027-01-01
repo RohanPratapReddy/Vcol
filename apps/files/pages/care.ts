@@ -20,7 +20,9 @@ type Work = 'check' | 'clean' | 'alike' | 'join';
       <h2 [style]="'margin: 28px 0 10px'">What can be done</h2>
       <v-rows [of]="does()" [key]="170" />
       <p class="small gap">Check only reads. The other three write, and are a change like any other.</p>
-      <v-note-lost [notes]="u().notes()" [may]="u().changes()" [give]="give" />
+      @if (u().boss()) {
+        <v-note-lost [notes]="u().notes()" [may]="u().changes()" [give]="give" />
+      }
       @if (bad()) {
         <div class="note"><b>Not everything is right.</b><span>{{ bad() }}</span></div>
       }

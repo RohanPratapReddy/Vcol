@@ -30,7 +30,7 @@ interface Hit {
       @if (stop()) {
         <button type="button" class="btn" (click)="stop()!.abort()">Stop</button>
       }
-      @if (asked() && u().changes() && u().notes()?.ready()) {
+      @if (asked() && u().says() && u().notes()?.ready()) {
         <button type="button" class="btn" (click)="keep()">Keep this search ..</button>
       }
       @if (one(); as h) {

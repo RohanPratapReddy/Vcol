@@ -50,6 +50,13 @@ export class ExplorerUse extends Use {
     return n && (n.filtered() || (this.fs()?.people() ?? []).filter((p) => p.kind === 'user').length < 2) ? n : null;
   });
   readonly titles = signal<ReadonlyMap<Place, string>>(new Map());
+  /** What is said about the whole, kept searches and ways to show folders: people of a tenant may only describe files. */
+  readonly says = computed(() => {
+    const me = this.fs()?.people().find((p) => p.id === this.fs()!.facts()?.user.id);
+    return this.changes() && !me?.tenant;
+  });
+  /** The administrator of a file system is always the first user. */
+  readonly boss = computed(() => this.fs()?.facts()?.user.id === 1);
   readonly wantedSearch = signal<NoteText | null>(null);
   readonly known = signal<readonly { readonly place: Place; readonly size: number; readonly mtime: number }[]>([]);
   readonly mounts = signal<readonly Mounted[]>([]);
@@ -270,8 +277,8 @@ export class ExplorerUse extends Use {
     this.page('search', 'Search', SearchFs);
   }
   private keptMenu(s: Note): readonly MenuItem[] {
-    const w = this.change();
-    const why = 'Switch to "Change" at the top right first';
+    const w = this.says();
+    const why = this.change() ? 'People of a tenant describe only files' : 'Switch to "Change" at the top right first';
     return [
       { label: 'Search again', icon: 'search', run: () => this.searchAgain(s.text) },
       { label: 'Rename ..', icon: 'input', run: w ? () => this.notes()!.rename(s) : null, why },
@@ -405,7 +412,7 @@ export class ExplorerUse extends Use {
       { label: 'Move to ..', icon: 'folderin', run: w ? () => this.move(items) : null, why },
       { label: 'Second name for it ..', icon: 'copy', run: w && file ? () => this.secondName(file) : null, why },
       { label: 'Link to it ..', icon: 'link', run: w && one ? () => this.linkTo(one) : null, why },
-      ...(one && this.notes()?.ready() ? [{ label: 'Description ..', icon: 'label' as const, run: w ? () => this.describe(one) : null, why }] : []),
+      ...(one && this.notes()?.ready() ? [{ label: 'Description ..', icon: 'label' as const, run: w && may(one, 'write-meta') ? () => this.describe(one) : null, why: w ? `${this.fs()!.user()} may not change what is noted about it` : why }] : []),
       { label: 'Rights ..', icon: 'lock', line: true, run: one ? () => this.rights(one.path) : null },
       { label: 'Why may somebody ..?', icon: 'people', run: one ? () => this.why(one.path) : null },
       { label: 'Older states', icon: 'clock', run: file ? () => this.olderOf(file.path) : null, why: 'Only files have them' },

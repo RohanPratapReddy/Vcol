@@ -125,7 +125,7 @@ export class Files {
   /** It is shown in another way than the one that was kept for it. */
   protected readonly other = computed(() => {
     const was = this.u().viewOf(this.u().folder())?.text;
-    return this.u().changes() && !!this.u().notes()?.ready() && !sameText(this.shown(), { ...(was?.['as'] === 'pictures' ? { as: 'pictures' } : {}), ...(this.order() ? { sort: this.order()! } : {}) });
+    return this.u().says() && !!this.u().notes()?.ready() && !sameText(this.shown(), { ...(was?.['as'] === 'pictures' ? { as: 'pictures' } : {}), ...(this.order() ? { sort: this.order()! } : {}) });
   });
   protected always(): void {
     const folder = this.u().folder();
@@ -192,7 +192,7 @@ export class Files {
   template: `
     @if (u().fs()?.facts(); as f) {
       <section class="part"><h3>This file system</h3><v-kv [of]="[['Files and folders', count(f.files + f.folders)], ['In use', size(f.bytes)], ['On the disk', size(f.size)], ['Rights', modes[f.mode]]]" /></section>
-      <v-note-part [notes]="u().notes()" kind="files" key="files" [called]="u().fs()!.name" [words]="false" [first]="true" [may]="u().changes()" [why]="why" />
+      <v-note-part [notes]="u().notes()" kind="files" key="files" [called]="u().fs()!.name" [words]="false" [first]="true" [may]="u().says()" [why]="why" />
       <section class="part"><h3>You</h3><v-kv [of]="[['User', f.user.name], ['Groups', groups()]]" /><button type="button" class="link" (click)="u().somebodyElse()">Another user ..</button></section>
       <section class="part"><h3>Older states</h3><v-kv [of]="[['Kept of each file', '' + f.most], ['Take up', size(f.older)]]" /></section>
       <section class="part"><button type="button" class="btn main" (click)="u().connect()">Use as a folder ..</button><p class="small gap">Then every program can open these files.</p></section>
@@ -213,7 +213,7 @@ export class SelfSide {
   imports: [NotePart, Kv, Icon],
   template: `
     <section class="part"><h3>{{ item().name }}</h3><v-kv [of]="facts()" /></section>
-    <v-note-part [notes]="u().notes()" kind="path" [key]="'' + item().id" [called]="item().name" [more]="{ path: item().path }" [may]="u().changes()" [why]="why" (word)="u().searchAgain({ for: $event })" />
+    <v-note-part [notes]="u().notes()" kind="path" [key]="'' + item().id" [called]="item().name" [more]="{ path: item().path }" [may]="u().changes() && may('write-meta')" [why]="u().changes() ? 'There is none, and you may not add one.' : why" (word)="u().searchAgain({ for: $event })" />
     <section class="part"><h3>You may</h3>
       @for (s of can(); track s[0]) {
         <div class="line" [style]="'margin: 0; min-height: 26px'"><v-icon [name]="s[1] ? 'tick' : 'cross'" [class]="s[1] ? 'grn' : ''" /><span>{{ s[0] }}</span></div>
