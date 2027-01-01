@@ -144,7 +144,7 @@ export class HexSide {
     return /^(u8|i8|u?leb128)$/.test(t) ? t : t + order;
   });
   protected readonly byte = computed(() => hex(parseInt(this.bits().join('') || '0', 2)));
-  protected readonly bits = computed(() => [...(this.m().seen()?.bits ?? '').replace(/\D/g, '')].slice(0, 8));
+  protected readonly bits = computed(() => [...(this.m().seen()?.bits ?? '').replace(/^0b|\D/g, '')].slice(0, 8));
   protected readonly signs = computed(() =>
     (this.m().seen()?.characters ?? []).filter((c) => /^(ascii|utf-8|utf-16(le|be)?)$/i.test(c.as)).map((c) => [c.as.toUpperCase(), c.text === null ? 'no character' : `${c.text}${c.code ? `  ${c.code}` : ''}`] as const),
   );
