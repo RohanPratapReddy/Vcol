@@ -424,6 +424,13 @@ static void crowd_new(const char *name, int is_plain) {
     if (is_plain) { Rows r; rows_new(&r, CROWD, 0, 1, 0, 20); W5Write w; w5_write_defaults(&w); OK(w5_write(crowd_f, r.c, 3, &w, err, sizeof err)); rows_free(&r); }
     else { Vdb *d = enter(crowd_f); char q[300]; snprintf(q, sizeof q, "CREATE TABLE t (id bigint, n bigint, t text); INSERT INTO t SELECT g, 0, 'a' || g FROM generate_series(0, %d) g", CROWD - 1); OK(run(d, q)); OK(vdb_close(d, err, sizeof err)); }
 }
+/* somebody who only reads meanwhile: what was seen once never goes back, also not when the flush of that commit fails */
+static void *crowd_look(void *back) {
+    int64_t seen[CROWD] = {0}; char e[500] = "", q[200]; VdbOpt o; memset(&o, 0, sizeof o); o.wait_ms = 60000; Vdb *d = NULL; spared = 1;
+    if (vdb_open(crowd_f, &o, &d, e, sizeof e) || vdb_use(d, "main", e, sizeof e)) { printf("FAIL open to look: %s\n", e); __atomic_add_fetch(&bad, 1, __ATOMIC_RELAXED); return NULL; }
+    for (uint32_t k = 0; !__atomic_load_n(&crowd_end, __ATOMIC_RELAXED); k = (k + 1) % CROWD) { snprintf(q, sizeof q, "SELECT n FROM t WHERE id = %u", k); const int64_t v = one(d, q); if (v < seen[k]) ++*(int *)back; else seen[k] = v; }
+    vdb_close(d, e, sizeof e); return NULL;
+}
 static void crowd_threads(int n) { pthread_t t[CROWD]; for (int k = 0; k < n; k++) pthread_create(&t[k], NULL, crowd_one, (void *)(intptr_t)k); const double end = now() + secs; while (now() < end) usleep(20000); __atomic_store_n(&crowd_end, 1, __ATOMIC_RELAXED); for (int k = 0; k < n; k++) pthread_join(t[k], NULL); }
 static void crowd_right(const char *what, int exact) {
     int64_t v[CROWD] = {0}, sum = 0; int wrong = 0; IS(!crowd_state(crowd_f, v), "%s: %s", what, err);
@@ -452,7 +459,8 @@ static void crowdkill(void) {
 /* a disk that cannot flush now and then: who was told of an error has nothing in a database, and who was told of none has all of it */
 static void crowdfaults(void) {
     crowd_faults = 1;
-    for (int kind = 0; kind < 2; kind++) { crowd_new(kind ? "fp.vcol" : "fd.vcol", kind); faulty = 13; crowd_threads(CROWD); faulty = 0; crowd_right(kind ? "plain" : "database", !kind); }
+    for (int kind = 0; kind < 2; kind++) { crowd_new(kind ? "fp.vcol" : "fd.vcol", kind); faulty = 13; int back = 0; pthread_t look; if (!kind) pthread_create(&look, NULL, crowd_look, &back);
+        crowd_threads(CROWD); if (!kind) pthread_join(look, NULL); faulty = 0; IS(!back, "%d times a reader saw a commit that was taken back", back); crowd_right(kind ? "plain" : "database", !kind); }
     crowd_faults = 0;
 }
 /* A flush of a file that is new or has another name keeps its name as well, and all names before: so do ext4, XFS and Btrfs, though POSIX does not ask for it (path.lock is made

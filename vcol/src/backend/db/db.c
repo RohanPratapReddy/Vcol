@@ -181,6 +181,25 @@ static void vr_note_done(const char *file) {                         /* the comm
 #endif
 }
 static int vr_ends(const uint8_t t[72], uint64_t end) { return !memcmp(t, "VCLT", 4) && !memcmp(t + 64, "TRLCVCLV", 8) && box_g16(t + 4) == 5 && box_crc(t, 60) == box_g32(t + 60) && box_g64(t + 8) == end; }
+/* A commit counts when its last flush is done. From before its last record is written until then the writer holds, in its handle of the file itself, the byte whose number is the new end (behind all data).
+ * Who finds it held takes the state before, without waiting: if the flush fails, the file is cut back, and nobody may have seen or mapped what goes. A writer that dies lets go by itself: all that its
+ * last record names was flushed before that one was written. how: 1 begins, -1 done. Systems without such locks go on as before */
+static void vr_sure(int fd, uint64_t end, int how) { if (end < LINE_AT - 1) line_lock(fd, LINE_AT + end, 1, how); }
+static int vr_unsure(int fd, uint64_t end) {
+#if defined(_WIN32)
+    if (end >= LINE_AT - 1) return 0;
+    if (line_lock(fd, LINE_AT + end, 1, 0)) return lock_would();
+    line_lock(fd, LINE_AT + end, 1, -1);
+    return 0;
+#elif defined(F_OFD_SETLK)
+    struct flock f; memset(&f, 0, sizeof f);
+    f.l_type = F_RDLCK; f.l_whence = SEEK_SET; f.l_start = (off_t)(LINE_AT + end); f.l_len = 1;
+    return end < LINE_AT - 1 && !fcntl(fd, F_OFD_GETLK, &f) && f.l_type != F_UNLCK;
+#else
+    (void)fd; (void)end;
+    return 0;
+#endif
+}
 /* the end of the last finished state: that of the file, or where an unfinished commit began. 0: not a database file.
  * A writer does not wait for readers, so the size, the last bytes and the note can be of different moments: then all of it is read again. Only files with a note come that far */
 static uint64_t vr_end(int fd, const char *file) {
@@ -189,9 +208,14 @@ static uint64_t vr_end(int fd, const char *file) {
         uint64_t size, gen; uint8_t t[72];
         if (v9_fstat(fd, &st)) return 0;
         uint64_t n = w5_seal_start_fd(fd, (uint64_t)st.st_size);
-        if (n >= 72 && v9_pread(fd, t, 72, n - 72) == 72 && vr_ends(t, n)) return n;
+        const int whole = n >= 72 && v9_pread(fd, t, 72, n - 72) == 72 && vr_ends(t, n);
+        if (whole && !vr_unsure(fd, n)) {
+            V9Stat now;                                              /* let go because it was taken back? Then the file is shorter now */
+            if (!v9_fstat(fd, &now) && now.st_size >= st.st_size) return n;
+            continue;
+        }
         int note = vr_note_get(file, &size, &gen);
-        if (!note) {                                                 /* none any more, perhaps: the change ended between the two looks, and its lock file is gone */
+        if (!note && !whole) {                                       /* none any more, perhaps: the change ended between the two looks, and its lock file is gone */
             V9Stat now;
             if (v9_fstat(fd, &now) || now.st_size == st.st_size) return 0;
             continue;
@@ -537,6 +561,8 @@ static int vwl_replay(const char *file, VReg *r, uint64_t most, char *err, size_
             c.s.off = at + VWL_REC + VWL_SEG; c.s.len = n - VWL_SEG; c.s.reserved = 1;
             vw_add(&w, &c);
         } else {
+            V9Stat now;                                              /* not flushed yet, or taken back since it was read (vr_sure) */
+            if (!most && (vr_unsure(r->walfd, at + VWL_REC + n + pad) || v9_fstat(r->walfd, &now) || (uint64_t)now.st_size < at + VWL_REC + n)) { free(p); break; }
             rc = vwl_apply(r, w.n > from ? w.a + from : NULL, w.n - from, p, n, err, errlen);
             c.at = w.tabs.n; c.n = n; c.end = at + VWL_REC + n + pad; c.crc = crc;
             wjb_put(&w.tabs, p, n); vw_add(&w, &c); from = w.n;
@@ -925,7 +951,8 @@ static int vr_write(VReg *r, int fd, uint64_t *pos, uint64_t prev, char *err, si
         if (v9_heed.f && v9_heed.file && !vr_tail) { const V9Commit m = {gen, r->salt, 0, 0, r->ino, tc, v9_heed.again}; v9_heed.f(v9_heed.ctx, v9_heed.file, &m); }
         if (vr_team && !vr_tail) vr_team(gen, r->ino, tc);
         /* everything the trailer names is on the disk before the trailer is */
-        if (vr_tail ? (gap && wall(fd, pad, gap, *pos)) || wall(fd, pad, VT_TAIL, end) || wall(fd, t, 72, end - 72) : (gap && wall(fd, pad, gap, *pos)) || v9_fsync(fd) || wall(fd, t, 72, end - 72) || v9_fsync(fd)) goto io;
+        if (vr_tail ? (gap && wall(fd, pad, gap, *pos)) || wall(fd, pad, VT_TAIL, end) || wall(fd, t, 72, end - 72) : (gap && wall(fd, pad, gap, *pos)) || v9_fsync(fd) || (vr_sure(fd, end, 1), wall(fd, t, 72, end - 72)) || v9_fsync(fd)) goto io;      /* after an error it stays held until the file is cut and closed */
+        if (!vr_tail) vr_sure(fd, end, -1);
         *pos = end; r->end = end; r->gen = gen; r->ver = 2;
     }
     for (uint32_t k = 0; k < r->npg; k++) r->pg[k].dirty = 0;
@@ -1499,7 +1526,10 @@ static int vt_publish_as(VTx *x, int close_wal, char *err, size_t errlen) {
         uint32_t c = vwl_crc(r->salt, x->wal_crc, h, p.p, p.n, NULL, 0);
         memcpy(h + 4, &c, 4);
         if (v9_heed.f) { const V9Commit m = {r->gen, r->salt, r->wal_txn, x->wal_pos, r->ino, c, 0}; v9_heed.f(v9_heed.ctx, x->file, &m); }
+        const uint64_t to = x->wal_pos + VWL_REC + p.n; const int ask = !x->normal && !x->later;
+        if (ask) vr_sure(r->walfd, to, 1);
         if (wall(r->walfd, h, VWL_REC, x->wal_pos) || wall(r->walfd, p.p, p.n, x->wal_pos + VWL_REC) || (!x->normal && !x->later && vf_sync(r->walfd))) rc = VU_SYS(x->file);
+        if (ask && !rc) vr_sure(r->walfd, to, -1);
         x->wal_pos += VWL_REC + p.n;
         if (!rc && !x->normal && x->later) x->flush = x->wal_pos;
         free(p.p);
