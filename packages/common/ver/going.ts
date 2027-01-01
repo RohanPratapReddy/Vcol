@@ -1,5 +1,5 @@
 import { Component, input } from '@angular/core';
-import { size } from '../data';
+import { percent } from '../data';
 import { Meter } from '../ui/parts';
 import type { VersionsPlace } from './place';
 
@@ -10,7 +10,7 @@ import type { VersionsPlace } from './place';
   template: `
     @if (f().going(); as g) {
       <div class="gap" role="status">
-        <div class="line"><span>{{ g.total ? size(g.done) + ' of ' + size(g.total) : 'Working ..' }}</span><button type="button" class="btn end" (click)="g.stop()">Stop</button></div>
+        <div class="line"><span>{{ g.total ? percent(round((100 * g.done) / g.total), 100) : 'Working ..' }}</span><button type="button" class="btn end" (click)="g.stop()">Stop</button></div>
         <v-meter [name]="g.word" [part]="g.done" [all]="g.total || 1" />
       </div>
     } @else if (f().wrong()) {
@@ -20,5 +20,6 @@ import type { VersionsPlace } from './place';
 })
 export class Going {
   readonly f = input.required<VersionsPlace>();
-  protected readonly size = size;
+  protected readonly percent = percent;
+  protected readonly round = Math.round;
 }

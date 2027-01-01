@@ -103,7 +103,9 @@ export class Drives {
     const folders = (): Told['places'] => this.line.folders().map((name, no) => ({ no, name, kind: 'folder' }));
     this.whole.set(!!t?.whole);
     this.can.set(new Set(t ? (t.can ?? ['drives', 'list']) : []));
-    this.spots.set((t?.places ?? folders()).map(({ label, ...p }): Spot => ({ kind: 'folder', as: '', system: '', size: 0, free: 0, read_only: false, state: 'here', ...p, name: label ? `${p.name} ${label}` : p.name })));
+    // the folders that the person added stand before the drives, in every app
+    const there = new Set(t?.places.map((p) => p.no));
+    this.spots.set([...folders().filter((p) => !there.has(p.no)), ...(t?.places ?? [])].map(({ label, ...p }): Spot => ({ kind: 'folder', as: '', system: '', size: 0, free: 0, read_only: false, state: 'here', ...p, name: label ? `${p.name} ${label}` : p.name })));
     this.looked.set(true);
     if (this.knows('may')) this.change.set((await this.line.ask<{ change: boolean }>({ folder: 0, path: '' }, { do: 'may' })).change);
     if (wrong) throw wrong; // the folders are there all the same

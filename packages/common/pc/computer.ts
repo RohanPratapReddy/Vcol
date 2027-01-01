@@ -107,7 +107,9 @@ export class Computer extends Drives {
     if (b.folder !== null) this.show(use, { folder: b.folder, path: '' });
   }
   group(use: Use, link: Link): LeftGroup {
-    const rows = this.spots().map((s): LeftRow => ({
+    // the hub lists the folders of the person under Places
+    const hub = !!this.shell.joined() && use === this.shell.uses()[0];
+    const rows = this.spots().filter((s) => !hub || s.kind !== 'folder').map((s): LeftRow => ({
       key: `${PAGE}:${s.no}`, icon: spotIcon(s), name: s.name, right: roomOf(s), look: s.state === 'here' ? undefined : 'mut',
       run: () => this.visit(use, s),
     }));
