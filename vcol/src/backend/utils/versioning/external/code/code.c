@@ -98,11 +98,40 @@ static const char *lgx_stored(Lgx *l, const LgxSource *s) {
     if (m >= 0) free(n);
     if (one && !v9_stat(one, &st) && V9_ISDIR(st.st_mode)) { free(e); return lgx_own(l, one); } free(one); return lgx_own(l, e);
 }
+#ifdef __APPLE__
+/* the Xcode that xcode-select (only root sets it) points to, whatever the name of its folder: /Applications/Xcode_16.4.app, Xcode-beta.app. xcrun, cc and the linker load their parts from it. The folder of the program itself: free(). NULL: none, or the
+ * small package in /Library/Developer, which the launcher lets them read anyway */
+static char *lgx_xcode(void) {
+    char *p = realpath("/var/db/xcode_select_link", NULL), *end = p ? strstr(p, ".app/Contents/Developer") : NULL;
+    if (!end || end[sizeof ".app/Contents/Developer" - 1]) { free(p); return NULL; }
+    end[4] = 0; return p;
+}
+/* where the headers and libraries of macOS are: rustc asks xcrun for it otherwise, which does not find it behind the locks. free(), or NULL */
+static char *lgx_sdk(void) {
+    char *x = lgx_xcode(), *p = x ? vu_path(x, "Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk") : vu_dup("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", 51);
+    free(x); if (p && access(p, R_OK)) { free(p); p = NULL; }
+    return p;
+}
+/* the folder of the compilers themselves. What lies in /usr/bin under their names only looks for them, through xcodebuild, and that does not work behind the locks. free(), or NULL */
+static char *lgx_compilers(void) {
+    char *x = lgx_xcode(), *p = x ? vu_path(x, "Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin") : vu_dup("/Library/Developer/CommandLineTools/usr/bin", 43);
+    free(x); if (p && access(p, X_OK)) { free(p); p = NULL; }
+    return p;
+}
+static char *lgx_compiler(char *path /* taken */) {
+    if (strncmp(path, "/usr/bin/", 9)) return path;
+    char *d = lgx_compilers(), *p = d ? vu_path(d, path + 9) : NULL; free(d); if (!p || access(p, X_OK)) { free(p); return path; }
+    free(path); return p;
+}
+#endif
 /* a program: linked and of a fitting version, or from `sources`. *ok 0: neither, and `why` says it */
 static int lgx_have(Lgx *l, int t, const char *want, const LgxSource *s, int *ok, char *why, size_t room) {
     LX_E; LgxHave *h = &l->t[t]; *ok = 0; *why = 0;
     if (!h->state) {
         char *p = NULL; GT_TRY(xtn_choice(&lgx_tool[t].k, &p, err, errlen)); h->state = 2;
+#ifdef __APPLE__
+        if (p) { GT_TRY(xtn_may(lgx_tool[t].k.name, p, err, errlen)); p = lgx_compiler(p); }
+#endif
         if (p) { const char *path = lgx_own(l, p); if (xtn_ok(path, why, room) || lgx_version(l, t, path, h->number)) { if (!*why) snprintf(why, room, "%s", err); } else { h->path = path; h->root = lgx_root(l, path); h->state = 1; } }
     }
     if (h->state == 1 && lgx_fits(want, h->number)) { *ok = 1; return VU_OK; }
@@ -282,21 +311,6 @@ typedef struct { const char *const *words; const char *in, *input /* a file */, 
 typedef struct { int code, how, more; uint64_t ms; WJBuf text; char ended[400]; } LgxDone;
 static int lgx_heard(void *ctx, const uint8_t *p, size_t n) { LgxDone *r = (LgxDone *)ctx; const uint64_t left = VCOL_CODE_TEXT - r->text.n; if (n > left) { n = (size_t)left; r->more = 1; } wjb_put(&r->text, p, n); return 0; }
 static void lgx_env_set(char ***e, uint32_t *n, const char *key, const char *value) { char *a = vu_join(key, "="); LGX_ADD(*e, *n, vu_join(a, value)); free(a); }
-#ifdef __APPLE__
-/* the Xcode that xcode-select (only root sets it) points to, whatever the name of its folder: /Applications/Xcode_16.4.app, Xcode-beta.app. xcrun, cc and the linker load their parts from it. The folder of the program itself: free(). NULL: none, or the
- * small package in /Library/Developer, which the launcher lets them read anyway */
-static char *lgx_xcode(void) {
-    char *p = realpath("/var/db/xcode_select_link", NULL), *end = p ? strstr(p, ".app/Contents/Developer") : NULL;
-    if (!end || end[sizeof ".app/Contents/Developer" - 1]) { free(p); return NULL; }
-    end[4] = 0; return p;
-}
-/* where the headers and libraries of macOS are: rustc asks xcrun for it otherwise, which does not find it behind the locks. free(), or NULL */
-static char *lgx_sdk(void) {
-    char *x = lgx_xcode(), *p = x ? vu_path(x, "Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk") : vu_dup("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", 51);
-    free(x); if (p && access(p, R_OK)) { free(p); p = NULL; }
-    return p;
-}
-#endif
 static char **lgx_env(Lgx *l, const LgxDo *d) {
     char **e = NULL, *home = vu_path(l->work, "home"), *tmp = vu_path(l->work, "tmp"), *cargo = vu_path(l->libs, "cargo"), *go = vu_path(l->libs, "go"), *gomod = vu_path(go, "mod"), *gocache = vu_path(home, "go-build"), *py = vu_path(l->libs, "python"), *npm = vu_path(home, "npm"); uint32_t n = 0; WJBuf path = {NULL, 0, 0};
 #ifdef _WIN32
@@ -310,6 +324,9 @@ static char **lgx_env(Lgx *l, const LgxDo *d) {
 #ifdef _WIN32
     vu_s(&path, getenv("SystemRoot") ? getenv("SystemRoot") : "C:\\Windows"); vu_s(&path, "\\System32");
 #else
+#ifdef __APPLE__
+    { char *p = lgx_compilers(); if (p) { vu_s(&path, p); vu_s(&path, LGX_SEP); } free(p); }      /* rustc starts cc, and that ld */
+#endif
     vu_s(&path, "/usr/bin:/bin");
 #endif
     wjb_put(&path, "", 1); lgx_env_set(&e, &n, "PATH", (const char *)path.p); free(path.p);
