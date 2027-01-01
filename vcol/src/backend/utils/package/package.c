@@ -242,7 +242,7 @@ static int pk_folder(PkPack *k, const char *dir, const char *in, int deep, int *
     for (int64_t z = 0; z < n; z++) {
         char *q = vu_path(dir, name[z]), *rel = lock_path(in, name[z]); V9Stat st; const size_t w = strlen(name[z]); uint8_t h[HDR_READ];
         if (!rc && !vos_is_temp(name[z]) && !v9_stat(q, &st)) {      /* files of a writer hold what is not committed yet */
-            if (V9_ISDIR(st.st_mode)) { if (!(w > 9 && !strcmp(name[z] + w - 9, ".versions")) && !(w > 10 && !strcmp(name[z] + w - 10, ".vcol.data")) && strcmp(name[z], ".") && strcmp(name[z], "..")) { char *deeper = lock_path(rel, "/"); rc = pk_folder(k, q, deeper, deep + 1, some); free(deeper); } }
+            if (V9_ISDIR(st.st_mode)) { if (!(w > 9 && !strcmp(name[z] + w - 9, ".versions")) && !(w > 5 && !strcmp(name[z] + w - 5, ".kept")) && !(w > 10 && !strcmp(name[z] + w - 10, ".vcol.data")) && strcmp(name[z], ".") && strcmp(name[z], "..")) { char *deeper = lock_path(rel, "/"); rc = pk_folder(k, q, deeper, deep + 1, some); free(deeper); } }
             else if (V9_ISREG(st.st_mode)) {
                 const int own = vcf_is(q), fd = own ? -1 : v9_open(q, (O_RDONLY | O_CLOEXEC) | O_BINARY), is = fd >= 0 && hdr_get(fd, h) == 1 && !vcol_hdr_history(h); if (fd >= 0) v9_close_fd(fd);
                 if (own) { const int hk = vcf_kind(name[z], NULL); if (k->history || (hk != VCF_HIST && hk != VCF_LOG)) pk_own(&o, name[z], q); }

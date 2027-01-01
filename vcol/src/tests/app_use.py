@@ -1,5 +1,5 @@
 """What the pages of the five uses ask (Use 36, Term 37), over the real connection. app_use.py VCOL [TEST ..]"""
-import glob, math, sys
+import glob, hashlib, math, sys
 from app import *
 import app
 
@@ -1450,11 +1450,100 @@ def cells(d):                            # searching and replacing in the cells 
     s.end()
 
 
+def anyfile(d):                          # versions of files that are no Vcol files
+    s, p, at = begin(d)
+    os.mkdir(at("Folder"))
+    old = {"Folder/Letter.docx": [os.urandom(40000), os.urandom(41000), b""], "README": [b"one", b"two", b"three"], "photo.jpg": [os.urandom(900000), os.urandom(10), b"x"]}
+    for name, c in old.items():
+        put(at(name), c[0])
+        os.utime(at(name), (1e9, 1e9))
+        v, f = Use(p, "versions", name), Use(p, "file", name)
+        b = v("brief")
+        assert b["sort"] == "file" and b["versions"] == 0 and b["where"] == os.path.basename(name) + ".kept" and v("is") is False and v("lost") == {"lost": 0}, b
+        v("init", note="first")
+        assert v("status")["changed"] is False
+        put(at(name), c[1])
+        assert v("brief")["changes"] == 1 and v("status")["changed"] is True
+        v("commit", note="second")
+        b = v("brief")
+        assert b["versions"] == 2 and b["changes"] == 0 and b["note"] == "second" and b["bytes"] > len(c[1]), b
+        l = v("list")
+        rows = l if isinstance(l, list) else l["versions"]
+        assert [(x["version"], x["size"], x["sha256"]) for x in rows] == [(k + 1, len(c[k]), hashlib.sha256(c[k]).hexdigest()) for k in (1, 0)], l
+        assert rows[1]["mtime"] == 10 ** 12
+        for k in (0, 1):
+            assert f("read", inside="@%d:" % (k + 1), bytes_=True) == c[k]
+        r = json.loads(one(one(p.ask(33, (1, 7 + len(name)), (2, 1), (4, name), (5, "@1:"))[-1], 10, b""), 2))      # in a viewer
+        assert r["state"]["path"] == name and d not in json.dumps(r), r
+        x = f("facts", inside="@1:")
+        assert x["size"] == len(c[0]) and x["mtime"] == 10 ** 12, x
+        put(at(name), c[2])
+        v("bring", version=1, was="what was there", note="the first again")
+        with open(at(name), "rb") as i:
+            assert i.read() == c[0]
+        l = v("list")
+        rows = l if isinstance(l, list) else l["versions"]
+        assert [(x["note"], x["size"]) for x in rows][:2] == [("the first again", len(c[0])), ("what was there", len(c[2]))], l
+        v("drop", version=3)
+        refused(v, "drop", version=4)
+        assert v("brief")["versions"] == 3 and v("verify")["bad"] == 0, v("verify")
+        v("export", to=name + ".then", version=2)
+        with open(at(name + ".then"), "rb") as i:
+            assert i.read() == c[1]
+        for do, k in (("merge", {"branch": "x"}), ("branch", {"name": "x"}), ("tables", {"version": 1})):
+            assert "without tables" in str(refused(v, do, **k)) or do == "merge"
+    h = {x["path"]: x for x in Use(p, "places", "")("files")["files"]}
+    assert not [x for x in h if ".kept" in x] and h["README"]["versions"] == 3 and h["README"]["older"] > 0, h
+    os.rename(at("README"), at("READ ME.txt"))
+    r = Use(p, "versions", "READ ME.txt")
+    assert r("lost") == {"lost": 0, "was": "README"} and r("brief")["versions"] == 0
+    refused(r, "follow", was="../README")
+    r("follow", was="README")
+    assert r("brief")["versions"] == 3 and r("lost") == {"lost": 0} and not os.path.exists(at("README.kept"))
+    os.remove(at("photo.jpg"))           # deleted: its versions are still there, and bring it back
+    v = Use(p, "versions", "photo.jpg")
+    b = v("brief")
+    l = v("list")
+    assert b["gone"] is True and b["versions"] == 3 and (l if isinstance(l, list) else l["versions"]), b
+    assert v("show", version=2)["version"] == 2 and refused(v, "status").code < 0
+    assert Use(p, "file", "photo.jpg")("read", inside="@2:", bytes_=True) == old["photo.jpg"][1]
+    v("bring", version=2, was="x", note="again there")
+    with open(at("photo.jpg"), "rb") as i:
+        assert i.read() == old["photo.jpg"][1]
+    assert "gone" not in v("brief") and v("status")["changed"] is False
+    refused(Use(p, "versions", "never.jpg"), "brief")
+    subprocess.run([VCOL, "init", at("t.vcol")], check=True, capture_output=True)
+    t = Use(p, "versions", "t.vcol")
+    t("init", note="a")
+    for what in ("cut", "gone"):         # a table file that is damaged, or gone: the whole version takes its place, the damaged one stays beside it
+        with open(at("s.csv"), "w") as x:
+            x.write("id,city\n" + "".join("%d,Rome\n" % k for k in range(3000)))
+        subprocess.run([VCOL, "import", at("s.csv"), at(what + ".vcol")], check=True, capture_output=True)
+        v = Use(p, "versions", what + ".vcol")
+        v("init", note="whole")
+        with open(at(what + ".vcol"), "rb") as x:
+            whole = x.read()
+        put(at(what + ".vcol"), whole[:len(whole) // 2]) if what == "cut" else os.remove(at(what + ".vcol"))
+        b = v("brief")
+        assert b["sort"] == "dataset" and b["versions"] == 1 and b["note"] == "whole" and b["damaged" if what == "cut" else "gone"] is True and b["changes"] == (what == "cut"), b
+        r = v("bring", version=1, was="x", note="again")
+        assert (r or {}).get("aside") == ("cut (damaged).vcol" if what == "cut" else None), r
+        assert v("rows", now=True, count=5)["rows"][0][1] == "Rome" and "damaged" not in v("brief"), v("brief")
+        if what == "cut":
+            with open(at("cut (damaged).vcol"), "rb") as x:
+                assert x.read() == whole[:len(whole) // 2]
+    put(at("broken.vcol"), b"nothing of it")
+    refused(Use(p, "versions", "broken.vcol"), "brief")
+    with open(at("t.vcol"), "rb") as i:
+        assert Use(p, "file", "t.vcol")("read", inside="@1:", bytes_=True)[:4] == i.read()[:4]
+    s.end()
+
+
 def inside_of(at):
     return at("")
 
 
-TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows, doubts, pages_of, beside, users, places, told, tenants, drives, tools, terminal, drop, cells)}
+TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows, doubts, pages_of, beside, users, places, told, tenants, drives, tools, terminal, drop, cells, anyfile)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

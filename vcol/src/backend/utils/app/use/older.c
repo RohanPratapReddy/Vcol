@@ -15,26 +15,38 @@ static int wu_version_of(const WuAsk *q, Vvr *v, const char *key, uint64_t *vers
 }
 
 /* ---- what is there */
+static int wu_closed(const char *path) { int closed = 0; (void)wu_kind(path, &closed); return closed; }
+static int wu_sort_then(Vvr *v) {                                           /* what kind of file this is, when it cannot be asked itself: its newest whole version says it */
+    uint64_t n; const VvlVersion *x = vvl_versions(v->p, &n); int is = 0;
+    while (n-- && !is) if (!(x[n].flags & VVL_V_REMOVED) && x[n].flags & VVL_V_COMPLETE) { char *p = NULL, e[300]; if (!vvr_file(v, x[n].file, &p, e, sizeof e)) is = wu_kind(p, NULL); free(p); }
+    return is ? is : v->kind == VVR_DATABASE ? WU_DATABASE : WU_DATASET;
+}
 static int wu_brief(const WuAsk *q, const char *path, WJBuf *out) {
-    V9Stat st; Vvr *v = NULL; const int kind = wu_kind(path, NULL); if (!kind) return vu_fail(WU_ERR(q), VU_E_UNSUPPORTED, "this is no file with data that can be read here");
-    if (v9_stat(path, &st)) return vu_fail(WU_ERR(q), VU_E_IO, "the file cannot be read");
-    uint64_t n = 0, changes = 0, bytes = (uint64_t)st.st_size; int64_t when = 0; char *note = NULL; int rc = VU_OK, changed = 0;
+    V9Stat st; Vvr *v = NULL; const int kind = wu_kind(path, NULL), closed = wu_closed(path), any = vvr_any(path) || vvr_kept(path), broken = !kind && !closed && !any && vvr_is(path); char *store = NULL; if (!kind && !any && !broken) return vu_fail(WU_ERR(q), VU_E_UNSUPPORTED, "this is no file with data that can be read here");
+    const int gone = v9_stat(path, &st) != 0; if (gone) { if (!any && !broken) return vu_fail(WU_ERR(q), VU_E_IO, "the file cannot be read"); st.st_size = 0; }
+    uint64_t n = 0, changes = 0, bytes = (uint64_t)st.st_size; int64_t when = 0; char *note = NULL; int rc = VU_OK, changed = 0, sort = kind;
     if (vvr_is(path)) {
         WJBuf s = {NULL, 0, 0}; WJDoc d; wj_init(&d); if ((rc = vvr_open(path, &v, WU_ERR(q)))) return rc;
         uint64_t nv; const VvlVersion *x = vvl_versions(v->p, &nv), *last = NULL; for (uint64_t k = 0; k < nv; k++) if (!(x[k].flags & VVL_V_REMOVED)) { n++; last = &x[k]; bytes += vvl_files(v->p, NULL)[x[k].file].size; }
+        if (v->kind == VVR_FILE && (store = vvf_store_path(v)) && !v9_stat(store, &st)) bytes = (uint64_t)st.st_size + (v9_stat(path, &st) ? 0 : (uint64_t)st.st_size);      /* equal stretches stand in it once */
+        free(store);
         if (last) { when = last->time; note = vu_dup(vvl_text(v->p, last->note_off), last->note_len); }
-        if (!(rc = vvr_status(v, NULL, &s, &changed, WU_ERR(q))) && changed) {
+        if (broken) { sort = wu_sort_then(v); changes = !gone; } else if (!gone && !(rc = vvr_status(v, NULL, &s, &changed, WU_ERR(q))) && changed) {
             static const char *const of[] = {"rows_in", "rows_out", "cells", "columns_in", "columns_out"}; const int64_t r = wj_parse(&d, s.p, s.n), l = r < 0 ? -1 : ov_get(&d, r, "tables");
             if (l >= 0 && d.node[l].t == WJ_ARR) { uint64_t at = (uint64_t)l + 1; for (uint32_t k = 0; k < d.node[l].n; k++, at = wj_next(&d, at)) for (int c = 0; c < 5; c++) { const int64_t m = vj_int(&d, (int64_t)at, of[c], 0); if (m > 0) changes += (uint64_t)m; } }
             if (!changes) changes = 1;                                /* a name, a rule, or a merge that waits */
         }
         wj_free(&d); free(s.p); vvr_close(v);
     }
-    if (!rc) { vu_s(out, "{"); wu_q(out, "sort", wu_word(kind)); wu_n(out, "versions", n); wu_q(out, "note", note ? note : ""); wu_i(out, "time", when); wu_n(out, "changes", changes); wu_n(out, "bytes", bytes); vu_s(out, "}"); }
+    if (!rc) { vu_s(out, "{"); wu_q(out, "sort", any ? "file" : wu_word(sort)); wu_n(out, "versions", n); if (any) { char *at = vvr_cat(v9_base(path), VVF_END, ""); wu_q(out, "where", at); free(at); } if (gone) wu_b(out, "gone", 1); else if (broken) wu_b(out, "damaged", 1); wu_q(out, "note", note ? note : ""); wu_i(out, "time", when); wu_n(out, "changes", changes); wu_n(out, "bytes", bytes); vu_s(out, "}"); }
     free(note); return rc;
 }
-static int wu_lost(const char *path, WJBuf *out) {                    /* versions whose list has gone */
+static int wu_lost(const char *path, WJBuf *out) {                    /* versions whose list has gone; of a file that had another name: that name */
     uint32_t n = 0; char e[200];
+    if (vvr_any(path) || vvr_kept(path)) {
+        char *was = NULL; if (!vvr_is(path)) { Vvr v; vvf_names(&v, path); if (!(n = (uint32_t)vvf_lost_list(&v))) was = vvf_was(path); vvf_names_end(&v); }
+        vu_f(out, "{\"lost\":%u", n); if (was) wu_q(out, "was", was); vu_s(out, "}"); free(was); return VU_OK;
+    }
     if (!vvr_is(path) && wap_ends(path, ".vcol")) { char *a = vu_dup(path, strlen(path) - 5), *dir = vu_join(a, ".versions"); VuFile *l = NULL; if (!vu_list(dir, "*.vcol", &l, &n, e, sizeof e)) vu_files_free(l, n); else n = 0; free(a); free(dir); }
     vu_f(out, "{\"lost\":%u}", n); return VU_OK;
 }
@@ -318,19 +330,27 @@ static int wu_bring_file(const WuAsk *q, Vvr *v, const char *path, uint64_t vers
     }
     wu_old_end(&old); free(in); free(to); return rc;
 }
-static int wu_bring(const WuAsk *q, Vvr *v, uint64_t version) {       /* everything, and that is a version of its own */
-    int rc = wu_keep(q, v, "was"); if (!rc) rc = vvr_back(v, version, NULL, NULL, NULL, WU_ERR(q)); return rc ? rc : wu_keep(q, v, "note");
+static int wu_bring(const WuAsk *q, Vvr *v, uint64_t version, WJBuf *out) {       /* everything, and that is a version of its own */
+    char *work = NULL; V9Stat st; const int64_t b = vvr_branch_row(v, NULL, WU_ERR(q)); const uint64_t w = b < 0 ? VVL_NONE : vvl_branches(v->p, NULL)[b].work; if (v->kind == VVR_FILE) work = vvf_work_path(v); else if (w != VVL_NONE) { const PlkFile *f = &vvl_files(v->p, NULL)[w]; char *name = vu_dup(vvl_text(v->p, f->name_off), f->name_len); work = vvr_full(v, name); free(name); }
+    const int gone = work && v9_stat(work, &st) && errno == ENOENT; free(work);      /* it was deleted: there is nothing to keep */
+    int rc = gone ? VU_OK : wu_keep(q, v, "was"); if (rc == VU_E_CORRUPT && v->kind != VVR_FILE) { rc = VU_OK; *q->err = 0; }      /* damaged: vvr_back puts it aside */
+    if (!rc) rc = vvr_back(v, version, NULL, NULL, NULL, WU_ERR(q));
+    if (rc) return rc;
+    if (v->aside) { vu_s(out, "{"); wu_q(out, "aside", v->aside); vu_s(out, "}"); }
+    return wu_keep(q, v, "note");
 }
 
 static int wu_older(WuAsk *q, WJBuf *out) {
     static const char reads[] = " find tables status show log branches labels diff who conflicts verify stashes ", own[] = " is brief lost list inside columns cells rows groups count proof export ",
-        changes[] = " init rebuild commit discard branch rename delete protect unprotect close reopen switch reset label unlabel keep merge rebase pick revert squash resolve finish stop stash unstash unstash_drop clean complete purge ", mine[] = " inside_undo inside_restore work bring bring_table bring_files bring_file ";
+        changes[] = " init rebuild commit discard branch rename delete protect unprotect close reopen switch reset label unlabel keep merge rebase pick revert squash resolve finish stop stash unstash unstash_drop clean complete purge drop follow ", mine[] = " inside_undo inside_restore work bring bring_table bring_files bring_file ";
     char *path = NULL, *other = NULL, *db = NULL, *table = NULL; Vvr *v = NULL; const int lim = wu_is(q, "limits"), set = lim && (wu_has(q, "most_diffs") || wu_has(q, "most_percent")), read = wu_in(reads, q->what), change = wu_in(changes, q->what) || wu_in(mine, q->what) || set;
     if (!read && !change && !lim && !wu_in(own, q->what)) return wu_unknown(q);
-    int rc = wu_own(q, wu_is(q, "purge") ? RG_ALL : change ? WU_CHANGE : RG_SELECT, WU_THERE, &path); if (rc) return rc;
+    int rc = wu_kept(q, wu_is(q, "purge") ? RG_ALL : change ? WU_CHANGE : RG_SELECT, &path); if (rc) return rc;
     if (wu_is(q, "commit")) whb_lend(q, path);
     const int now = wu_yes(q, "now"); db = wu_text(q, "database"); table = wu_text(q, "table"); uint64_t version = 0;
     if (wu_is(q, "init") && wu_kind(path, NULL) == WU_DATASET) { W5FileTables t; memset(&t, 0, sizeof t); if (!w5file_tables(path, &t, WU_ERR(q)) && t.named) rc = vu_fail(WU_ERR(q), VU_E_UNSUPPORTED, "a plain file whose tables have names of their own cannot keep versions yet: make a database of it first"); w5file_tables_free(&t); }
+    vvf_go = wu_go; vvf_who = q;                                      /* a film takes its time: the page hears how far it is, and can stop it */
+    if (!rc && wu_is(q, "follow")) { char *was = wu_text(q, "was"); if (!was || strpbrk(was, "/\\")) rc = vu_fail(WU_ERR(q), VU_E_ARG, "what was it called, in this folder?"); free(was); }
     if (rc) {}
     else if (wu_is(q, "is")) vu_s(out, vvr_is(path) ? "true" : "false");
     else if (wu_is(q, "brief")) rc = wu_brief(q, path, out);
@@ -354,7 +374,7 @@ static int wu_older(WuAsk *q, WJBuf *out) {
     else if (wu_is(q, "proof")) rc = now ? vu_fail(WU_ERR(q), VU_E_ARG, "of which version?") : wu_proof(q, v, path, version, out);
     else if (wu_is(q, "export")) { if (now) rc = vu_fail(WU_ERR(q), VU_E_ARG, "which version?"); else if (!(rc = wu_target(q, &other))) rc = vvr_export(v, version, other, wu_yes(q, "replace") ? VU_REPLACE : VU_CREATE, WU_ERR(q)); }
     else if (now && change) rc = vu_fail(WU_ERR(q), VU_E_ARG, "from which version?");
-    else if (wu_is(q, "bring")) rc = wu_bring(q, v, version);
+    else if (wu_is(q, "bring")) rc = wu_bring(q, v, version, out);
     else if (wu_is(q, "bring_table")) rc = wu_bring_table(q, v, path, version, db, table, out);
     else if (wu_is(q, "bring_files")) rc = wu_bring_files(q, v, path, version, out);
     else if (wu_is(q, "bring_file")) rc = wu_bring_file(q, v, path, version);
@@ -366,5 +386,5 @@ static int wu_older(WuAsk *q, WJBuf *out) {
         }
     }
     if (v) vvr_close(v);
-    free(path); free(other); free(db); free(table); return rc;
+    vvf_go = NULL; vvf_who = NULL; free(path); free(other); free(db); free(table); return rc;
 }

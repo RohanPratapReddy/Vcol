@@ -8,8 +8,12 @@
  *   A set of partition files (sales.ptn.lku) is a dataset too: its versions are kept by whole partition files, each content once (setver.c).
  *
  *   versioning.c   the family: init, open, names, commit, branches, labels, status, history            merge.c   merge, rebase, pick, revert, squash, stash, conflicts
+ *   filever.c      versions of any other file
  *   diff.c         two states compared, the diff file, versions laid together for reading, export       clean.c   clean, purge, verify, rebuild
  *   setver.c       sets of partition files                                                              cli.c     the program vcol-ver, and `vcol ver`
+ *
+ *   ANY OTHER FILE (report.docx, film.mp4, a file without an ending) has versions too, in one folder beside it: report.docx.kept/ (filever.c). They have no branches and no tables, so the
+ *   functions for those say VU_E_UNSUPPORTED; init, commit, back, export, path, log, show, status, label, keep, compare, verify, clean and rebuild work. The file itself is only read but by back.
  *
  * READING: vvr_read gives a table (W5Many) with which every reading function of the library works; nothing is unpacked. The names "sales.vcol@dev", "@7", "@dev~2" and "@release 1" are
  *   understood by w5set_open and all that stands on it, when there is no file of that very name.
@@ -30,7 +34,7 @@ extern "C" {
 typedef struct Vvr Vvr;
 #define VVR_NONE 0xFFFFFFFFFFFFFFFFull                                /* no version */
 
-enum { VVR_TABLE = 1, VVR_DATABASE = 2, VVR_SET = 3 };                /* kind of a dataset */
+enum { VVR_TABLE = 1, VVR_DATABASE = 2, VVR_SET = 3, VVR_FILE = 4 };                /* kind of a dataset */
 
 /* ================================================================ a family */
 
@@ -77,6 +81,11 @@ typedef struct { const char *branch, *note, *author; int flags; } VvrCommit;
 int vvr_commit(Vvr *v, const VvrCommit *o, uint64_t *version, char *err, size_t errlen);
 /* the working file of the open branch, or one table of a database in it (as: beside that, under this name), becomes what it was in this version. No version goes; commit first what should not be lost */
 int vvr_back(Vvr *v, uint64_t version, const char *database, const char *table, const char *as, char *err, size_t errlen);
+/* only for files that are no Vcol files (VVR_FILE): */
+int vvr_drop(Vvr *v, uint64_t version, char *err, size_t errlen);     /* one old version goes. VU_E_CONFLICT: the newest. VU_E_PERM: it is marked (vvr_keep) or has a label */
+int vvr_follow(const char *path, const char *was, char *err, size_t errlen);      /* the file `was` has the name `path` now: its versions come along. was: in the same folder, or a path */
+/* after vvr_back: the damaged file that stood there, which vvr_commit could not keep, has this name now, in the same folder; NULL: there was none */
+const char *vvr_aside(const Vvr *v);
 int vvr_discard(Vvr *v, const char *branch, const char *database, const char *table, char *err, size_t errlen);      /* the working file (or one table in it) as the newest version */
 
 /* ================================================================ branches, labels */

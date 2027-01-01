@@ -161,6 +161,7 @@ static int flg_check(const char *log, char *err, size_t errlen);      /* utils/f
 #include "utils/versioning/diff.c"                  /* two states compared, the diff file, a version read through its diffs */
 #include "utils/versioning/versioning.c"
 #include "utils/versioning/setver.c"                /* sets of partition files */
+#include "utils/versioning/filever.c"               /* any other file */
 #include "utils/versioning/merge.c"
 #include "utils/versioning/clean.c"
 #include "utils/perms/perms.c"                       /* what may be done with a file; the check is in utils/os/os.c */

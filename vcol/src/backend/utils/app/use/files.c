@@ -42,7 +42,19 @@ static int wu_inner(const WuAsk *q, const char *path, const char *in, WuSink *s)
     free(name); free(b.p); return rc;
 }
 static int wu_inside(const WuAsk *q, const char *path, const char *inside, WuSink *s) {      /* the same with a version in front */
-    uint64_t version; const char *in; WuOld o; int rc = wu_split(q, inside, &version, &in); if (rc || (rc = wu_old(q, path, version, &o))) return rc;
+    uint64_t version; const char *in; WuOld o; int rc = wu_split(q, inside, &version, &in); if (rc) return rc;
+    if (!*in) {                                                       /* "@7:": the file itself, as it was then */
+        Vvr *v = NULL; char *store = NULL, *at = NULL; if ((rc = vvr_open(path, &v, WU_ERR(q)))) return rc;
+        if (v->kind == VVR_FILE) { if (!(rc = vvf_inside(v, version, &store, &at, WU_ERR(q)))) rc = wu_inner(q, store, at, s); }
+        else if (!(rc = wu_old(q, path, version, &o))) {
+            FILE *f = v9_fopen(o.path, "rb"); uint8_t *b = (uint8_t *)edit_xmalloc(1 << 20); size_t n; if (!f) rc = vu_fail(WU_ERR(q), VU_E_IO, "it cannot be read");
+            while (!rc && (n = fread(b, 1, 1 << 20, f)) > 0) if (wu_sink(s, b, n)) rc = wu_sunk(s, wu_left(q), q->rel);
+            if (f) { if (ferror(f) && !rc) rc = vu_fail(WU_ERR(q), VU_E_IO, "it cannot be read"); fclose(f); }
+            free(b); wu_old_end(&o);
+        }
+        vvr_close(v); free(store); free(at); return rc;
+    }
+    if ((rc = wu_old(q, path, version, &o))) return rc;
     rc = wu_inner(q, o.path, in, s); wu_old_end(&o); return rc;
 }
 static int wu_same_bytes(const WuAsk *q, const char *a, const char *b, int *same) {
@@ -165,7 +177,14 @@ static int wu_files(WuAsk *q, WJBuf *out) {
     } else if (wu_is(q, "below")) {
         const int64_t most = wu_int(q, "most", 200000); WuBelow b = {q, out, 0, most > 0 && most < 1000000 ? (uint64_t)most : 1000000};
         if (!(rc = wu_own(q, RG_SELECT, WU_DIR_SOME, &path))) { vu_s(out, "["); wu_below(&b, path, "", 64); vu_s(out, "]"); rc = wu_left(q); }
-    } else if ((rc = wu_own(q, wu_is(q, "mend") ? WU_CHANGE : RG_SELECT, WU_THERE, &path))) {}
+    } else if ((rc = in && *in == '@' && !wu_is(q, "mend") ? wu_kept(q, RG_SELECT, &path) : wu_own(q, wu_is(q, "mend") ? WU_CHANGE : RG_SELECT, WU_THERE, &path))) {}
+    else if (wu_is(q, "facts") && in && *in == '@') {
+        uint64_t version; const char *rest; Vvr *v = NULL; if (!(rc = wu_split(q, in, &version, &rest)) && *rest) rc = vu_fail(WU_ERR(q), VU_E_ARG, "only of the file as a whole");
+        if (!rc && !(rc = vvr_open(path, &v, WU_ERR(q))) && !(rc = vvr_ver_ok(v, version, WU_ERR(q)))) {
+            const VvlVersion *x = vvr_ver(v, version); const PlkFile *f = &vvl_files(v->p, NULL)[x->file]; const int file = v->kind == VVR_FILE; vu_f(out, "{\"size\":%llu,\"mtime\":%lld,\"what\":\"%s\"}", VU_U(file ? f->size : x->bytes), (long long)(file ? (int64_t)f->gen / 1000000 : x->time), wu_word(wu_kind(path, NULL)));
+        }
+        vvr_close(v);
+    }
     else if (wu_is(q, "facts")) { if (v9_stat(path, &st)) rc = vu_fail(WU_ERR(q), VU_E_IO, "it cannot be read"); else vu_f(out, "{\"size\":%llu,\"mtime\":%lld,\"what\":\"%s\"}", VU_U(st.st_size), (long long)st.st_mtime * 1000, wu_word(wu_kind(path, NULL))); }
     else if (wu_is(q, "from")) vu_f(out, "{\"foreign\":%s}", wu_foreign(path) ? "true" : "false");
     else if (wu_is(q, "read")) { q->bytes = 1; WuSink s = {q, out, NULL, 0, WU_WHOLE, 0}; rc = in ? wu_inside(q, path, in, &s) : wu_bytes(q, path, out); }

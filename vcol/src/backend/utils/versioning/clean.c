@@ -33,6 +33,7 @@ static void vvc_take_out(Vvr *v, VvrRec *r, const uint8_t *gone, char ***names, 
     free(used); free(over);
 }
 static void vvc_unlink(const Vvr *v, char **names, uint32_t n, int now) {      /* now 0: only frees the names */
+    if (v->kind == VVR_FILE) now = 0;                                 /* their names are no files (filever.c) */
     for (uint32_t k = 0; k < n; k++) {
         if (now) {
             char *p = vvr_full(v, names[k]);
@@ -119,6 +120,7 @@ out:
 }
 int vvr_complete(Vvr *v, uint64_t version, char *err, size_t errlen) {
     VVR_BEGIN(v);
+    if (v->kind == VVR_FILE) return vvr_ver_ok(v, version, err, errlen);      /* they always are */
     VvcLocks l;
     int rc = vvc_lock(v, &l, err, errlen);
     if (!rc) { rc = vvc_complete(v, version, err, errlen); vvc_unlock(&l); }
@@ -129,6 +131,7 @@ int vvr_clean(Vvr *v, const VvrClean *o, VvrResult *r, char *err, size_t errlen)
     static const VvrClean none = {.days = UINT32_MAX};
     if (!o) o = &none;
     if (r) { memset(r, 0, sizeof *r); r->version = VVR_NONE; }
+    if (v->kind == VVR_FILE) return vvf_clean(v, o, r, err, errlen);
     VvcLocks lk;
     int rc = vvc_lock(v, &lk, err, errlen);
     if (rc) return rc;
@@ -275,6 +278,7 @@ static int vvc_delete(int kind, const char *path, const char *db, const char *ta
 int vvr_purge(Vvr *v, const char *database, const char *table, const VuTest *t, uint32_t nt, int any, VvrResult *r, char *err, size_t errlen) {
     VVR_BEGIN(v);
     if (r) { memset(r, 0, sizeof *r); r->version = VVR_NONE; }
+    VVF_NOT(v);
     if (v->kind == VVR_SET) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "not for sets of partition files: delete the rows in the set, commit, and clean the older versions");
     if (!t || !nt) return vu_fail(err, errlen, VU_E_ARG, "which rows? A condition is needed");
     VvcLocks lk;
@@ -388,6 +392,7 @@ static int vvc_file_ok(int kind, const char *path, char *err, size_t errlen) {  
 }
 int vvr_verify(Vvr *v, uint64_t version, WJBuf *out, uint64_t *bad, char *err, size_t errlen) {
     VVR_BEGIN(v);
+    if (v->kind == VVR_FILE) return vvf_verify(v, version, out, bad, err, errlen);
     uint64_t nf, nv, n = 0;
     uint32_t put = 0;
     const PlkFile *f = vvl_files(v->p, &nf);
@@ -449,6 +454,13 @@ int vvr_rebuild(const char *path, WJBuf *out, char *err, size_t errlen) {
     Vvr v;
     memset(&v, 0, sizeof v);
     v.lku = vvl_is_name(path) ? v9_strdup(path) : vvr_lku_of(path);
+    if (!vvr_ends(path, ".vcol") && !vvl_is_name(path) && !vvr_ends(v.lku, VVF_END VVF_LIST)) {      /* the file is gone too: its folder says what it was */
+        char *k = vvr_cat(path, VVF_END, "");
+        V9Stat st;
+        if (!v9_stat(k, &st) && V9_ISDIR(st.st_mode)) { free(v.lku); v.lku = vvr_cat(path, VVF_END, VVF_LIST); }
+        free(k);
+    }
+    if (vvr_ends(v.lku, VVF_END VVF_LIST)) { const int c = vvf_rebuild(v.lku, out, err, errlen); free(v.lku); return c; }
     if (vu_exists(v.lku) == 1) { const int rc = vu_fail(err, errlen, VU_E_EXISTS, "%s is there: put a damaged one aside first", v.lku); free(v.lku); return rc; }
     const char *s = v9_base(v.lku);
     v.dir = vu_dup(v.lku, (size_t)(s - v.lku)); v.stem = vu_dup(s, strlen(s) - strlen(VVL_EXT)); v.sub = vvr_cat(v.stem, ".versions", "");

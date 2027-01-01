@@ -56,9 +56,9 @@ static int vcf_is(const char *path) {
     const char *name = vcf_last(path);
     if ((vcf_kind(name, NULL) == VCF_OTHER && !vcf_save(name)) || strpbrk(path, "\x1f\x1e") || strlen(name) > 1000 || !strncmp(name, "ucred.vcol", 10) || (!strncmp(name, "approved-", 9) && strlen(name) == 47)) return 0;      /* 47: what is approved on this computer never goes in (qv_seen_path) */
 #ifdef _WIN32
-    if (strchr(name, ':') || strstr(path, ".versions\\")) return 0;
+    if (strchr(name, ':') || strstr(path, ".versions\\") || strstr(path, ".kept\\")) return 0;
 #endif
-    return !strstr(path, ".versions/") && !strchr(name, ':') && !strchr(name, '\\');      /* what stands in the folder of versions is data */
+    return !strstr(path, ".versions/") && !strstr(path, ".kept/") && !strchr(name, ':') && !strchr(name, '\\');      /* what stands in the folder of versions is data */
 }
 static char *vcf_of(const char *path) {                               /* the Config.vcol of the folder in which path is */
     const char *a = path, *z = path + strcspn(path, "\x1f\x1e");

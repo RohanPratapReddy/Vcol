@@ -12,6 +12,8 @@ on:
       - "vcol/src/tests/start_lists.py"
       - "vcol/src/backend/utils/pc/**"
       - "vcol/src/tests/pc.py"
+      - "vcol/src/backend/utils/versioning/*.c"
+      - "vcol/src/tests/any_versions.py"
   workflow_dispatch:
 
 permissions:
@@ -117,3 +119,7 @@ jobs:
         if: always()
         shell: bash
         run: python3 vcol/src/tests/pc.py .dmp/build/vcol$([ "$RUNNER_OS" = Windows ] && echo .exe)
+      - name: versions of any file (tests/any_versions.py)
+        if: always()
+        shell: bash
+        run: python3 vcol/src/tests/any_versions.py .dmp/build/vcol$([ "$RUNNER_OS" = Windows ] && echo .exe)

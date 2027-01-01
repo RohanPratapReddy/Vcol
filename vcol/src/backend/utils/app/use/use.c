@@ -73,6 +73,13 @@ static int wu_file(const WuAsk *q, uint64_t folder, const char *rel, uint32_t ne
     return rc;
 }
 static int wu_own(const WuAsk *q, uint32_t need, int how, char **path) { return wu_file(q, q->folder, q->rel, need, how, path); }
+/* a file, or one that was deleted while its versions stand there: they are still shown, and bring it back. The rights are those on its name */
+static int wu_kept(const WuAsk *q, uint32_t need, char **path) {
+    int rc = wu_own(q, need, WU_THERE, path); if (rc != VU_E_NOTFOUND) return rc;
+    char e[300], *p = NULL; WuAsk w = *q; w.err = e; w.errlen = sizeof e; if (wu_file(&w, q->folder, q->rel, need, WU_ANY, &p)) return rc;
+    if (!vvr_kept(p) && !vvr_is(p)) { free(p); return rc; }
+    *path = p; *q->err = 0; return VU_OK;
+}
 static int wu_other(const WuAsk *q, uint32_t need, int how, char **path) { if (!q->to) { *path = NULL; return vu_fail(WU_ERR(q), VU_E_ARG, "which other file?"); } return wu_file(q, q->to_folder, q->to, need, how, path); }
 static int wu_target(const WuAsk *q, char **path) { return wu_other(q, RG_CREATE, wu_yes(q, "replace") ? WU_OVER : WU_NEW, path); }
 /* what this file is: hdr_use, and a file system is 7. 0: no Vcol file; closed: encrypted as a whole */
@@ -142,7 +149,7 @@ static int wu_old(const WuAsk *q, const char *path, uint64_t version, WuOld *o) 
 static int wu_split(const WuAsk *q, const char *inside, uint64_t *version, const char **in) {
     *version = 0; *in = inside; if (!inside || !*inside) return vu_fail(WU_ERR(q), VU_E_ARG, "what in it?");
     if (*inside != '@') return VU_OK;
-    char *e = NULL; const unsigned long long v = strtoull(inside + 1, &e, 10); if (!v || e == inside + 1 || *e != ':' || !e[1]) return VU_OK;      /* a file may begin with @ */
+    char *e = NULL; const unsigned long long v = strtoull(inside + 1, &e, 10); if (!v || e == inside + 1 || *e != ':') return VU_OK;      /* a file may begin with @ */
     *version = v; *in = e + 1; return VU_OK;
 }
 
@@ -220,7 +227,7 @@ static int wu_read(PbIn r, WuAsk *q) {
 }
 /* which questions take long: they have a thread of their own, so that nobody who only looks waits for them */
 static int wu_long(PbIn r) {
-    static const char *const many = " check tidy test clean repack pack unpack join alike verify rebuild purge squash complete export import copy part out mend merge revert finish bring bring_table bring_files count proof take check_table cell_out cell_put database commit init below find fetch hold let ";
+    static const char *const many = " check tidy test clean repack pack unpack join alike verify rebuild purge squash complete export import copy part out mend merge revert finish bring bring_table bring_files count proof take check_table cell_out cell_put database commit init below find fetch hold let drop ";
     int yes = 0; char *of = NULL;
     while (pb_next(&r)) if (r.f == 1 && r.w == 2) { free(of); of = wap_text(&r); } else if (r.f == 4 && r.w == 2) { WJDoc d; wj_init(&d); const int64_t x = wj_parse(&d, r.s, r.v); char *w = x >= 0 && d.node[x].t == WJ_OBJ ? vj_dup(&d, ov_get(&d, x, "do")) : NULL; const WuTool *t = of && w && wt_of(of, NULL) ? wt_of(of, w) : NULL; yes = of && wt_of(of, NULL) ? t && (t->flags & WT_LONG) : w && ((of && !strcmp(of, "pc") && strcmp(w, "may")) || wu_in(many, w) || ((!strcmp(w, "from") || !strcmp(w, "keep")) && of && strcmp(of, "file"))); free(w); wj_free(&d); }
     free(of); return yes;

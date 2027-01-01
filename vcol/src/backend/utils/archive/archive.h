@@ -206,6 +206,7 @@ typedef struct {
     int only_if;                                                      /* 1: only when the file there has the content `was` (0: when there is none), else VU_E_CONFLICT and nothing of
                                                                          the whole call is done. This is how a file is edited: vac_stat, vac_get, the editor, vac_put */
     uint64_t was;
+    const char *like;                                                 /* a file in the archive that it is likely close to, when none stands at path; NULL: none. Only a hint: equal stretches are not written again */
 } VacPut;
 /* Adds files, or replaces them. Folders are joined: what is in the archive and not in `from` stays. A file in the place of a folder, or a folder in that of a file: VU_E_EXISTS.
  * Packs before it takes its turn as a writer. Stretches that are in the old version of the file, or in others that are likely alike, are not written again */

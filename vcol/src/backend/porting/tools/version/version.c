@@ -2,7 +2,7 @@
 #include "version.h"
 
 enum { VP_INIT = 1, VP_IS, VP_REBUILD, VP_FIND, VP_TABLES, VP_ADDRESS, VP_FILE, VP_EXPORT, VP_WORK, VP_COMMIT, VP_DISCARD, VP_BRANCH, VP_LABEL, VP_UNLABEL, VP_KEEP, VP_LIMITS, VP_STATUS, VP_LOG, VP_SHOW,
-    VP_BRANCHES, VP_LABELS, VP_DIFF, VP_WHO, VP_MERGE, VP_REBASE, VP_PICK, VP_REVERT, VP_SQUASH, VP_CONFLICTS, VP_RESOLVE, VP_FINISH, VP_STOP, VP_STASH, VP_CLEAN, VP_COMPLETE, VP_VERIFY, VP_PURGE };
+    VP_BRANCHES, VP_LABELS, VP_DIFF, VP_WHO, VP_MERGE, VP_REBASE, VP_PICK, VP_REVERT, VP_SQUASH, VP_CONFLICTS, VP_RESOLVE, VP_FINISH, VP_STOP, VP_STASH, VP_CLEAN, VP_COMPLETE, VP_VERIFY, VP_PURGE, VP_BACK, VP_DROP, VP_FOLLOW };
 /* names: what the call takes beside do and path; "!" before one that it cannot do without. of: VVR_B_ or VVR_S_ */
 typedef struct { const char *name; int what, of; const char *names; } VpOp;
 #define VP_JOIN "into note author prefer dry force"
@@ -19,7 +19,7 @@ static const VpOp vp_ops[] = {
     {"squash", VP_SQUASH, 0, "!version " VP_JOIN}, {"conflicts", VP_CONFLICTS, 0, "branch"}, {"resolve", VP_RESOLVE, 0, "branch all n database table column row take value"},
     {"finish", VP_FINISH, 0, "branch"}, {"stop", VP_STOP, 0, "branch"}, {"stash", VP_STASH, VVR_S_SAVE, "branch note"}, {"stashes", VP_STASH, VVR_S_LIST, ""},
     {"unstash", VP_STASH, VVR_S_TAKE, "branch name"}, {"unstash_drop", VP_STASH, VVR_S_DROP, "name"}, {"clean", VP_CLEAN, 0, "days dry deep"}, {"complete", VP_COMPLETE, 0, "!version"},
-    {"verify", VP_VERIFY, 0, "version"}, {"purge", VP_PURGE, 0, "!where any database table"}
+    {"verify", VP_VERIFY, 0, "version"}, {"purge", VP_PURGE, 0, "!where any database table"}, {"back", VP_BACK, 0, "!version"}, {"drop", VP_DROP, 0, "!version"}, {"follow", VP_FOLLOW, 0, "!was"}
 };
 
 /* only what this call takes (op, order, priority, first, next belong to a task of the workers), and all that it cannot do without */
@@ -108,7 +108,7 @@ static int vp_with(LpOpt *o, const VpOp *op, Vvr *v, WJBuf *b, char *err, size_t
     memset(&r, 0, sizeof r); r.version = VVR_NONE;
     if (rc) return rc;
     switch (op->what) {
-    case VP_FIND: case VP_TABLES: case VP_ADDRESS: case VP_EXPORT: case VP_LABEL: case VP_KEEP: case VP_SHOW: case VP_WHO: case VP_MERGE: case VP_PICK: case VP_REVERT: case VP_SQUASH: case VP_COMPLETE:
+    case VP_FIND: case VP_TABLES: case VP_ADDRESS: case VP_EXPORT: case VP_LABEL: case VP_KEEP: case VP_SHOW: case VP_WHO: case VP_MERGE: case VP_PICK: case VP_REVERT: case VP_SQUASH: case VP_COMPLETE: case VP_BACK: case VP_DROP:
         if ((rc = vp_version(o, v, "version", &x, err, errlen))) return rc;
         break;
     case VP_VERIFY: if (lp_get(o, o->x, "version") && (rc = vp_version(o, v, "version", &x, err, errlen))) return rc; break;
@@ -221,6 +221,8 @@ static int vp_with(LpOpt *o, const VpOp *op, Vvr *v, WJBuf *b, char *err, size_t
         return o->rc ? o->rc : vp_result(vvr_clean(v, &c, &r, err, errlen), &r, b);
     }
     case VP_COMPLETE: return vvr_complete(v, x, err, errlen);
+    case VP_BACK: return vvr_back(v, x, NULL, NULL, NULL, err, errlen);
+    case VP_DROP: return vvr_drop(v, x, err, errlen);
     case VP_VERIFY: {
         WJBuf t = {0}; uint64_t bad = 0;
         rc = vvr_verify(v, x, &t, &bad, err, errlen);
@@ -241,7 +243,7 @@ static int vp_with(LpOpt *o, const VpOp *op, Vvr *v, WJBuf *b, char *err, size_t
     }
 }
 #define VP_NAMES " do path version from to name branch database table column row note author into onto prefer dry force work rows most all n take value days deep where any on complete checkpoint " \
-    "replace most_diffs most_percent ecc "
+    "replace most_diffs most_percent ecc was "
 /* the call that the options name; NULL: an error, which is in o */
 static const VpOp *vp_check(LpOpt *o) {
     const char *what = lp_text(o, "do"), *path = lp_text(o, "path");
@@ -265,6 +267,7 @@ static int vp_do(LpOpt *o, WJBuf *out, char *err, size_t errlen) {
         Vvr *v = NULL;
         if (op->what == VP_IS) vu_s(b, vvr_is(path) ? "true" : "false");
         else if (op->what == VP_REBUILD) rc = vvr_rebuild(path, b, err, errlen);
+        else if (op->what == VP_FOLLOW) { const char *was = lp_text(o, "was"); rc = o->rc ? o->rc : vvr_follow(path, was, err, errlen); }
         else if (op->what == VP_INIT) {
             VvrInit i;
             memset(&i, 0, sizeof i);

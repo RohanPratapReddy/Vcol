@@ -34,7 +34,7 @@ static void whb_walk(const WuAsk *q, uint32_t folder, const char *dir, const cha
         if (l->n < WHB_MOST && !v9_told(q->stop) && !whb_beside(name[k]) && vso_part_ok(name[k], strlen(name[k])) && vk()->utf8((const uint8_t *)name[k], strlen(name[k])) && !sys_is_link(p) && !v9_stat(p, &st)) {
             const int in = V9_ISDIR(st.st_mode); char *r = *rel ? vu_path(rel, name[k]) : vu_dup(name[k], strlen(name[k]));
             if (q->text && !rg_text_on(q->text, p, in, NULL)) {}
-            else if (in) { if (deep && !wap_ends(name[k], ".versions")) whb_walk(q, folder, p, r, deep - 1, l); }
+            else if (in) { if (deep && !wap_ends(name[k], ".versions") && !wap_ends(name[k], VVF_END)) whb_walk(q, folder, p, r, deep - 1, l); }
             else if (V9_ISREG(st.st_mode)) { int closed; if (!(l->n & (l->n - 1))) l->p = (WhbFile *)conv_xrealloc(l->p, (l->n ? l->n * 2ull : 1) * sizeof *l->p); l->p[l->n++] = (WhbFile){folder, r, p, (uint64_t)st.st_size, (int64_t)st.st_mtime * 1000, whb_what(p, name[k], &closed)}; r = p = NULL; }
             free(r);
         }
@@ -115,7 +115,14 @@ static void whb_facts(const WuAsk *q, const WhbFile *f, WJBuf *out) { /* the mem
 }
 static void whb_say(const WuAsk *q, const WhbFile *f, WJBuf *out) {   /* one file, from what this connection knows when nothing has changed */
     vu_s(out, "{"); whb_at(out, f); wu_q(out, "what", whb_word[f->what]); wu_n(out, "size", f->size); wu_i(out, "mtime", f->mtime);
-    if (f->what >= WHB_IMPORT) { vu_s(out, ",\"versions\":0,\"changed\":null}"); return; }
+    if (f->what >= WHB_IMPORT) {                                      /* any file: changed is said from size and time alone, without reading it */
+        char e[300], *l = vvr_cat(f->path, VVF_END, VVF_LIST); WuAsk w = whb_of(q, f, e, sizeof e); Vvr *v = NULL; V9Stat st; uint64_t n = 0, nv; int changed = 0;
+        if (!v9_stat(l, &st) && whb_may(&w, RG_SELECT) && !vvr_open(f->path, &v, e, sizeof e) && v->kind == VVR_FILE) {
+            const VvlVersion *x = vvl_versions(v->p, &nv); for (uint64_t k = 0; k < nv; k++) n += !(x[k].flags & VVL_V_REMOVED);
+            char *store = vvf_store_path(v); changed = !v9_stat(f->path, &st) && !vvf_untouched(v, &st); if (!v9_stat(store, &st)) wu_n(out, "older", (uint64_t)st.st_size); free(store);
+        }
+        vvr_close(v); free(l); vt_code = 0; wu_n(out, "versions", n); vu_s(out, changed ? ",\"changed\":{\"files\":1}}" : ",\"changed\":null}"); return;
+    }
     const uint64_t stamp = whb_stamp(f); WuState *s = q->state; struct WhbKnown *k = NULL; char *json = NULL;
     pthread_mutex_lock(&s->mu);
     for (uint32_t z = 0; z < s->nknown && !k; z++) if (s->known[z].folder == f->folder && s->known[z].user == q->user && !strcmp(s->known[z].rel, f->rel)) k = &s->known[z];

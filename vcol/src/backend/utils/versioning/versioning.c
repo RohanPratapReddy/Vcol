@@ -9,7 +9,7 @@ typedef int vvr_versioning_part_of_vcol_c;
 
 #define VVR_SEP '\x1d'                                                /* "<lookup file>\x1d<number>\x1f<database>\x1f<table>": a table of a version (vvr_address) */
 
-struct Vvr { Vvl *p; char *lku, *dir, *sub, *stem; int kind; };       /* dir: "" or "a/b/"; stem: "sales"; sub: "sales.versions" */
+struct Vvr { Vvl *p; char *lku, *dir, *sub, *stem; int kind, broken; char *aside; };       /* dir: "" or "a/b/"; stem: "sales"; sub: "sales.versions" */
 
 static int vvs_save_facts(const char *path, PlkFile *f, char *err, size_t errlen);      /* setver.c */
 static int vvs_store(Vvr *v, const char *ptn, const char *to, char *err, size_t errlen);
@@ -17,6 +17,23 @@ static int vvr_about_put(const Vvr *v, uint64_t number, const VvlId *id, const V
 static int vvs_changes(Vvr *v, uint64_t file, VvdState *to, char *err, size_t errlen);
 static int vvs_out(Vvr *v, uint64_t version, const char *folder, int mode, char *err, size_t errlen);
 static int vvs_state(const char *ptn, VvdState *s, char *err, size_t errlen);
+/* filever.c: any other file. Its versions stand in "<path>.kept/list.ver.lku" */
+#define VVF_END ".kept"
+#define VVF_LIST "/list" VVL_EXT
+static int vvf_no(char *err, size_t errlen);
+static int vvf_init(const char *path, const VvrInit *o, Vvr **out, char *err, size_t errlen);
+static int vvf_commit(Vvr *v, const VvrCommit *o, uint64_t *version, char *err, size_t errlen);
+static int vvf_out(Vvr *v, uint64_t version, const char *path, int mode, char *err, size_t errlen);
+static int vvf_back(Vvr *v, uint64_t version, int lose, char *err, size_t errlen);
+static int vvf_status(Vvr *v, WJBuf *out, int *changed, char *err, size_t errlen);
+static int vvf_compare(Vvr *v, uint64_t a, uint64_t b, WJBuf *out, char *err, size_t errlen);
+static void vvf_say(const PlkFile *f, WJBuf *out);
+static int vvf_clean(Vvr *v, const VvrClean *o, VvrResult *r, char *err, size_t errlen);
+static int vvf_verify(Vvr *v, uint64_t version, WJBuf *out, uint64_t *bad, char *err, size_t errlen);
+static int vvf_rebuild(const char *lku, WJBuf *out, char *err, size_t errlen);
+static char *vvf_work_path(const Vvr *v);
+static int vvf_lost(const Vvr *v, char *err, size_t errlen);
+#define VVF_NOT(v) do { if ((v)->kind == VVR_FILE) return vvf_no(err, errlen); } while (0)
 static int vvm_waits(Vvr *v, uint32_t branch);                        /* merge.c: 1: a merge of this branch waits for decisions */
 
 /* ================================================================ names of files */
@@ -28,8 +45,35 @@ static char *vvr_cat(const char *a, const char *b, const char *c) {
     return o;
 }
 static char *vvr_full(const Vvr *v, const char *name) { return vvr_cat(v->dir, name, ""); }
-/* "a/sales.vcol" -> "a/sales.ver.lku" */
+static int vvr_ends(const char *s, const char *e) { const size_t a = strlen(s), b = strlen(e); return a >= b && !strcmp(s + a - b, e); }
+/* what belongs to other data, and may stand in their Config.vcol instead of on the disk */
+static int vvr_beside(const char *path) {
+    static const char *const own[] = {".dvcol", ".avcol", ".vvcol", ".fvcol", ".qvcol"};
+    for (size_t k = 0; k < sizeof own / sizeof *own; k++) if (vvr_ends(path, own[k])) return 1;
+    return name_kind_of(v9_base(path), 0) != 0;
+}
+/* 1: a file that has its versions the way any file has: its name does not say that it holds tables, and neither does its content. A file that is not there: 0 */
+static int vvr_any(const char *path) {
+    V9Stat st;
+    if (vvr_ends(path, ".vcol") || vvr_ends(path, ".ptn.lku") || vvl_is_name(path) || strchr(path, VT_SEP) || v9_stat(path, &st) || !V9_ISREG(st.st_mode)) return 0;
+    return !vvr_beside(path) && vu_is_vcol(path) != 1;
+}
+/* 1: versions of any file stand beside this name, also when the file itself is gone */
+static int vvr_kept(const char *path) {
+    if (vvr_ends(path, ".vcol") || vvr_ends(path, ".ptn.lku") || vvl_is_name(path)) return 0;
+    char *l = vvr_cat(path, VVF_END, VVF_LIST);
+    const int is = vu_exists(l) == 1;
+    free(l);
+    return is;
+}
+/* "a/sales.vcol" -> "a/sales.ver.lku"; "a/report.docx" -> "a/report.docx.kept/list.ver.lku" */
 static char *vvr_lku_of(const char *path) {
+    if (!vvr_ends(path, ".vcol") && !vvr_ends(path, ".ptn.lku") && !vvl_is_name(path)) {
+        char *l = vvr_cat(path, VVF_END, VVF_LIST);
+        V9Stat st;
+        if (!v9_stat(l, &st) || vvr_any(path)) return l;
+        free(l);
+    }
     static const char *const ends[] = {VVL_EXT, ".ptn.lku", ".vcol"};
     const size_t n = strlen(path);
     size_t cut = n;
@@ -46,7 +90,6 @@ static void vvr_drop_file(const char *path) {                         /* a file 
 }
 static char *vvr_tmp(const Vvr *v, const char *kind) { char *a = vvr_cat(v->dir, v->sub, "/new"), *t = tmp_name(a, kind); free(a); return t; }
 static int vvr_folder(const Vvr *v, char *err, size_t errlen) { char *a = vvr_full(v, v->sub); const int rc = vu_mkdirs(a, err, errlen); free(a); return rc; }
-static int vvr_ends(const char *s, const char *e) { const size_t a = strlen(s), b = strlen(e); return a >= b && !strcmp(s + a - b, e); }
 
 /* ================================================================ facts of a file: what its row says about it */
 
@@ -74,6 +117,12 @@ static int vvr_file(Vvr *v, uint64_t fi, char **path, char *err, size_t errlen) 
     uint64_t size, end; uint32_t crc;
     free(name);
     *path = NULL;
+    if (v->kind == VVR_FILE) {
+        free(p);
+        if (!(f->flags & VVL_F_WORK)) return vvf_no(err, errlen);
+        if (vu_exists(p = vvf_work_path(v)) == 1) { *path = p; return VU_OK; }
+        free(p); return vvf_lost(v, err, errlen);
+    }
     if (f->flags & VVL_F_REMOVED) { free(p); return vu_fail(err, errlen, VU_E_NOTFOUND, "the file of this version was removed"); }
     if (f->flags & (VVL_F_WORK | VVL_F_SET) ? vu_exists(p) == 1 : vpt_how(p, f, &size, &end, &crc) == VPT_HOW_EXACT) { *path = p; return VU_OK; }
     if (!(f->flags & (VVL_F_WORK | VVL_F_SET))) {
@@ -105,12 +154,21 @@ static int vvr_new(const char *lku, int write, Vvr **out, char *err, size_t errl
     const char *s = v9_base(lku);
     v->p = p; v->lku = v9_strdup(lku); v->dir = vu_dup(lku, (size_t)(s - lku));
     v->stem = vu_dup(s, strlen(s) - (vvl_is_name(s) ? strlen(VVL_EXT) : 0)); v->sub = vvr_cat(v->stem, ".versions", "");
+    {                                                                 /* ".../report.docx.kept/list.ver.lku" */
+        char *up = vu_dup(lku, s > lku ? (size_t)(s - lku - 1) : 0);
+        if (!strcmp(s, VVF_LIST + 1) && vvr_ends(up, VVF_END)) {
+            const char *b = v9_base(up);
+            free(v->dir); free(v->stem); free(v->sub);
+            v->dir = vu_dup(up, (size_t)(b - up)); v->sub = v9_strdup(b); v->stem = vu_dup(b, strlen(b) - strlen(VVF_END));
+        }
+        free(up);
+    }
     uint64_t nf;
     const PlkFile *f = vvl_files(p, &nf);
     VvlId id;
     if (!nf) rc = vu_fail(err, errlen, VU_E_CORRUPT, "%s: no files", lku);
     else if (!(rc = vvl_id_get(f[0].id, &id, err, errlen))) v->kind = id.kind;
-    if (!rc && (v->kind < VVR_TABLE || v->kind > VVR_SET)) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: versions of a kind this program does not know", lku);
+    if (!rc && (v->kind < VVR_TABLE || v->kind > VVR_FILE || (v->kind == VVR_FILE) != vvr_ends(v->sub, VVF_END))) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: versions of a kind this program does not know", lku);
     if (rc) { vvr_close(v); return rc; }
     *out = v;
     return VU_OK;
@@ -124,7 +182,7 @@ int vvr_open(const char *path, Vvr **out, char *err, size_t errlen) {
     free(l);
     return rc;
 }
-void vvr_close(Vvr *v) { if (!v) return; vvl_close(v->p); free(v->lku); free(v->dir); free(v->sub); free(v->stem); free(v); }
+void vvr_close(Vvr *v) { if (!v) return; vvl_close(v->p); free(v->lku); free(v->dir); free(v->sub); free(v->stem); free(v->aside); free(v); }
 int vvr_refresh(Vvr *v, char *err, size_t errlen) {
     VU_ERR;
     if (!vvl_moved(v->p)) return VU_OK;
@@ -254,6 +312,7 @@ static int vvr_paths(Vvr *v, uint64_t version, char ***paths, uint32_t *n, char 
 static int vvr_chain(Vvr *v, uint64_t version, VvdChain *c, char *err, size_t errlen) {
     char **p; uint32_t n;
     memset(c, 0, sizeof *c);
+    VVF_NOT(v);
     if (v->kind == VVR_SET) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "a set of partition files has no single tables here: export the version, or open its lookup file");
     int rc = vvr_paths(v, version, &p, &n, err, errlen);
     if (rc) return rc;
@@ -419,6 +478,7 @@ int vvr_path(Vvr *v, const char *name, char **path, int *temporary, char *err, s
 int vvr_export(Vvr *v, uint64_t version, const char *path, int mode, char *err, size_t errlen) {
     VVR_BEGIN(v);
     if (v->kind == VVR_SET) return vvs_out(v, version, path, mode, err, errlen);
+    if (v->kind == VVR_FILE) return vvf_out(v, version, path, mode, err, errlen);
     VuStage s;
     char **p; uint32_t n;
     int rc = vvr_paths(v, version, &p, &n, err, errlen);
@@ -454,8 +514,9 @@ static int vvr_path_go(Vvr *v, const char *name, char **path, int *temporary, ch
         number = x->newest;
     } else if ((rc = vvr_find(v, name, &number, err, errlen))) return rc;
     const VvlVersion *x = vvr_ver(v, number);
-    if (v->kind == VVR_SET || x->flags & VVL_V_COMPLETE) return vvr_file(v, x->file, path, err, errlen);
+    if (v->kind == VVR_SET || (x->flags & VVL_V_COMPLETE && v->kind != VVR_FILE)) return vvr_file(v, x->file, path, err, errlen);
     char *tmp = vvr_tmp(v, "view");
+    if (tmp && v->kind == VVR_FILE) { char *t = vvr_cat(tmp, "-", v->stem); free(tmp); tmp = t; }      /* what it is, other programs see by the name */
     if (!tmp) return vu_fail(err, errlen, VU_E_IO, "no random bytes");
     if ((rc = vvr_export(v, number, tmp, VU_CREATE, err, errlen))) { vvr_drop_file(tmp); free(tmp); return rc; }
     *path = tmp; *temporary = 1;
@@ -477,6 +538,8 @@ int vvr_init(const char *path, const VvrInit *o, Vvr **out, char *err, size_t er
     if (!path || !*path) return vu_fail(err, errlen, VU_E_ARG, "which dataset?");
     const char *branch = o->branch ? o->branch : "main", *author = o->author ? o->author : "", *note = o->note ? o->note : "";
     if (!vvl_name_ok(branch, strlen(branch))) return vu_fail(err, errlen, VU_E_ARG, "'%s' cannot be the name of a branch", branch);
+    if (vvr_any(path)) return vvf_init(path, o, out, err, errlen);
+    if (!vvr_ends(path, ".vcol") && !vvr_ends(path, ".ptn.lku") && vvr_beside(path)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s belongs to the data beside it: keep versions of those", path);
     const int kind = vvr_ends(path, ".ptn.lku") ? VVR_SET : vr_is(path) > 0 ? VVR_DATABASE : VVR_TABLE;
     int rc = vu_exists(path);
     if (rc != 1) return rc ? vu_fail(err, errlen, rc, "%s cannot be read", path) : vu_fail(err, errlen, VU_E_NOTFOUND, "%s is not there", path);
@@ -905,6 +968,7 @@ int vvr_commit(Vvr *v, const VvrCommit *o, uint64_t *version, char *err, size_t 
     char *path = NULL;
     memset(&h, 0, sizeof h);
     if ((rc = vvr_branch_lock(v, (uint32_t)b, &l, err, errlen))) return rc;
+    if (v->kind == VVR_FILE) { rc = vvf_commit(v, o, version, err, errlen); w5box_unlock(&l); return rc; }
     const uint64_t w = vvl_branches(v->p, NULL)[b].work;
     if (vvm_waits(v, (uint32_t)b)) rc = vu_fail(err, errlen, VU_E_CONFLICT, "a merge into this branch waits for decisions: finish or stop it first");
     else if (w == VVL_NONE) rc = 1;                                   /* nobody has changed anything */
@@ -918,8 +982,32 @@ int vvr_commit(Vvr *v, const VvrCommit *o, uint64_t *version, char *err, size_t 
     vvr_let_go(&h);
     w5box_unlock(&l);
     free(path);
+    v->broken = rc == VU_E_CORRUPT;                                   /* vvr_back does not throw away what could not be kept */
     return rc;
 }
+/* a damaged file stays, with what stands beside it, under another name: "shop (damaged).vcol" */
+static int vvr_put_aside(Vvr *v, const char *path, char *err, size_t errlen) {
+    const char *dot = strrchr(v9_base(path), '.');
+    const size_t n = dot ? (size_t)(dot - path) : strlen(path);
+    char *stem = vu_dup(path, n), *to = NULL;
+    W5Lock l;
+    int rc = vu_lock(path, 10000, &l, err, errlen);
+    if (rc) { free(stem); return rc; }
+    for (int k = 1; k < 1000; k++) {
+        char add[40];
+        V9Stat st;
+        if (k == 1) snprintf(add, sizeof add, " (damaged)"); else snprintf(add, sizeof add, " (damaged %d)", k);
+        free(to); to = vvr_cat(stem, add, path + n);
+        if (v9_stat(to, &st)) break;
+    }
+    if (rename(path, to)) rc = errno == EACCES || errno == EBUSY ? vu_fail(err, errlen, VU_E_BUSY, "%s is open in another program: close it there, and try again. Nothing was changed", path) : VU_SYS(path);
+    else { char *a = vvr_cat(path, ".wal", ""), *b = vvr_cat(to, ".wal", ""); (void)rename(a, b); free(a); free(b); }
+    vu_unlock(&l);
+    if (!rc) { free(v->aside); v->aside = v9_strdup(v9_base(to)); }
+    free(stem); free(to);
+    return rc;
+}
+const char *vvr_aside(const Vvr *v) { return v ? v->aside : NULL; }
 /* one table of the working file as in this version. as: beside it, under this name */
 static int vvr_table_back(Vvr *v, uint64_t version, const char *as, const char *path, const char *database, const char *table, char *err, size_t errlen) {
     VvdChain c;
@@ -965,7 +1053,8 @@ int vvr_discard(Vvr *v, const char *branch, const char *database, const char *ta
     W5Lock l;
     int rc = vvr_branch_lock(v, (uint32_t)b, &l, err, errlen);
     if (rc) return rc;
-    if (table && *table && v->kind == VVR_DATABASE) {
+    if (v->kind == VVR_FILE) rc = vvf_back(v, vvl_branches(v->p, NULL)[b].newest, 1, err, errlen);
+    else if (table && *table && v->kind == VVR_DATABASE) {
         char *path = NULL;
         const uint64_t w = vvl_branches(v->p, NULL)[b].work;
         if (w != VVL_NONE && !(rc = vvr_file(v, w, &path, err, errlen))) rc = vvr_table_back(v, vvl_branches(v->p, NULL)[b].newest, NULL, path, database, table, err, errlen);
@@ -987,7 +1076,21 @@ int vvr_back(Vvr *v, uint64_t version, const char *database, const char *table, 
     char *path = NULL, *tmp = NULL;
     PlkFile now;
     int changed;
-    if (vvm_waits(v, (uint32_t)b)) rc = vu_fail(err, errlen, VU_E_CONFLICT, "a merge into this branch waits for decisions: finish or stop it first");
+    if (v->kind == VVR_FILE) rc = vvf_back(v, version, 0, err, errlen);
+    else if (vvm_waits(v, (uint32_t)b)) rc = vu_fail(err, errlen, VU_E_CONFLICT, "a merge into this branch waits for decisions: finish or stop it first");
+    else if (v->kind != VVR_SET && !(table && *table) && vvl_branches(v->p, NULL)[b].work != VVL_NONE) {      /* as a whole. What is there now may be damaged, or gone */
+        const PlkFile *w = &vvl_files(v->p, NULL)[vvl_branches(v->p, NULL)[b].work];
+        char *name = vu_dup(vvl_text(v->p, w->name_off), w->name_len), *full = vvr_full(v, name);
+        V9Stat st;
+        const int there = !v9_stat(full, &st);
+        if (there && !v->broken) { rc = vvr_work_bytes(v, (uint32_t)b, &path, &now, &changed, err, errlen); if (rc == VU_E_CORRUPT || (rc && vu_is_vcol(full) != 1)) { v->broken = 1; rc = VU_OK; } }
+        free(path); path = full; free(name);
+        if (!rc && !(tmp = tmp_name(path, "next"))) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
+        if (!rc) rc = vvr_export(v, version, tmp, VU_CREATE, err, errlen);      /* whole, before the other one is touched */
+        if (!rc && there && v->broken) rc = vvr_put_aside(v, path, err, errlen);
+        if (!rc && (rc = vvr_swap(v, path, there && !v->broken ? &now : NULL, tmp, err, errlen)) && v->aside && v->broken) { char *old = vvr_cat(v->dir, v->aside, ""); if (v9_stat(path, &st) && !rename(old, path)) { free(v->aside); v->aside = NULL; } free(old); }
+        if (!rc) v->broken = 0;
+    }
     else if (!(rc = vvr_work_locked(v, (uint32_t)b, &path, err, errlen))) {
         if (v->kind == VVR_DATABASE && table && *table) rc = vvr_table_back(v, version, as, path, database, table, err, errlen);
         else if (v->kind == VVR_SET) rc = vvs_out(v, version, path, VU_REPLACE, err, errlen);
@@ -1071,6 +1174,7 @@ static int vvr_branch_drop(Vvr *v, uint32_t b, int force, char *err, size_t errl
 }
 int vvr_branch(Vvr *v, const VvrBranch *o, char *err, size_t errlen) {
     VVR_BEGIN(v);
+    VVF_NOT(v);
     int rc;
     if (o->what == VVR_B_NEW) {
         uint64_t from;
@@ -1175,6 +1279,7 @@ int vvr_status(Vvr *v, const char *branch, WJBuf *out, int *changed, char *err, 
     VVR_BEGIN(v);
     const int64_t b = vvr_branch_row(v, branch, err, errlen);
     if (b < 0) return VU_E_NOTFOUND;
+    if (v->kind == VVR_FILE) return vvf_status(v, out, changed, err, errlen);
     char *path = NULL;
     PlkFile f;
     int ch = 0, rc = vvr_work_bytes(v, (uint32_t)b, &path, &f, &ch, err, errlen);      /* compared below */
@@ -1238,6 +1343,7 @@ static void vvr_version_json(Vvr *v, const VvlVersion *x, WJBuf *out) {
     vu_f(out, ",\"complete\":%s,\"checkpoint\":%s,\"keep\":%s,\"removed\":%s,\"steps\":%llu,\"rows\":%llu,\"tables\":%u,\"columns\":%u,\"bytes\":%llu,\"file_bytes\":%llu", x->flags & VVL_V_COMPLETE ? "true" : "false",
          x->flags & VVL_V_CHECKPOINT ? "true" : "false", x->flags & VVL_V_KEEP ? "true" : "false", x->flags & VVL_V_REMOVED ? "true" : "false", VVD_U(x->steps), VVD_U(x->rows), x->tables, x->columns, VVD_U(x->bytes),
          VVD_U(vvl_files(v->p, NULL)[x->file].size));
+    if (v->kind == VVR_FILE) { vu_s(out, ","); vvf_say(&vvl_files(v->p, NULL)[x->file], out); }
     vu_s(out, ",\"branches\":[");
     for (uint64_t k = 0, put = 0; k < nb; k++) if (!(b[k].flags & (VVL_B_REMOVED | VVL_B_STASH)) && b[k].newest == x->number) { if (put++) vu_s(out, ","); vvr_qn(out, vvl_text(v->p, b[k].name_off), b[k].name_len); }
     vu_s(out, "],\"labels\":[");
@@ -1391,6 +1497,7 @@ static int vvr_places(W5Many *a, W5Many *b, const char *key, const char *pa, con
 }
 int vvr_compare(Vvr *v, uint64_t a, uint64_t b, const char *work, const char *database, const char *table, int rows, uint64_t most, WJBuf *out, char *err, size_t errlen) {
     VVR_BEGIN(v);
+    if (v->kind == VVR_FILE) return vvf_compare(v, a, b, out, err, errlen);
     VvdChain x, y;
     VvdState to;
     char *path = NULL;

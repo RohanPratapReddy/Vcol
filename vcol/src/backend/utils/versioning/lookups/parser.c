@@ -72,7 +72,7 @@ int vvl_id_get(const uint8_t in[32], VvlId *o, char *err, size_t errlen) {
     VU_ERR;
     memset(o, 0, sizeof *o);
     if (box_crc(in, 28) != plk_g32(in + 28)) return VVL_BAD("the version id is damaged: its CRC is wrong");
-    if (in[25] != 1 || in[26] || in[27] || !in[24] || in[24] > 3) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "a version id of kind %u, form %u: a later program wrote it", in[24], in[25]);
+    if (in[25] != 1 || in[26] || in[27] || !in[24] || in[24] > 4) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "a version id of kind %u, form %u: a later program wrote it", in[24], in[25]);
     o->number = pgen_get64(in); memcpy(o->family, in + 8, 16); o->kind = in[24]; o->form = in[25];
     return VU_OK;
 }

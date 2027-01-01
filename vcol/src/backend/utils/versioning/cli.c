@@ -305,7 +305,8 @@ static int vv_init(Vv *a) {
     else {
         VvJ j;
         vv_load(&j, &b);
-        vv_p(a, "version 1 on "); vv_text(a, &j, j.x, "branch"); vv_p(a, ", %lld rows\n", (long long)vv_num(&j, j.x, "rows"));
+        if (vvr_kind(a->v) == VVR_FILE) { vv_p(a, "version 1, "); vv_size(a, vv_num(&j, j.x, "size")); vv_p(a, "\n"); vv_note(a, "kept in the folder %s.kept. The file itself stays as it is", a->pos[0]); }
+        else { vv_p(a, "version 1 on "); vv_text(a, &j, j.x, "branch"); vv_p(a, ", %lld rows\n", (long long)vv_num(&j, j.x, "rows")); }
         wj_free(&j.d);
     }
     free(b.p);
@@ -321,6 +322,7 @@ static int vv_status(Vv *a) {
         uint64_t open = 0;
         vv_load(&j, &b);
         const int64_t t = vv_at(&j, j.x, "tables"), u = vv_at(&j, j.x, "unnamed");
+        if (vvr_kind(a->v) == VVR_FILE) { vv_p(a, vv_yes(&j, j.x, "changed") ? "version %lld, changed since: " : "version %lld, unchanged: ", (long long)vv_num(&j, j.x, "version")); vv_size(a, vv_num(&j, j.x, "size")); vv_p(a, ", "); vv_time(a, vv_num(&j, j.x, "mtime")); vv_p(a, "\n"); wj_free(&j.d); free(b.p); return changed ? 1 : 0; }
         vv_p(a, "on "); vv_text(a, &j, j.x, "branch"); vv_p(a, ", version %lld\n", (long long)vv_num(&j, j.x, "version"));
         if (!vv_none(&j, j.x, "prime")) { vv_p(a, "%lld forward, %lld backward of ", (long long)vv_num(&j, j.x, "forward"), (long long)vv_num(&j, j.x, "backward")); vv_text(a, &j, j.x, "prime"); vv_p(a, "\n"); }
         if (vv_yes(&j, j.x, "merge") && !vvr_conflicts(a->v, vv_pos(a, 0), &c, &open, a->err, sizeof a->err)) vv_p(a, "a merge is open, %llu to decide (conflicts, resolve, finish, or stop)\n", (unsigned long long)open);
@@ -333,10 +335,13 @@ static int vv_status(Vv *a) {
     return changed ? 1 : 0;
 }
 static void vv_version(Vv *a, const VvJ *j, int64_t x) {              /* one line */
-    vv_p(a, "%lld  ", (long long)vv_num(j, x, "version")); vv_time(a, vv_num(j, x, "time")); vv_p(a, "  "); vv_text(a, j, x, "branch");
+    vv_p(a, "%lld  ", (long long)vv_num(j, x, "version")); vv_time(a, vv_num(j, x, "time")); vv_p(a, "  ");
+    const int file = vvr_kind(a->v) == VVR_FILE;
+    if (file && vv_yes(j, x, "removed")) { vv_p(a, "(was dropped)\n"); return; }
+    if (file) vv_size(a, vv_num(j, x, "size")); else vv_text(a, j, x, "branch");
     static const char *const lists[2] = {"branches", "labels"};
     int put = 0;
-    for (int w = 0; w < 2; w++) {
+    for (int w = file; w < 2; w++) {
         const int64_t l = vv_at(j, x, lists[w]);
         int64_t c = l + 1;
         for (uint64_t k = 0; k < vv_len(j, l); k++, c = (int64_t)wj_next(&j->d, (uint64_t)c)) { vv_p(a, put ? ", " : "  ["); if (w) vv_p(a, "label "); vv_node(a, j, c); put = 1; }
@@ -413,6 +418,7 @@ static int vv_show(Vv *a) {
         if (!vv_empty(&j, j.x, "note")) { vv_text(a, &j, j.x, "note"); vv_p(a, "\n"); }
         if (vv_none(&j, j.x, "parent")) vv_p(a, "the first one"); else vv_p(a, "after %lld", (long long)vv_num(&j, j.x, "parent"));
         if (!vv_none(&j, j.x, "second")) vv_p(a, ", merged with %lld", (long long)vv_num(&j, j.x, "second"));
+        if (vvr_kind(a->v) == VVR_FILE) { vv_p(a, "; "); vv_size(a, vv_num(&j, j.x, "size")); vv_p(a, ", last saved "); vv_time(a, vv_num(&j, j.x, "mtime")); vv_p(a, "\nSHA-256 "); vv_text(a, &j, j.x, "sha256"); vv_p(a, "\n"); wj_free(&j.d); free(b.p); return 0; }
         vv_p(a, "; %lld rows in %lld table%s, ", (long long)vv_num(&j, j.x, "rows"), (long long)vv_num(&j, j.x, "tables"), vv_num(&j, j.x, "tables") == 1 ? "" : "s");
         vv_text(a, &j, j.x, "file"); vv_p(a, " has "); vv_size(a, vv_num(&j, j.x, "file_bytes"));
         if (vv_yes(&j, j.x, "complete")) vv_p(a, ", complete\n"); else vv_p(a, ", %lld diff%s over a complete one\n", (long long)vv_num(&j, j.x, "steps"), vv_num(&j, j.x, "steps") == 1 ? "" : "s");
@@ -466,7 +472,10 @@ static int vv_compare(Vv *a) {
         VvJ j;
         vv_load(&j, &b);
         const int64_t r = vv_at(&j, j.x, "rows");
-        if (!rc) vv_p(a, "nothing is different\n"); else vv_changes(a, &j, vv_at(&j, j.x, "tables"), "");
+        if (rc && vvr_kind(a->v) == VVR_FILE) {
+            static const char *const side[2] = {"before", "after"};
+            for (int k = 0; k < 2; k++) { const int64_t z = vv_at(&j, j.x, side[k]); vv_p(a, "%-8s", side[k]); vv_size(a, vv_num(&j, z, "size")); vv_p(a, ", last saved "); vv_time(a, vv_num(&j, z, "mtime")); vv_p(a, "\n"); }
+        } else if (!rc) vv_p(a, "nothing is different\n"); else vv_changes(a, &j, vv_at(&j, j.x, "tables"), "");
         int64_t t = r + 1;
         for (uint64_t k = 0; k < vv_len(&j, r); k++, t = (int64_t)wj_next(&j.d, (uint64_t)t)) {
             const int64_t p = vv_at(&j, t, "places");
@@ -546,6 +555,7 @@ static int vv_commit(Vv *a) {
     else {
         VvJ j;
         vv_load(&j, &b);
+        if (vvr_kind(a->v) == VVR_FILE) { vv_p(a, "version %llu, ", (unsigned long long)x); vv_size(a, vv_num(&j, j.x, "size")); vv_p(a, "\n"); wj_free(&j.d); free(b.p); return 0; }
         vv_p(a, "version %llu on ", (unsigned long long)x); vv_text(a, &j, j.x, "branch"); vv_p(a, ", %s, ", vv_yes(&j, j.x, "complete") ? "complete" : "diff"); vv_size(a, vv_num(&j, j.x, "file_bytes")); vv_p(a, "\n");
         vv_changes(a, &j, vv_at(&j, j.x, "changes"), "  ");
         wj_free(&j.d);
@@ -820,6 +830,43 @@ static int vv_keep(Vv *a) {
     if (strcmp(s, "on") && strcmp(s, "off")) return vv_say(a, VU_E_ARG, "on or off");
     return (rc = vvr_keep(a->v, x, !strcmp(s, "on"), a->err, sizeof a->err)) ? VV_BAD(a, rc) : 0;
 }
+/* the file as it was then. What it is now is kept first, and the result is a version too: nothing gets lost by it */
+static int vv_back(Vv *a) {
+    uint64_t x, n = VVR_NONE;
+    char note[80];
+    const char *author = vv_author(a);
+    int rc = vv_find(a, 0, &x);
+    if (rc) return rc;
+    V9Stat st;
+    snprintf(note, sizeof note, "before going back to version %llu", (unsigned long long)x);
+    const int gone = v9_stat(a->pos[0], &st) != 0;      /* it was deleted: there is nothing to keep, and it comes back */
+    const VvrCommit was = {.note = note, .author = author};
+    if (!gone && (rc = vvr_commit(a->v, &was, &n, a->err, sizeof a->err)) < 0) {
+        if (rc != VU_E_CORRUPT || vvr_kind(a->v) == VVR_FILE) return VV_BAD(a, rc);
+        a->err[0] = 0;                                                /* it is damaged: it stays beside the whole one */
+    }
+    if (!gone && !rc) vv_note(a, "what it was until now is version %llu", (unsigned long long)n);
+    if ((rc = vvr_back(a->v, x, NULL, NULL, NULL, a->err, sizeof a->err))) return VV_BAD(a, rc);
+    if (vvr_aside(a->v)) vv_note(a, "the damaged file is %s now", vvr_aside(a->v));
+    char again[80];
+    snprintf(again, sizeof again, "version %llu again", (unsigned long long)x);
+    const VvrCommit now = {.note = a->opt[VO_NOTE] ? a->opt[VO_NOTE] : again, .author = author};
+    if ((rc = vvr_commit(a->v, &now, &n, a->err, sizeof a->err)) < 0) return VV_BAD(a, rc);
+    if (rc == 1 && (rc = vvr_find(a->v, "", &n, a->err, sizeof a->err))) return VV_BAD(a, rc);
+    if (a->opt[VO_JSON]) vv_p(a, "{\"version\":%llu}\n", (unsigned long long)n); else vv_p(a, "as in version %llu, and that is version %llu now\n", (unsigned long long)x, (unsigned long long)n);
+    return 0;
+}
+static int vv_drop(Vv *a) {
+    uint64_t x;
+    int rc = vv_find(a, 0, &x);
+    if (rc) return rc;
+    if (!vv_sure(a, "This version goes for good")) return 2;
+    return (rc = vvr_drop(a->v, x, a->err, sizeof a->err)) ? VV_BAD(a, rc) : 0;
+}
+static int vv_follow(Vv *a) {
+    const int rc = vvr_follow(a->pos[0], vv_pos(a, 0), a->err, sizeof a->err);
+    return rc ? VV_BAD(a, rc) : 0;
+}
 static int vv_care(Vv *a) {
     VvrResult r;
     memset(&r, 0, sizeof r);
@@ -915,6 +962,9 @@ static const VvCmd vv_cmds[] = {
     {"label", "[NAME [VERSION]] [--list] [--delete]", "names for versions", 0, 2, VVO(VO_LIST) | VVO(VO_DELETE), vv_label},
     {"export", "VERSION NEW.vcol", "a version as an ordinary file", 2, 2, VVO(VO_FORCE), vv_export},
     {"complete", "VERSION", "a complete file instead of a diff, read faster", 1, 1, 0, vv_complete},
+    {"back", "VERSION [-m NOTE]", "the file as it was then; what it is now is kept first", 1, 1, VVO(VO_NOTE) | VVO(VO_AUTHOR), vv_back},
+    {"drop", "VERSION", "one old version goes (files that are no Vcol files)", 1, 1, 0, vv_drop},
+    {"follow", "OLDNAME", "the file was called so before: its versions come along", 1, 1, 0, vv_follow},
     {"keep", "VERSION [on|off]", "clean never takes it", 1, 2, 0, vv_keep},
     {"clean", "[--days 30] [--dry-run] [--deep] | --purge [-t TABLE] -w CONDITION", "removes versions that nothing reaches; or rows from every version", 0, 0, VV_T | VVO(VO_DAYS) | VVO(VO_DRY) | VVO(VO_DEEP) | VVO(VO_PURGE) | VVO(VO_WHERE), vv_care},
     {"limits", "[--diffs N] [--percent P]", "when a version becomes complete", 0, 0, VVO(VO_DIFFS) | VVO(VO_PERCENT), vv_limits},
@@ -933,7 +983,7 @@ static void vv_help(FILE *f, const char *as, const VvCmd *c) {
         }
         return;
     }
-    fprintf(f, "%s FILE WHAT ...      versions and branches of a dataset. FILE: sales.vcol, a database file, or a set (*.ptn.lku)\n\n", as);
+    fprintf(f, "%s FILE WHAT ...      versions of a file. FILE: any file (report.docx, photo.jpg); with branches too: sales.vcol, a database file, or a set (*.ptn.lku)\n\n", as);
     for (size_t k = 0; k < VV_NCMD; k++) fprintf(f, "  %-10s %s\n", vv_cmds[k].name, vv_cmds[k].what);
     fprintf(f, "\nA version is called by its number (7), its branch (dev), its label (\"release 1\"), or dev~2: two before the newest.\nReading commands of vcol take it behind the file: vcol cat sales.vcol@dev\n%s FILE WHAT --help says more\n", as);
 }
@@ -964,8 +1014,11 @@ static int vv_main(int argc, const char *const *argv, const char *as, FILE *out,
     const uint32_t given = a.n > 2 ? a.n - 2 : 0;
     if (given < c->least || given > c->most) return vv_say(&a, VU_E_ARG, "%s FILE %s %s", as, c->name, c->use);
     for (int k = 0; k < VO_N; k++) if ((seen & VVO(k)) && !((c->opts | VV_ALL) & VVO(k))) return vv_say(&a, VU_E_ARG, "%s has no option --%s", c->name, vv_opts[k].name);
-    if (c->run != vv_init && c->run != vv_rebuild && (rc = vvr_open(a.pos[0], &a.v, a.err, sizeof a.err))) { rc = VV_BAD(&a, rc); if (rc == 4 && vu_exists(a.pos[0]) == 1) vv_note(&a, "%s %s init begins them", as, a.pos[0]); return rc; }
-    rc = c->run(&a);
+    if (c->run != vv_init && c->run != vv_rebuild && c->run != vv_follow && (rc = vvr_open(a.pos[0], &a.v, a.err, sizeof a.err))) { rc = VV_BAD(&a, rc); if (rc == 4 && vu_exists(a.pos[0]) == 1) vv_note(&a, "%s %s init begins them", as, a.pos[0]); return rc; }
+    static const char *const both = " init status log show commit export path label keep compare discard back drop follow verify clean rebuild complete ";      /* what there is for any file */
+    char name[40];
+    snprintf(name, sizeof name, " %s ", c->name);
+    if (a.v && vvr_kind(a.v) == VVR_FILE && !strstr(both, name)) rc = vv_say(&a, VU_E_ARG, "%s: this is a file without tables. It has one row of versions, no branches, and nothing that could be merged", c->name); else rc = c->run(&a);
     vvr_close(a.v);
     if (a.out.n && fwrite(a.out.p, 1, (size_t)a.out.n, out) != (size_t)a.out.n && !rc) rc = 3;
     free(a.out.p);

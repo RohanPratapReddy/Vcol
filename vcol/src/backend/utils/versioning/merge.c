@@ -886,6 +886,7 @@ static void vvm_add_step(VvmWait *w, uint64_t c, uint64_t b, uint64_t second, ui
 }
 int vvr_merge(Vvr *v, const VvrMerge *o, VvrResult *r, char *err, size_t errlen) {
     VVR_BEGIN(v);
+    VVF_NOT(v);
     W5Lock l;
     uint32_t b = 0;
     int rc = vvm_begin(v, o, 0, &b, &l, r, err, errlen);
@@ -935,6 +936,7 @@ int vvr_merge(Vvr *v, const VvrMerge *o, VvrResult *r, char *err, size_t errlen)
     return rc;
 }
 static int vvm_one(Vvr *v, const VvrMerge *o, int op, VvrResult *r, char *err, size_t errlen) {
+    if (v && v->kind == VVR_FILE) return vvf_no(err, errlen);
     VVR_BEGIN(v);
     W5Lock l;
     uint32_t b = 0;
@@ -959,6 +961,7 @@ int vvr_pick(Vvr *v, const VvrMerge *o, VvrResult *r, char *err, size_t errlen) 
 int vvr_revert(Vvr *v, const VvrMerge *o, VvrResult *r, char *err, size_t errlen) { return vvm_one(v, o, VVM_REVERT, r, err, errlen); }
 int vvr_rebase(Vvr *v, const VvrMerge *o, VvrResult *r, char *err, size_t errlen) {
     VVR_BEGIN(v);
+    VVF_NOT(v);
     W5Lock l;
     uint32_t b = 0, prime;
     uint64_t onto = VVL_NONE;
@@ -995,6 +998,7 @@ int vvr_rebase(Vvr *v, const VvrMerge *o, VvrResult *r, char *err, size_t errlen
 }
 int vvr_squash(Vvr *v, const VvrMerge *o, VvrResult *r, char *err, size_t errlen) {
     VVR_BEGIN(v);
+    VVF_NOT(v);
     if (v->kind == VVR_SET) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "versions of a set of partition files share their files already: there is nothing to win by a squash");
     W5Lock l;
     uint32_t b = 0;
@@ -1038,6 +1042,7 @@ static int64_t vvm_stash_row(Vvr *v, uint32_t branch, const char *name, char *er
 }
 int vvr_stash(Vvr *v, int what, const char *branch, const char *name, const char *note, VvrResult *r, char *err, size_t errlen) {
     VVR_BEGIN(v);
+    VVF_NOT(v);
     if (r) { memset(r, 0, sizeof *r); r->version = VVR_NONE; }
     if (v->kind == VVR_SET) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "not for sets of partition files: make a branch and commit there");
     const int64_t b = vvr_branch_row(v, branch, err, errlen);
@@ -1105,6 +1110,7 @@ int vvr_stash(Vvr *v, int what, const char *branch, const char *name, const char
 
 int vvr_conflicts(Vvr *v, const char *branch, WJBuf *out, uint64_t *open, char *err, size_t errlen) {
     VVR_BEGIN(v);
+    VVF_NOT(v);
     const int64_t b = vvr_branch_row(v, branch, err, errlen);
     if (b < 0) return VU_E_NOTFOUND;
     if (open) *open = 0;
@@ -1121,6 +1127,7 @@ int vvr_conflicts(Vvr *v, const char *branch, WJBuf *out, uint64_t *open, char *
 }
 int vvr_resolve(Vvr *v, const VvrResolve *o, uint64_t *left, char *err, size_t errlen) {
     VVR_BEGIN(v);
+    VVF_NOT(v);
     if (!o || (o->take != VVR_OURS && o->take != VVR_THEIRS && !o->value)) return vu_fail(err, errlen, VU_E_ARG, "ours, theirs or a value?");
     const int64_t b = vvr_branch_row(v, o->branch, err, errlen);
     if (b < 0) return VU_E_NOTFOUND;
@@ -1152,6 +1159,7 @@ int vvr_resolve(Vvr *v, const VvrResolve *o, uint64_t *left, char *err, size_t e
 }
 int vvr_finish(Vvr *v, const char *branch, VvrResult *r, char *err, size_t errlen) {
     VVR_BEGIN(v);
+    VVF_NOT(v);
     if (r) { memset(r, 0, sizeof *r); r->version = VVR_NONE; }
     const int64_t b = vvr_branch_row(v, branch, err, errlen);
     if (b < 0) return VU_E_NOTFOUND;
@@ -1170,6 +1178,7 @@ int vvr_finish(Vvr *v, const char *branch, VvrResult *r, char *err, size_t errle
 }
 int vvr_stop(Vvr *v, const char *branch, char *err, size_t errlen) {
     VVR_BEGIN(v);
+    VVF_NOT(v);
     const int64_t b = vvr_branch_row(v, branch, err, errlen);
     if (b < 0) return VU_E_NOTFOUND;
     W5Lock l;

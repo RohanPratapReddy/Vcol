@@ -2449,6 +2449,7 @@ int vac_put(Vac *a, const VacPut *item, uint64_t n, const VacPack *o, VacReport 
                 const int there = !vax_path(vac_ix(a), e->path, &folder, &file, why, sizeof why);
                 if (!there) need |= VCOL_MAY_CREATE; else if (e->kind != VAC_FOLDER) need |= file == VAC_NONE ? VCOL_MAY_CREATE : VCOL_MAY_UPDATE;
                 if (e->kind == VAC_FILE && there && file != VAC_NONE) in[e->in].old = vac_ix(a)->file[file].content;
+                else if (e->kind == VAC_FILE && n == 1 && op->put.n == 1 && item[0].like && !vax_path(vac_ix(a), item[0].like, &folder, &file, why, sizeof why) && file != VAC_NONE) in[e->in].old = vac_ix(a)->file[file].content;
             }
             if (!rc) rc = vac_allows(a, need, err, errlen);
             vap_begin(&op->job, o, a, total, &r);

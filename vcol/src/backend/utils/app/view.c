@@ -41,7 +41,7 @@ static int wap_view_file(Wap *a, const char *text, uint64_t folder, const char *
     const int is = !v9_stat(*path, &st);
     if (!wap_viewable(wap_tail(rel)) || strstr(rel, ".take-")) rc = vu_fail(err, errlen, VU_E_PERM, "this file is not shown here");
     else if (is && !V9_ISREG(st.st_mode)) rc = vu_fail(err, errlen, VU_E_ARG, "%s: this is no file", rel);
-    else if (!is && !make) rc = vu_fail(err, errlen, VU_E_NOTFOUND, "%s: there is no such file", rel);
+    else if (!is && !make && !vvr_kept(*path)) rc = vu_fail(err, errlen, VU_E_NOTFOUND, "%s: there is no such file", rel);      /* deleted, with versions: a place "@7:" of it is still looked at */
     else if (make && wap_of_vcol(wap_tail(rel))) rc = vu_fail(err, errlen, VU_E_ARG, "%s: this is a name for files of Vcol", rel);
     else if (text) {
         if (make == 2 && is) need |= RG_DROP;
@@ -102,12 +102,19 @@ static int wap_view_open(WapViews *w, Wap *a, const char *text, WapLooks *q, WJB
     int rc = wap_view_file(a, text, q->folder, q->rel, q->make ? RG_CREATE : RG_SELECT | (q->change ? RG_UPDATE : 0u), q->make, &path, err, errlen); if (rc) { free(copy); return rc; }
     if (copied) { free(path); path = copy; }
     memset(&o, 0, sizeof o); o.program = "none"; o.more = q->json && *q->json ? q->json : NULL; o.kind = q->kind && *q->kind ? q->kind : NULL; o.place = in ? q->place : NULL; o.as = q->as && *q->as ? q->as : NULL; o.password = q->password && *q->password ? q->password : NULL; o.change = q->change; o.make = q->make;
+    char *inner = NULL;
+    if (in && *o.place == '@' && vvr_any(path)) {                     /* "@7:": any file, as it was in version 7: read where it is kept */
+        char *e = NULL, *store = NULL; const unsigned long long n = strtoull(o.place + 1, &e, 10); Vvr *vv = NULL;
+        if (!n || *e != ':' || e[1]) rc = vu_fail(err, errlen, VU_E_ARG, "which version?"); else if (!(rc = vvr_open(path, &vv, err, errlen))) rc = vvf_inside(vv, n, &store, &inner, err, errlen);
+        vvr_close(vv); if (rc) { free(path); return rc; }
+        free(path); path = store; o.place = inner;
+    }
     if (!(rc = vcol_view_open(path, &o, &v->v, err, errlen))) {
         v->no = q->view; v->folder = (uint32_t)q->folder; v->rel = q->rel; q->rel = NULL; v->place = in ? q->place : NULL; if (in) q->place = NULL; v->change = q->change || q->make; v->copied = copied;
         if (!(rc = vcol_view_ask(v->v, "{\"do\":\"state\"}", 14, &s, err, errlen)) && !(rc = wap_view_say(a, v->rel, in || copied ? 2 : 0, &s, err, errlen))) { wap_view_table(v, &s); vu_f(out, "{\"view\":%llu,\"kind\":\"%s\",\"state\":", VU_U(v->no), vcol_view_kind(v->v)); wjb_put(out, s.p, s.n); vu_s(out, "}"); }
         if (rc) wap_view_shut(v);
     } else v->v = NULL;
-    free(s.p); free(path); return rc;
+    free(s.p); free(path); free(inner); return rc;
 }
 static int wap_view_ask(WapViews *w, Wap *a, const char *text, WapLooks *q, WJBuf *out, char *err, size_t errlen) {
     WapView *v = wap_view_of(w, q->view); char *path = NULL, *to = NULL; WJBuf s = {NULL, 0, 0}; WJDoc d; int rc, save = 0, beside = 0, replace = 0, backup = 0; const int as = q->rel && *q->rel;      /* as: under another name */
