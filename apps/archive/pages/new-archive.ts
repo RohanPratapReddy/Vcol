@@ -9,7 +9,7 @@ import { Meter, RowOf, Rows, Tick } from '../../../packages/common/ui/parts';
 import { VcolError } from '../../../packages/common/wire/connection';
 import { Place, aboveOf, nameOf, under } from '../../../packages/common/wire/link';
 import type { ArchiveUse } from '../archive';
-import type { Report } from '../model';
+import { type Report, larger } from '../model';
 
 /** A folder becomes one file; it appears only when all of it is proved. */
 @Component({
@@ -63,7 +63,7 @@ import type { Report } from '../model';
         <div class="center">
           <span class="ring"><v-icon name="pack" /></span>
           <h1>{{ name() }} is there</h1>
-          <p>{{ files(report()!.files) }}, {{ size(report()!.bytes) }}, packed in {{ size(took()) }}{{ took() > report()!.bytes ? ': too small to become smaller, the archive itself takes a few kB.' : ': ' + percent(took(), report()!.bytes) + ' of its size.' }}{{ report()!.notes.length ? ' ' + files(report()!.notes.length) + ' could not be read and are not in it.' : '' }}</p>
+          <p>{{ files(report()!.files) }}, {{ size(report()!.bytes) }}, packed in {{ size(took()) }}{{ took() > report()!.bytes ? ': ' + larger(report()!.bytes) + '.' : ': ' + percent(took(), report()!.bytes) + ' of its size.' }}{{ report()!.notes.length ? ' ' + files(report()!.notes.length) + ' could not be read and are not in it.' : '' }}</p>
           <div class="line"><button type="button" class="btn main" (click)="show()">Open it</button><button type="button" class="btn" (click)="close()">Done</button></div>
           @if (report()!.notes.length) {
             <div class="wide">
@@ -97,6 +97,7 @@ export class NewArchive {
   protected readonly total = signal(0);
   protected readonly phase = signal('');
   protected readonly report = signal<Report | null>(null);
+  protected readonly larger = larger;
   /** The size of the finished file. */
   protected readonly took = signal(0);
   protected stop = new AbortController();

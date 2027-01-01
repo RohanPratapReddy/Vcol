@@ -35,6 +35,8 @@ export interface Report {
   readonly packed: number;
   readonly notes: readonly Note[];
 }
+/** Why an archive is larger than what is in it. Its lists take a few kB: that counts only when there is little in it. */
+export const larger = (bytes: number): string => (bytes < 1 << 20 ? 'too small to become smaller, the archive itself takes a few kB' : 'these files cannot be packed smaller');
 export interface GrepHit {
   readonly path: string;
   readonly line: number;
