@@ -240,6 +240,11 @@ static int vlb_glue(int lang, const WJDoc *d, int64_t x, const char *addon, cons
 void vcol_addon_attach_done(const char *stage) { (void)stage; }       /* attach refuses on Windows and makes no folder */
 #endif
 /* ---------------------------------------------------------------- the folder */
+#ifdef __APPLE__
+#define VLB_CC "clang++"                                             /* g++ of macOS is clang under another name, and vcol dev takes no stand-ins */
+#else
+#define VLB_CC "g++"
+#endif
 /* lang: python, node (also javascript, typescript), java (also kotlin), ruby, c, cpp (c++), rust. from: the library, a file or a folder. words: a JSON file of the user, or NULL.
  * -> *stage: the folder to give to vcol addon add (free it with vcol_addon_attach_done, then free()), *with: the interpreter or NULL (free()), *addon: NAME-LANG (free()) */
 int vcol_addon_attach(const char *lang, const char *name, const char *from, const char *words, char **stage, char **with, char **addon, char *err, size_t errlen) {
@@ -329,7 +334,7 @@ int vcol_addon_attach(const char *lang, const char *name, const char *from, cons
     if (!rc && L >= 5) {                                              /* glue, built by the user's compiler */
         char glue[PATH_MAX + 8], bin[PATH_MAX + 8], header[200] = "", module[64] = "", libfile[PATH_MAX + 300] = "", tool[16];
         snprintf(glue, sizeof glue, "%s/glue", dir); snprintf(bin, sizeof bin, "%s/bin", dir);
-        snprintf(tool, sizeof tool, "%s", L == 7 ? "rust" : L == 5 ? "gcc" : "g++");
+        snprintf(tool, sizeof tool, "%s", L == 7 ? "rust" : VLB_CC);
         const int64_t hd = vlb_member(&d, x, "header"), cm = vlb_member(&d, x, "compiler");
         if (cm >= 0 && (vlb_str(&d, cm, tool, sizeof tool) || (L == 7 ? strcmp(tool, "rust") : (strcmp(tool, "g++") && strcmp(tool, "clang++") && strcmp(tool, "gcc") && strcmp(tool, "clang")))))
             rc = vlb_no(err, errlen, VU_E_ARG, "\"compiler\" is one of g++, clang++%s", L == 7 ? "; for Rust: rust" : "");

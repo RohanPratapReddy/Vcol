@@ -282,6 +282,21 @@ typedef struct { const char *const *words; const char *in, *input /* a file */, 
 typedef struct { int code, how, more; uint64_t ms; WJBuf text; char ended[400]; } LgxDone;
 static int lgx_heard(void *ctx, const uint8_t *p, size_t n) { LgxDone *r = (LgxDone *)ctx; const uint64_t left = VCOL_CODE_TEXT - r->text.n; if (n > left) { n = (size_t)left; r->more = 1; } wjb_put(&r->text, p, n); return 0; }
 static void lgx_env_set(char ***e, uint32_t *n, const char *key, const char *value) { char *a = vu_join(key, "="); LGX_ADD(*e, *n, vu_join(a, value)); free(a); }
+#ifdef __APPLE__
+/* the Xcode that xcode-select (only root sets it) points to, whatever the name of its folder: /Applications/Xcode_16.4.app, Xcode-beta.app. xcrun, cc and the linker load their parts from it. The folder of the program itself: free(). NULL: none, or the
+ * small package in /Library/Developer, which the launcher lets them read anyway */
+static char *lgx_xcode(void) {
+    char *p = realpath("/var/db/xcode_select_link", NULL), *end = p ? strstr(p, ".app/Contents/Developer") : NULL;
+    if (!end || end[sizeof ".app/Contents/Developer" - 1]) { free(p); return NULL; }
+    end[4] = 0; return p;
+}
+/* where the headers and libraries of macOS are: rustc asks xcrun for it otherwise, which does not find it behind the locks. free(), or NULL */
+static char *lgx_sdk(void) {
+    char *x = lgx_xcode(), *p = x ? vu_path(x, "Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk") : vu_dup("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", 51);
+    free(x); if (p && access(p, R_OK)) { free(p); p = NULL; }
+    return p;
+}
+#endif
 static char **lgx_env(Lgx *l, const LgxDo *d) {
     char **e = NULL, *home = vu_path(l->work, "home"), *tmp = vu_path(l->work, "tmp"), *cargo = vu_path(l->libs, "cargo"), *go = vu_path(l->libs, "go"), *gomod = vu_path(go, "mod"), *gocache = vu_path(home, "go-build"), *py = vu_path(l->libs, "python"), *npm = vu_path(home, "npm"); uint32_t n = 0; WJBuf path = {NULL, 0, 0};
 #ifdef _WIN32
@@ -321,19 +336,13 @@ static char **lgx_env(Lgx *l, const LgxDo *d) {
         lgx_env_set(&e, &n, "PYTHONPATH", py); for (uint32_t k = 0; k < l->c.nenv; k++) LGX_ADD(e, n, vu_dup(l->c.env[k], strlen(l->c.env[k])));
         for (uint32_t k = 0; k < l->c.nsource; k++) { const LgxSource *s = &l->c.source[k]; if (s->lang >= 0 || s != lgx_source(l, s->name)) continue; const char *at = lgx_stored(l, s); char key[80]; snprintf(key, sizeof key, "VCOL_SOURCE_%s", s->name); for (char *p = key; *p; p++) *p = *p == '-' || *p == '.' ? '_' : *p >= 'a' && *p <= 'z' ? (char)(*p - 32) : *p; if (at) lgx_env_set(&e, &n, key, at); }
     }
+#ifdef __APPLE__
+    { char *p = lgx_sdk(); if (p) lgx_env_set(&e, &n, "SDKROOT", p); free(p); }
+#endif
     for (uint32_t k = 0; d->env && d->env[k]; k++) LGX_ADD(e, n, vu_dup(d->env[k], strlen(d->env[k])));
     LGX_ADD(e, n, NULL); free(home); free(tmp); free(cargo); free(go); free(gomod); free(gocache); free(py); free(npm); return e;
 }
 static void lgx_word_path(XtnArgs *a, const char *key, const char *path) { xtn_mine(a, vu_join(key, path)); }
-#ifdef __APPLE__
-/* the Xcode that xcode-select (only root sets it) points to, whatever the name of its folder: /Applications/Xcode_16.4.app, Xcode-beta.app. xcrun, cc and the linker load their parts from it. The folder of the program itself: free(). NULL: none, or the
- * small package in /Library/Developer, which the launcher lets them read anyway */
-static char *lgx_xcode(void) {
-    char *p = realpath("/var/db/xcode_select_link", NULL), *end = p ? strstr(p, ".app/Contents/Developer") : NULL;
-    if (!end || end[sizeof ".app/Contents/Developer" - 1]) { free(p); return NULL; }
-    end[4] = 0; return p;
-}
-#endif
 /* one program, to its end. r->text: free(). An error: it could not be run at all, or was stopped */
 static int lgx_go(Lgx *l, const LgxDo *d, LgxDone *r) {
     LX_E; { const char *as = "built"; for (int t = 0; t < LGX_TOOLS; t++) if (l->t[t].path && !strcmp(l->t[t].path, d->words[0])) as = lgx_tool[t].k.name;      /* else something that was built, or that came with a library */

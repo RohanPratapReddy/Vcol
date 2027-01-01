@@ -63,6 +63,14 @@ def mode(p, want):
     return WIN or oct(os.stat(p).st_mode & 0o777) == want
 
 
+def copy_program(d):
+    """vcol into another folder, on Windows with the libraries beside it"""
+    shutil.copy2(VCOL, os.path.join(d, "vcol" + EXE))
+    for f in os.listdir(os.path.dirname(VCOL)) if WIN else []:
+        if f.endswith(".dll"):
+            shutil.copy2(os.path.join(os.path.dirname(VCOL), f), d)
+
+
 def leads(d, link):
     """where the link of an entry leads; on Windows it is the whole path itself"""
     p = os.path.realpath(link if WIN else os.path.join(d, link))
@@ -584,7 +592,7 @@ def setup(h):
     h.add("plain")                                                   # in the folder of the account first
     v = os.path.join(h.dir, "Vcol")
     os.makedirs(v)
-    shutil.copy2(VCOL, v + "/vcol" + EXE)
+    copy_program(v)
     r = subprocess.run([v + "/vcol" + EXE, "setup"], cwd=h.dir, env=h.env, capture_output=True, timeout=60)
     assert r.returncode == 0, r.stderr
     c = v + "/config"
@@ -729,7 +737,7 @@ def fresh(h):
     own = h.by_account()
     v = os.path.join(h.dir, "Vcol")
     os.makedirs(v)
-    shutil.copy2(VCOL, v + "/vcol" + EXE)
+    copy_program(v)
     r = subprocess.run([v + "/vcol" + EXE, "setup"], cwd=h.dir, env=h.env, capture_output=True, timeout=60)
     assert r.returncode == 0, r.stderr
     assert wishes_of(h, v + "/config") == {"version": 1, "addons": []}

@@ -17,8 +17,7 @@ class Home:
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("VCOL") and k != "BROWSER"}
         self.env.update(HOME=self.dir, XDG_CONFIG_HOME=self.dir + "/cfg", TMPDIR=self.dir)
         if not sys.platform.startswith("linux"):
-            os.makedirs(self.cfg, mode=0o700)
-            self.env["VCOL_CONFIG_DIR"] = self.cfg
+            self.cfg = self.dir + "/Library/Preferences/vcol"
 
     def __call__(self, *args, code=0):
         r = subprocess.run([VCOL, *args], cwd=self.dir, env=self.env, capture_output=True, text=True, timeout=60)

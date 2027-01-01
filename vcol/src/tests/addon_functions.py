@@ -10,6 +10,8 @@ import tempfile
 import time
 
 VCOL, EXAMPLES = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+MAC = sys.platform == "darwin"                                     # there g++ and gcc are other names of clang
+CC, CPP = ("clang", "clang++") if MAC else ("gcc", "g++")
 SKIPPED = []
 
 
@@ -344,7 +346,7 @@ def compiled(h, lang, lib, words, tool):
         path = found[-1] if found else shutil.which("rustc")
     h("dev", "on", tool, path, code=None)
     if tool == "rust":                                                # rustc links with a C compiler
-        for cc in ("gcc", "clang"):
+        for cc in ("clang",) if MAC else ("gcc", "clang"):
             if shutil.which(cc):
                 h("dev", "on", cc, shutil.which(cc), code=None)
     if h.err.strip() and "on" not in h.out + h.err:
@@ -362,9 +364,9 @@ def compiled(h, lang, lib, words, tool):
 
 
 def cpp(h):
-    if not have("g++"):
+    if not have(CPP):
         return SKIPPED.append("cpp: no g++")
-    compiled(h, "cpp", os.path.dirname(h.write("cpp/pricing.hpp", CPP_H)), CPP_WORDS, "g++")
+    compiled(h, "cpp", os.path.dirname(h.write("cpp/pricing.hpp", CPP_H)), CPP_WORDS, CPP)
 
 
 def rust(h):
@@ -374,7 +376,7 @@ def rust(h):
 
 
 def refused_words(h):
-    if not have("g++"):
+    if not have(CPP):
         return SKIPPED.append("refused_words: no g++")
     lib = os.path.dirname(h.write("cpp/pricing.hpp", CPP_H))
     for bad in ({"header": "pricing.hpp", "func": [{"name": "X", "call": "system(\"rm\")", "in": [], "out": "number"}]},
@@ -782,17 +784,17 @@ def glue(h, lang, lib, tool, extra, funcs):
     if tool == "rust":
         import glob
         path = (sorted(glob.glob(os.path.expanduser("~/.rustup/toolchains/*/bin/rustc"))) or [shutil.which("rustc")])[-1]
-        h("dev", "on", "gcc", shutil.which("gcc"), code=None)
+        h("dev", "on", CC, shutil.which(CC), code=None)
     h("dev", "on", tool, path, code=None)
     attach(h, lang, lib, "--words", h.write(lang + ".json", json.dumps(dict(extra, func=funcs))), code=None)
     assert "becomes the add-on" in h.err, h.out + h.err
 
 
 def cpp_exact(h):
-    if not have("g++"):
+    if not have(CPP):
         return SKIPPED.append("cpp_exact: no g++")
     f = lambda n, o, *i: {"name": n.upper(), "call": "pricing::" + n, "in": [{"name": "a%d" % k, "type": t} for k, t in enumerate(i)], "out": o}
-    glue(h, "cpp", os.path.dirname(h.write("cpp/pricing.hpp", CPP2)), "g++", {"header": "pricing.hpp"},
+    glue(h, "cpp", os.path.dirname(h.write("cpp/pricing.hpp", CPP2)), CPP, {"header": "pricing.hpp"},
          [f("twice", "whole", "whole"), f("half", "whole", "whole"), f("loud", "number", "number"), f("bad", "number", "number"), f("larger", "whole", "whole", "whole"), f("upto", "list of whole", "whole"), f("raw", "text", "number")])
     assert result(h.try_("PRICING.TWICE", "21")) == 42 and "out of the range" in h.try_("PRICING.TWICE", "5000000000")["error"]
     assert result(h.try_("PRICING.HALF", "4")) == 2 and "no whole number" in h.try_("PRICING.HALF", "5")["error"]
