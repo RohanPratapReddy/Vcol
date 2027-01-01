@@ -1,3 +1,4 @@
+import { ComputerPlaces } from '../../../packages/common/pc/places';
 import { Component, computed, inject, input } from '@angular/core';
 import { count, moment, plural, size } from '../../../packages/common/data';
 import { Shell } from '../../../packages/common/frame/shell';
@@ -61,17 +62,16 @@ export class DatabaseWindows {}
 /** One page of the database app. Only the one that is looked at is drawn: the app has one place for what is shown. */
 @Component({
   selector: 'h-db-page',
-  imports: [Icon, Rows, ApprovalPage, Bottom, ClusterPage, CodePage, ExportPage, FilesPage, HistoryPage, ImportPage, LiveList, NewFile, NewTable, OverviewPage, Panes, PeoplePage, QueryDock, QueryPage, ServerPage, SettingsPage, ShortcutsPage, UsersPage],
+  imports: [ComputerPlaces, Rows, ApprovalPage, Bottom, ClusterPage, CodePage, ExportPage, FilesPage, HistoryPage, ImportPage, LiveList, NewFile, NewTable, OverviewPage, Panes, PeoplePage, QueryDock, QueryPage, ServerPage, SettingsPage, ShortcutsPage, UsersPage],
   host: { class: 'sheet', '[style.height.%]': '100' },
   template: `
     @if (shown() && nothing()) {
-      <div class="center">
-        <span class="ring"><v-icon name="db" /></span>
-        <h1>No database is open</h1>
-        <p>Tables, queries and programs in one file. You can look at everything before you change something.</p>
-        <div class="line"><button type="button" class="btn main" (click)="u().choose()">Open a database</button><button type="button" class="btn" (click)="work.area.set('new-file')">New database</button></div>
+      <div class="body">
+        <div class="head"><h1>Databases</h1><span class="end" [style]="'margin-left: auto'"><button type="button" class="btn" (click)="work.area.set('new-file')">New database</button><button type="button" class="btn main" (click)="u().choose()">Open a database</button></span></div>
+        <p class="mut" [style]="'margin: -8px 0 24px'">Tables, queries and programs in one file. You can look at everything before you change something.</p>
+        <v-computer-places [use]="u()" />
         @if (known().length) {
-          <div class="wide"><h2 [style]="'margin-bottom: 8px'">Last changed</h2><v-rows [of]="known()" [key]="170" /></div>
+          <section class="block"><h2>Last changed</h2><v-rows [of]="known()" [key]="190" /></section>
         }
       </div>
     } @else if (shown()) {

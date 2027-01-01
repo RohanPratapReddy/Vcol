@@ -1,8 +1,9 @@
 import { Injector, Signal, computed, signal } from '@angular/core';
-import { copyText, count, plural, size } from '../../packages/common/data';
+import { copyText, count, kindOf, plural, size } from '../../packages/common/data';
 import type { PatternHit } from '../../packages/common/find/patterns';
 import { Shell } from '../../packages/common/frame/shell';
-import { Found, LeftGroup, LeftRow, Mode, Page, Side, Tool, Use } from '../../packages/common/frame/use';
+import { isTable } from '../../packages/common/pc/computer';
+import { Found, Handle, LeftGroup, LeftRow, Mode, Page, Picked, Side, Tool, Use } from '../../packages/common/frame/use';
 import { ask, askText } from '../../packages/common/ui/ask';
 import { chooseFile } from '../../packages/common/ui/files';
 import type { MenuItem } from '../../packages/common/ui/menu';
@@ -174,6 +175,10 @@ export class DatasetUse extends Use {
   async choose(): Promise<void> {
     const p = await chooseFile(this.shell, { title: 'Open a dataset', end: '.vcol' });
     if (p && !(await this.shell.try(() => this.openFile(p)))) this.shell.say(`${nameOf(p.path)} has no tables`);
+  }
+  override readonly own = (name: string): boolean => kindOf(name) === 'vcol' || isTable(name);
+  override handles(of: readonly Picked[]): readonly Handle[] {
+    return of.length === 1 && of[0]!.file && isTable(of[0]!.name) ? [{ word: this.d() ? `Bring into ${this.d()!.name} ..` : 'Make a dataset of it ..', icon: 'import', run: () => this.import(of[0]!.at) }] : [];
   }
   async openFile(at: Place): Promise<boolean> {
     if (!at.path.endsWith('.vcol') || !(await this.link.use<boolean>('pages', at, { do: 'is' }))) return false;

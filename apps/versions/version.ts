@@ -1,7 +1,7 @@
 import { Injector, computed, signal } from '@angular/core';
 import { count, plural, size } from '../../packages/common/data';
 import { Shell } from '../../packages/common/frame/shell';
-import { Found, LeftGroup, Page, Side, Tool, Use } from '../../packages/common/frame/use';
+import { Found, Handle, LeftGroup, Page, Picked, Side, Tool, Use } from '../../packages/common/frame/use';
 import { chooseFile } from '../../packages/common/ui/files';
 import type { IconName } from '../../packages/common/ui/icons';
 import type { MenuItem } from '../../packages/common/ui/menu';
@@ -149,6 +149,10 @@ export class VersionUse extends Use {
   override searchedAs() {
     const s = this.one()?.sort;
     return s === 'archive' ? 2 : s === 'fs' ? 3 : s ? 4 : null;
+  }
+  override readonly own = (name: string): boolean => name.endsWith('.vcol');
+  override handles(of: readonly Picked[]): readonly Handle[] {
+    return of.length === 1 && of[0]!.file && this.own(of[0]!.name) ? [{ word: 'Show its versions', icon: 'clock', run: () => this.shell.try(() => this.openFile(of[0]!.at)) }] : [];
   }
   async openFile(at: Place): Promise<boolean> {
     if (!at.path.endsWith('.vcol')) return false;

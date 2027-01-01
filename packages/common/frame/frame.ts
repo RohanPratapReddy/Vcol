@@ -5,6 +5,7 @@ import { DropPlace } from '../drop/drop';
 import { Icon } from '../ui/icon';
 import { Menu } from '../ui/menu';
 import { Link } from '../wire/link';
+import { PAGE } from '../pc/computer';
 import { Left } from './left';
 import { PageBox } from './page-box';
 import { Shell } from './shell';
@@ -34,7 +35,7 @@ import { Top } from './top';
           }
         }
         @if (u.mode; as m) {
-          @if (m.shown?.() ?? true) {
+          @if (shell.now()?.key !== PC && (m.shown?.() ?? true)) {
             <div class="seg end" role="group" aria-label="Look or change">
               @for (w of m.words; track w) {
                 <button type="button" [attr.aria-pressed]="m.change() === ($index === 1)" (click)="m.turn($index === 1)">{{ w }}</button>
@@ -77,8 +78,7 @@ import { Top } from './top';
             <div class="page-in other"><ng-container *ngComponentOutlet="b.view; inputs: $any(b.inputs)" /></div>
           }
         </main>
-        @if (shell.right() && sides().length) {
-          @let s = sides()[shell.use()!.sideAt()] ?? sides()[0]!;
+        @if (shell.right() && side(); as s) {
           <aside class="right" [attr.aria-label]="s.title">
             <div class="right-head">
               @if (sides().length > 1) {
@@ -160,6 +160,8 @@ import { Top } from './top';
 })
 export class Frame {
   protected readonly Math = Math;
+  /** The page with the drives has a switch of its own. */
+  protected readonly PC = PAGE;
   protected readonly shell = inject(Shell);
   protected readonly link = inject(Link);
   /** With the bar of the uses at the left. */
@@ -170,8 +172,9 @@ export class Frame {
   protected readonly jobs = (n: number): string => `${plural(n, 'job')} running`;
   protected readonly sides = computed<readonly (Partial<Side> & { readonly title: string; readonly template?: Lent['template'] })[]>(() => {
     const lent = this.shell.now()?.lent() ?? [];
-    return lent.length ? lent.map((l) => ({ title: l.title(), template: l.template })).filter((l) => l.title) : (this.shell.use()?.side() ?? []);
+    return lent.length ? lent.map((l) => ({ title: l.title(), template: l.template })).filter((l) => l.title) : this.shell.now()?.key === PAGE ? [] : (this.shell.use()?.side() ?? []);
   });
+  protected readonly side = computed(() => this.sides()[this.shell.use()?.sideAt() ?? 0] ?? this.sides()[0]);
   private readonly tabs = viewChild<ElementRef<HTMLElement>>('tabs');
   constructor() {
     // the tab of the page that is shown is always in sight

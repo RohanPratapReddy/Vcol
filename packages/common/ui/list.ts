@@ -143,6 +143,7 @@ export class List<T> {
     this.menu.emit({ event: e, row: r });
   }
   protected key(e: KeyboardEvent): void {
+    if (e.altKey) return this.keyed.emit(e); // ways of the window, not of the list
     const n = this.ordered().length;
     const page = Math.max(1, Math.floor(this.tall() / this.height()) - 1);
     const now = this.at();

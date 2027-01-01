@@ -66,9 +66,9 @@ export async function openLoose(drops: Drops, shell: Shell, link: Link, use: Use
   if (there) return shell.go(there);
   const f = await link.use<{ size: number; mtime: number }>('file', at, { do: 'facts' });
   const held = drops.of(at);
-  const v = new Viewed(link, shell, { folder: at.folder, path: at.path }, '', [held ? 'This computer' : (link.folders()[at.folder] ?? ''), ...name.split('/')], {
+  const v = new Viewed(link, shell, { folder: at.folder, path: at.path }, '', [held ? 'This computer' : (link.folderName(at.folder)), ...name.split('/')], {
     app: 'hub',
-    holds: held ? 'this window' : (link.folders()[at.folder] ?? ''),
+    holds: held ? 'this window' : (link.folderName(at.folder)),
     saves: held ? 'Saving changes the copy in this window, not yet the file on this computer' : 'Saving writes the file itself',
     keeps: held ? ['The file on this computer stays as it is', 'Only the copy here is written.'] : ['The file of before stays only if you kept it as a version', 'The file is written anew as a whole.'],
     why: () => null,

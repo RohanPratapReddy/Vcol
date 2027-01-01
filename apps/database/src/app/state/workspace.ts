@@ -49,7 +49,10 @@ export class TableTab {
 const idOf = (f: OpenFile, database: string, name: string): string => JSON.stringify([f.key, database, name]);
 
 export type Tab = TableTab | CodeTab;
-export type Area = 'work' | 'files' | 'new-file' | 'new-table' | 'approval' | 'overview' | 'history' | 'import' | 'export' | 'jobs' | 'server' | 'users' | 'cluster' | 'settings' | 'shortcuts' | 'people';
+export type Area = 'work' | 'files' | 'new-file' | 'new-table' | 'approval' | 'overview' | 'history' | 'import' | 'export' | 'jobs' | 'server' | 'users' | 'cluster' | 'settings' | 'shortcuts' | 'people' | 'looking';
+
+/** What the page with the viewers should show next (views/looking.ts). */
+export type ToLook = { readonly folder: number; readonly path: string } | { readonly given: readonly File[] };
 
 /** Two tables at the same time. A place without one waits for the table that is opened next. */
 export interface Beside {
@@ -150,6 +153,7 @@ export class Workspace {
     }
     if (this.area() === 'cluster') return `cluster of ${this.files.active()?.name ?? 'no file'}`;
     if (this.area() === 'people') return 'users of this app';
+    if (this.area() === 'looking') return this.looked().said || 'ready';
     if (this.area() === 'settings' || this.area() === 'shortcuts') return this.area();
     if (this.files.active()?.locked()) return `${this.files.active()!.name}: not logged in`;
     if (this.area() === 'import') return 'import';
@@ -414,6 +418,20 @@ export class Workspace {
 
   /** Opens the list at the left when it is hidden; the app sets this. */
   showSide: () => void = () => undefined;
+
+  /** Runs it, and says above the page what went wrong. */
+  trying(f: () => Promise<unknown>): void {
+    f().catch((e: unknown) => (e instanceof VcolError && e.quiet ? undefined : this.note.set(messageOf(e))));
+  }
+
+  /** Any file that is no database: it opens in a viewer. */
+  readonly toLook = signal<readonly ToLook[]>([]);
+  /** What the viewers say about themselves. They are loaded when they are needed, and stay then. */
+  readonly looked = signal<{ readonly said: string; readonly many: number; readonly unsaved: number }>({ said: '', many: 0, unsaved: 0 });
+  look(at: ToLook): void {
+    this.toLook.update((all) => [...all, at]);
+    this.area.set('looking');
+  }
 
   showFile(folder: number, path: string): void {
     if (folder >= FAR) this.far.set(folder - FAR);

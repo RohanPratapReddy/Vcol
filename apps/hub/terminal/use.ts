@@ -22,6 +22,7 @@ class TerminalPage {
 const OFTEN: readonly (readonly [string, string])[] = [['archive .. test', 'vcol archive FILE test'], ['ver .. log', 'vcol ver FILE log'], ['sql ..', 'vcol sql FILE "select "']];
 
 export class TerminalUse extends Use {
+  override readonly computer = false;
   readonly id = 'terminal';
   readonly word = 'Terminal';
   readonly icon = 'term' as const;

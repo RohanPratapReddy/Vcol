@@ -1,13 +1,18 @@
+/* Inside .vw stand the viewers that all apps share (views/looking.ts): cut.css takes the styles of this app back there, viewers.css (made by
+   apps/tools/scope.mjs) brings theirs. */
+@layer db, cut, viewers;
 @import '@fontsource/ibm-plex-sans/500.css';
 @import '@fontsource/ibm-plex-sans/600.css';
 @import '@fontsource/ibm-plex-sans/700.css';
 @import '@fontsource/azeret-mono/600.css';
-@import './styles/tokens.css';
-@import './styles/base.css';
-@import './styles/frame.css';
-@import './styles/grid.css';
-@import './styles/panels.css';
-@import './styles/editor.css';
-@import './styles/views.css';
-@import './styles/settings.css';
-@import './styles/window.css';
+@import './styles/tokens.css' layer(db);
+@import './styles/base.css' layer(db);
+@import './styles/frame.css' layer(db);
+@import './styles/grid.css' layer(db);
+@import './styles/panels.css' layer(db);
+@import './styles/editor.css' layer(db);
+@import './styles/views.css' layer(db);
+@import './styles/settings.css' layer(db);
+@import './styles/window.css' layer(db);
+@import './cut.css' layer(cut);
+@import './viewers.css' layer(viewers);

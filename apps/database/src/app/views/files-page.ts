@@ -4,6 +4,7 @@ import { plural, size, when } from '../data/format';
 import { FAR, Server, Servers, rightWords, stateWords } from '../state/servers';
 import { Workspace } from '../state/workspace';
 import { Desk } from '../state/desk';
+import { ComputerFiles } from './computer';
 import { Icon } from '../ui/icon';
 import { Menu, MenuItem } from '../ui/menu';
 import { Connection, VcolError, messageOf } from '../wire/connection';
@@ -21,10 +22,10 @@ interface Shelf {
 
 const last = (path: string): string => path.slice(path.lastIndexOf('/') + 1);
 
-/** The files below the folders that `vcol app` was started with. Others cannot be reached from a page. */
+/** Drives and folders of this computer, and the servers with theirs. */
 @Component({
   selector: 'v-files-page',
-  imports: [Icon, Menu, NgTemplateOutlet],
+  imports: [ComputerFiles, Icon, Menu, NgTemplateOutlet],
   host: { class: 'files-page' },
   template: `
     <h1>Files and servers</h1>
@@ -35,8 +36,9 @@ const last = (path: string): string => path.slice(path.lastIndexOf('/') + 1);
       }
       <button type="button" class="button" (click)="work.addServer()">Add server</button>
     </div>
+    <v-computer />
     @for (s of shelves(); track s.folder) {
-      @if (s.folder >= FAR && $first === false && shelves()[$index - 1]!.folder < FAR) {
+      @if ($first) {
         <ng-container *ngTemplateOutlet="table" />
       }
       <h2 class="crumbs">
@@ -73,7 +75,7 @@ const last = (path: string): string => path.slice(path.lastIndexOf('/') + 1);
         <p>There is no {{ s.all ? '' : '.vcol ' }}file here.</p>
       }
     }
-    @if (!far()) {
+    @if (!shelves().length) {
       <ng-container *ngTemplateOutlet="table" />
     }
     <ng-template #table>
@@ -103,11 +105,6 @@ const last = (path: string): string => path.slice(path.lastIndexOf('/') + 1);
         </table>
       }
     </ng-template>
-    @if (desk.on) {
-      <p class="files-note">These are the folders that you have opened files from. Others: Open.</p>
-    } @else {
-      <p class="files-note">Only the folders that vcol app was started with are shown. For others: vcol app FOLDER</p>
-    }
   `,
 })
 export class FilesPage {
@@ -115,7 +112,6 @@ export class FilesPage {
   protected readonly servers = inject(Servers);
   protected readonly desk = inject(Desk);
   protected readonly S = SERVER;
-  protected readonly FAR = FAR;
   protected readonly far = this.work.far;
   protected readonly menu = signal(0);
   protected readonly words = stateWords;
@@ -136,7 +132,7 @@ export class FilesPage {
     inject(DestroyRef).onDestroy(() => this.work.marked.set(null));
     effect(() => {
       const m = this.work.marked();
-      if (m && this.link.ready()) untracked(() => void this.find(m.folder, m.path));
+      if (m && m.folder >= FAR && this.link.ready()) untracked(() => void this.find(m.folder, m.path));
     });
     // the files of one server; asking for them connects it
     effect(() => {
@@ -152,15 +148,6 @@ export class FilesPage {
         const at = m?.folder === FAR + s.no ? m.path.slice(0, Math.max(0, m.path.lastIndexOf('/'))) : null;
         if (state === SERVER.READY || (!here && state === SERVER.OFF)) void this.go(FAR + s.no, at ?? here?.path ?? '', at !== null || !!here?.all);
         else this.put({ folder: FAR + s.no, name, path: here?.path ?? '', entries: here?.entries ?? [], problem: state === SERVER.COMES ? 'Connecting.' : (s.text || `Not connected to ${name}.`), all: false });
-      });
-    });
-    effect(() => {
-      this.link.epoch();
-      if (!this.link.ready()) return;
-      untracked(() => {
-        const before = this.shelves();
-        const marked = this.work.marked()?.folder;
-        for (const [k] of this.link.folders().entries()) if (k !== marked) void this.go(k, before.find((s) => s.folder === k)?.path ?? '');
       });
     });
   }

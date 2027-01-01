@@ -28,23 +28,24 @@ const WORDS: Readonly<Record<Sort, string>> = { runs: 'Running', waits: 'Waiting
 const useWord = (id: string): string => USES.find((u) => u[0] === id)?.[1] ?? 'All files';
 
 export class JobsUse extends Use {
+  override readonly computer = false;
   readonly id = 'jobs';
   readonly word = 'Jobs';
   readonly icon = 'jobs' as const;
   private readonly shell: Shell;
-  private readonly own: Jobs;
+  private readonly mine: Jobs;
   private readonly joint: Joint;
   readonly sort = signal<Sort | null>(null);
   readonly one = signal('');
   constructor(injector: Injector) {
     super(injector);
     this.shell = injector.get(Shell);
-    this.own = injector.get(Jobs);
+    this.mine = injector.get(Jobs);
     this.joint = injector.get(Joint);
   }
   readonly all = computed<readonly Work[]>(() => [
     ...this.shell.jobs().map((j): Work => ({ key: `s${j.no}`, use: j.use, name: j.name, sort: j.state === 'runs' ? 'runs' : 'done', at: j.at, part: j.done, all: j.total, says: j.state === 'runs' ? this.rest(j.at, j.done, j.total) : j.state === 'done' ? 'done' : j.state === 'stopped' ? 'stopped, nothing half done stays' : j.text, good: j.state === 'done' || j.state === 'runs', stop: j.stop, show: j.show })),
-    ...this.own.all().map((j): Work => {
+    ...this.mine.all().map((j): Work => {
       const s = j.state();
       const f = s === 'failed' && !j.seen();
       return { key: `d${j.id}`, use: 'database', name: j.note.name, sort: s === 'waiting' ? 'waits' : s === 'running' ? 'runs' : f ? 'asks' : 'done', at: 0, part: j.done(), all: j.total(), says: j.over() ? j.said() : j.detail(), good: s !== 'failed' && s !== 'stopped', stop: () => j.halt(), show: () => { j.seen.set(true); this.shell.use.set(this.joint.database); this.joint.database.work.area.set('import'); } };

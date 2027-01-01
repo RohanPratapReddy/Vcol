@@ -1,7 +1,7 @@
 import { Injector, Signal, computed, inject, runInInjectionContext, signal } from '@angular/core';
 import { plural } from '../../packages/common/data';
 import { Shell } from '../../packages/common/frame/shell';
-import { Found, LeftGroup, Mode, Page, Side, Tool, Use } from '../../packages/common/frame/use';
+import { Found, Handle, LeftGroup, Mode, Page, Picked, Side, Tool, Use } from '../../packages/common/frame/use';
 import { chooseFile } from '../../packages/common/ui/files';
 import type { MenuItem } from '../../packages/common/ui/menu';
 import { commandOf, openViewed, sidesOf } from '../../packages/common/view/view-page';
@@ -117,6 +117,12 @@ export class HomeUse extends Use {
     this.shell.open(new Page(this, 'start', 'Start', StartPage, { u: this }));
     const n = this.hub.open().length;
     this.status.set(!this.hub.vcol().length ? 'Welcome' : n ? `${plural(n, 'file')} with changes that are not kept` : 'Everything is saved');
+  }
+  /** All that the uses can make of it; each goes on in its own pages. */
+  override handles(of: readonly Picked[]): readonly Handle[] {
+    const j = this.joint;
+    const go = (u: Use): readonly Handle[] => (this.hub.settings().hidden.includes(u.id as UseId) ? [] : u.handles(of).map((h) => ({ ...h, run: () => (this.shell.use.set(u), h.run()) })));
+    return [j.archive, j.dataset, j.database, j.versions, j.explorer].flatMap(go);
   }
   /** What a file is, its bytes say; the use for its kind opens it. */
   async openFile(at: Place): Promise<boolean> {

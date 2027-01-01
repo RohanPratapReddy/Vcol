@@ -13,7 +13,7 @@ export const aboveOf = (path: string): string => path.slice(0, Math.max(0, path.
 export const under = (above: string, name: string): string => (above ? `${above}/${name}` : name);
 
 /** Which part of the engine a question is for (backend/utils/app/use.c). */
-export type UseOf = 'places' | 'file' | 'archive' | 'fs' | 'versions' | 'pages' | 'git' | 'package' | 'config' | 'drop' | 'database' | 'perms' | 'blocks' | 'seal' | 'sign' | 'set' | 'folder' | 'many' | 'age' | 'about' | 'tree' | 'machine' | 'graphs' | 'copies' | 'addons' | 'identity' | 'filelog' | 'descriptions';
+export type UseOf = 'pc' | 'places' | 'file' | 'archive' | 'fs' | 'versions' | 'pages' | 'git' | 'package' | 'config' | 'drop' | 'database' | 'perms' | 'blocks' | 'seal' | 'sign' | 'set' | 'folder' | 'many' | 'age' | 'about' | 'tree' | 'machine' | 'graphs' | 'copies' | 'addons' | 'identity' | 'filelog' | 'descriptions';
 export interface UseOptions {
   /** Another file on the disk: what is packed, where it is unpacked. */
   readonly to?: Place;
@@ -52,9 +52,14 @@ const PIECE = 1 << 20;
 /** The connection, with the questions of all five uses. */
 @Injectable({ providedIn: 'root' })
 export class Link extends Connection {
+  /** Asked before a file is opened to be changed (common/pc/computer.ts). */
+  allowed: ((at: Place) => Promise<boolean>) | null = null;
   private views = 0;
   private terms = 0;
 
+  folderName(n: number): string {
+    return this.folders()[n] ?? this.spots().get(n) ?? '';
+  }
   private useOf(of: UseOf, at: Place, ask: object, o: UseOptions): PbWriter {
     const w = new PbWriter().text(1, of).uint(2, at.folder).text(3, at.path).text(4, JSON.stringify(ask));
     if (o.to) w.uint(5, o.to.folder).text(6, o.to.path);
@@ -98,6 +103,7 @@ export class Link extends Connection {
   }
 
   async viewOpen<S>(o: ViewOpen): Promise<{ readonly view: number; readonly kind: ViewKind; readonly state: S }> {
+    if (o.change && o.at && this.allowed && !(await this.allowed(o.at))) throw new VcolError(CODE.STOPPED, 'Stopped.');
     const no = ++this.views;
     const w = new PbWriter().uint(1, no).uint(2, 1);
     if (o.at) w.uint(3, o.at.folder).text(4, o.at.path);

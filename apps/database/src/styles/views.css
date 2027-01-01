@@ -1116,3 +1116,12 @@
     flex-wrap: wrap;
   }
 }
+
+/* drives and folders of this computer */
+.computer { display: block; margin-top: 28px; }
+.computer td:first-child { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.computer-filter { display: block; margin: 8px 0 10px; max-width: 260px; }
+button.side-line { width: 100%; text-align: left; }
+/* the viewers, with styles of their own inside */
+v-looking { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+v-looking > .middle { flex: 1; }

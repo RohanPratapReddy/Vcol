@@ -170,10 +170,22 @@ const DOINGS = ['pointerdown', 'keydown', 'wheel', 'touchstart'] as const;
 
 const PAUSES = [500, 1000, 2000, 5000];
 
+/** ms after the last change, and ms at the latest; 0: this one is off. */
+export interface AutosaveTimes {
+  readonly on: boolean;
+  readonly after_ms: number;
+  readonly every_ms: number;
+  /** Somebody has chosen this for the file; else it is the default. */
+  readonly own: boolean;
+  readonly kept: 'file' | 'account' | 'default';
+}
+
 /** The one WebSocket to `vcol app`. Questions have numbers, answers come in any order. */
 @Injectable({ providedIn: 'root' })
 export class Connection {
   readonly state = signal<LinkState>('connecting');
+  /** Names of drives and folders of this computer, by their numbers (packages/common/pc/drives.ts). */
+  readonly spots = signal<ReadonlyMap<number, string>>(new Map());
   readonly folders = signal<readonly string[]>([]);
   readonly version = signal('');
   /** One more with every connection: numbers of files and results of an older one mean nothing any more. */
@@ -516,6 +528,15 @@ export class Connection {
     return kept;
   }
 
+  /** When what waits is saved by itself (utils/autosave). It is refused for files of other computers. */
+  async autosave(file: number, o: object = {}): Promise<AutosaveTimes> {
+    let json = '';
+    await this.send(ASK.AUTOSAVE, new PbWriter().uint(1, file).text(2, JSON.stringify({ do: 'show', ...o })), (b) => {
+      if (b.is === 'done') json = b.json;
+    }).promise;
+    return parse(json) as AutosaveTimes;
+  }
+
   /** A cluster of files: another file is named by its folder and path, as everywhere. */
   async node<R>(file: number, what: number, o: { folder?: number; path?: string; node?: string; name?: string } = {}): Promise<R | null> {
     const w = new PbWriter().uint(1, file).uint(2, what);
@@ -634,6 +655,11 @@ export class Connection {
       if (b.is === 'done') json = b.json;
     }).promise;
     return json ? (parse(json) as R) : null;
+  }
+
+  /** Drives and folders of this computer (common/pc/drives.ts). */
+  computer<R>(at: { readonly folder: number; readonly path: string }, ask: object, stop?: AbortSignal): Promise<R> {
+    return this.long(ASK.USE, new PbWriter().text(1, 'pc').uint(2, at.folder).text(3, at.path).text(4, JSON.stringify(ask)), { stop }) as Promise<R>;
   }
 
   /** Settings of the program that a page may see or change: {do: 'show'} or {do: 'set'} (backend/utils/app/use/tool.c). */

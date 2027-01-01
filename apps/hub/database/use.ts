@@ -1,8 +1,10 @@
 import { Injector, Type, computed, effect, inject, runInInjectionContext, signal, untracked } from '@angular/core';
-import { count, plural } from '../../../packages/common/data';
+import { count, kindOf, plural } from '../../../packages/common/data';
 import type { PatternHit } from '../../../packages/common/find/patterns';
 import { Shell } from '../../../packages/common/frame/shell';
-import { Found, LeftGroup, Mode, Page, Side, Tool, Use } from '../../../packages/common/frame/use';
+import { Drops } from '../../../packages/common/drop/drops';
+import { isDump } from '../../../packages/common/pc/computer';
+import { Found, Handle, LeftGroup, Mode, Page, Picked, Side, Tool, Use } from '../../../packages/common/frame/use';
 import { chooseFiles } from '../../../packages/common/ui/files';
 import type { MenuItem } from '../../../packages/common/ui/menu';
 import { VcolError } from '../../../packages/common/wire/connection';
@@ -18,15 +20,11 @@ import { Prefs } from '../../database/src/app/state/prefs';
 import { Queries } from '../../database/src/app/state/queries';
 import { Rights } from '../../database/src/app/state/rights';
 import { Area, Tab, TableTab, Workspace } from '../../database/src/app/state/workspace';
-import { VcolError as OwnError } from '../../database/src/app/wire/connection';
 import { Joint } from '../joint';
 import { Bar, DatabasePage, RowSide } from './view';
 import { AsDataset } from './as-dataset';
 
-// the database app brings a copy of this class along; what the connection throws is of the common one
-Object.defineProperty(OwnError, Symbol.hasInstance, { value: (e: unknown) => e instanceof VcolError });
-
-export const AREAS: Readonly<Record<Area, string>> = { work: 'Database', files: 'Files and servers', 'new-file': 'New database', 'new-table': 'New table', approval: 'Approval', overview: 'Overview', history: 'History', import: 'Import', export: 'Export', jobs: 'Jobs', server: 'Server', users: 'Users', cluster: 'Cluster', settings: 'Settings of Database', shortcuts: 'Shortcuts', people: 'Users of this app' };
+export const AREAS: Readonly<Record<Area, string>> = { work: 'Database', files: 'Files and servers', 'new-file': 'New database', 'new-table': 'New table', approval: 'Approval', overview: 'Overview', history: 'History', import: 'Import', export: 'Export', jobs: 'Jobs', server: 'Server', users: 'Users', cluster: 'Cluster', settings: 'Settings of Database', shortcuts: 'Shortcuts', people: 'Users of this app', looking: 'File' };
 const LOOK = 'The database is open in "Look". Switch to "Change" at the top right first.';
 
 /** The finished app for databases (apps/database) as one of the uses: its state stays where it is, and its tabs become pages of this window. */
@@ -242,6 +240,12 @@ export class DatabaseUse extends Use {
       if (p) return this.shell.go(p);
     }
     this.area('work');
+  }
+  override readonly own = (name: string): boolean => kindOf(name) === 'vcol' || isDump(name);
+  override handles(of: readonly Picked[]): readonly Handle[] {
+    const x = of[0];
+    if (of.length !== 1 || !x!.file || !isDump(x!.name)) return [];
+    return [{ word: 'Make a database of it ..', icon: 'db', run: () => this.injector.get(Drops).open({ ...x!.at, name: x!.name, size: 0, group: 0, sort: kindOf(x!.name) === 'database' ? 'sqlite' : 'dump', from: null }) }];
   }
   async choose(): Promise<void> {
     for (const at of await chooseFiles(this.shell, { title: 'Open a database', many: true, every: false, button: 'Open' })) await this.openFile(at);

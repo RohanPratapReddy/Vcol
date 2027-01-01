@@ -20,6 +20,7 @@ const PARTS: readonly (readonly [Part, string, IconName])[] = [
 ];
 
 export class SettingsUse extends Use {
+  override readonly computer = false;
   readonly id = 'settings';
   readonly word = 'Settings';
   readonly icon = 'gear' as const;

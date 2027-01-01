@@ -6,7 +6,7 @@ import type { PatternHit } from '../../packages/common/find/patterns';
 import { Note, NoteText, Notes, textOf, titlesOf } from '../../packages/common/notes/notes';
 import { NoteWindow } from '../../packages/common/notes/part';
 import { Shell } from '../../packages/common/frame/shell';
-import { Found, LeftGroup, LeftRow, Mode, Page, Side, Tool, Use } from '../../packages/common/frame/use';
+import { Found, Handle, LeftGroup, LeftRow, Mode, Page, Picked, Side, Tool, Use } from '../../packages/common/frame/use';
 import { ask, askText } from '../../packages/common/ui/ask';
 import { chooseFile, chooseFiles } from '../../packages/common/ui/files';
 import type { MenuItem } from '../../packages/common/ui/menu';
@@ -455,6 +455,11 @@ export class ExplorerUse extends Use {
   }
   async newFolder(): Promise<void> {
     if (await this.shell.window<boolean>(NewFolder, { u: this })) await this.again();
+  }
+  override readonly own = (name: string): boolean => kindOf(name) === 'vcol';
+  override handles(of: readonly Picked[]): readonly Handle[] {
+    const t = this.takes();
+    return t && of.length && of.every((x) => x.file) ? [{ word: t.word, icon: 'folderin', run: () => t.run(of.map((x) => x.at)) }] : [];
   }
   override takes() {
     const fs = this.fs();

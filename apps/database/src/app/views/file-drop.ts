@@ -32,7 +32,7 @@ const DEEP = 6;
   host: { '(window:dragenter)': 'over($event)', '(window:dragover)': 'over($event)', '(window:dragleave)': 'out($event)', '(window:drop)': 'drop($event)' },
   template: `
     @if (shown() || desk.over()) {
-      <div class="file-drop" aria-hidden="true"><div><b>Drop it to open it</b><span>.vcol: tables and rows</span><span>.qvcol: programs and commands, with the .vcol beside it</span></div></div>
+      <div class="file-drop" aria-hidden="true"><div><b>Drop it to open it</b><span>.vcol: tables and rows</span><span>.qvcol: programs and commands, with the .vcol beside it</span><span>all other files: in a viewer</span></div></div>
     }
     @if (busy(); as n) {
       <div class="file-drop"><div role="status"><b>Looking for {{ n }}</b><span>in {{ folders() }}</span></div></div>
@@ -94,10 +94,8 @@ export class FileDrop {
     if (!this.link.ready() || this.link.covered()) return;
     const files = [...(e.dataTransfer?.files ?? [])];
     const good = files.filter((f) => /\.q?vcolx?$/i.test(f.name));
-    if (good.length < files.length) {
-      const other = files.find((f) => !good.includes(f))!;
-      this.work.note.set(`${other.name} is no .vcol or .qvcol file. Tables from CSV, JSON, Excel or a dump come in through Import.`);
-    }
+    const others = files.filter((f) => !good.includes(f));
+    if (others.length) this.work.look({ given: others });
     if (good.length) void this.take(good);
   }
 

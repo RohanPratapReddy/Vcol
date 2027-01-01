@@ -1,5 +1,6 @@
 import { Component, computed, inject, input, resource, signal } from '@angular/core';
 import { percent, plural, said, size, sum } from '../../../packages/common/data';
+import { ComputerPlaces } from '../../../packages/common/pc/places';
 import { Shell } from '../../../packages/common/frame/shell';
 import { Icon } from '../../../packages/common/ui/icon';
 import { Col, List } from '../../../packages/common/ui/list';
@@ -20,7 +21,7 @@ const NEEDS = [
 
 @Component({
   selector: 'h-start',
-  imports: [Icon, List],
+  imports: [ComputerPlaces, Icon, List],
   host: { class: 'sheet', '[style.height.%]': '100' },
   template: `
     @let h = u().hub;
@@ -35,6 +36,7 @@ const NEEDS = [
               <button type="button" class="big-choice" (click)="begin(n[0])"><v-icon [name]="n[1]" class="ink" /><b>{{ n[2] }}</b><span class="blu strong">{{ n[4] }}</span><span class="mut">{{ n[3] }}</span></button>
             }
           </div>
+          <v-computer-places [style]="'display: block; margin-top: 30px'" [use]="u()" />
           <div class="line gap" [style]="'justify-content: center; margin-top: 28px'">
             <button type="button" class="btn main" (click)="u().joint.choose()">Open a file</button>
             <button type="button" class="btn" (click)="example()">Look at an example</button>
@@ -52,6 +54,7 @@ const NEEDS = [
             <v-list name="Go on where you were" [cols]="cols" [rows]="went()" [icon]="icon" [height]="40" [whole]="true" (opened)="go($event)" (chosenChange)="one.set([...$event][0] ?? null)" />
           </section>
         }
+        <v-computer-places [use]="u()" />
         <section class="block"><h2>Begin something new</h2>
           <div class="three" [style]="'gap: 12px'">
             @for (x of uses(); track x[0]) {

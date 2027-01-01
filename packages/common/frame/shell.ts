@@ -271,6 +271,6 @@ export class Shell {
     })();
   }
   folderName(n: number): string {
-    return this.link.folders()[n] ?? '';
+    return this.link.folderName(n);
   }
 }

@@ -271,6 +271,7 @@ apps/**/src-tauri/licences.txt
 
 # made by the frontend build from other files of this repository
 apps/hub/database.css
+apps/database/src/viewers.css
 vcol/src/backend/utils/app/apps.h
 vcol/src/backend/utils/app/pages.h
 

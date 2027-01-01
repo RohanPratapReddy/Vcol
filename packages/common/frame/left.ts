@@ -1,5 +1,7 @@
 import { Component, computed, inject, signal } from '@angular/core';
 import { Icon } from '../ui/icon';
+import { Computer, PAGE } from '../pc/computer';
+import { Link } from '../wire/link';
 import { Shell } from './shell';
 import type { LeftRow } from './use';
 
@@ -27,7 +29,7 @@ import type { LeftRow } from './use';
             </h3>
           }
           @for (r of g.rows; track r.key) {
-            <div class="left-row" role="treeitem" tabindex="0" [class.chosen]="r.key === u.chosen()" [attr.aria-selected]="r.key === u.chosen()" [attr.aria-expanded]="r.open ?? null" [attr.aria-level]="(r.deep ?? 0) + 1" [style.padding-left.px]="4 + 16 * (r.deep ?? 0)" (click)="r.run()" (contextmenu)="menu($event, r)">
+            <div class="left-row" role="treeitem" tabindex="0" [class.chosen]="r.key === chosen()" [attr.aria-selected]="r.key === chosen()" [attr.aria-expanded]="r.open ?? null" [attr.aria-level]="(r.deep ?? 0) + 1" [style.padding-left.px]="4 + 16 * (r.deep ?? 0)" (click)="r.run()" (contextmenu)="menu($event, r)">
               <span class="fold">
                 @if (r.open !== undefined) {
                   <button type="button" class="fold" tabindex="-1" [attr.aria-label]="r.open ? 'Fold' : 'Unfold'" (click)="$event.stopPropagation(); r.turn?.()"><v-icon [name]="r.open ? 'fold' : 'unfold'" /></button>
@@ -48,9 +50,22 @@ import type { LeftRow } from './use';
 })
 export class Left {
   protected readonly shell = inject(Shell);
+  private readonly pc = inject(Computer);
+  private readonly link = inject(Link);
   protected readonly filter = signal('');
+  /** Which row is the one that is shown: also one of this computer, of which the uses know nothing. */
+  protected readonly chosen = computed(() => {
+    const p = this.shell.now();
+    if (p?.key !== PAGE) return this.shell.use()?.chosen() ?? '';
+    const at = (p.inputs['at'] as { now(): { folder: number } | null }).now();
+    return at ? `${PAGE}:${at.folder}` : '';
+  });
   protected readonly groups = computed(() => {
-    const all = this.shell.use()?.left() ?? [];
+    const u = this.shell.use();
+    const own = u?.left() ?? [];
+    // before a file is open one begins here; afterwards what is in the file comes first
+    const pc = u?.computer && this.pc.looked() && !(this.shell.joined() && u === this.shell.uses()[0] && !this.pc.whole()) ? [this.pc.group(u, this.link)] : [];
+    const all = u?.place() ? [...own, ...pc] : [...pc, ...own];
     const t = this.filter().trim().toLowerCase();
     return t ? all.map((g) => ({ ...g, rows: g.rows.filter((r) => r.name.toLowerCase().includes(t)) })) : all;
   });

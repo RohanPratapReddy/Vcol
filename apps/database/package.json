@@ -9,8 +9,9 @@
   },
   "scripts": {
     "ng": "ng",
-    "start": "ng serve",
-    "build": "ng build && node tools/pack.mjs",
+    "styles": "node ../tools/scope.mjs",
+    "start": "npm run styles && ng serve",
+    "build": "npm run styles && ng build && node tools/pack.mjs",
     "desktop": "npm run build && node tools/licences.mjs && tauri build",
     "desktop:dev": "tauri dev"
   },

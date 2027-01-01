@@ -26,6 +26,7 @@ export interface Program {
 
 /** Code that lies in a file system, with its history. Git's own words are right here, and only here. */
 export class GitUse extends Use {
+  override readonly computer = false;
   readonly id = 'git';
   readonly word = 'Git';
   readonly icon = 'code' as const;

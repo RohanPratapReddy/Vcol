@@ -33,6 +33,7 @@ import { ApprovalPage } from './views/approval-page';
 import { CodePage } from './views/code-page';
 import { CallingWindow, RenameProgram } from './views/program-windows';
 import { ClusterPage, ClusterWindows } from './views/cluster-page';
+import { Looking } from './views/looking';
 import { LoginWindow } from './views/login';
 import { PersonWindow } from './views/person';
 import { SettingsPage } from './views/settings-page';
@@ -62,7 +63,7 @@ const WHOLE: ReadonlySet<Area> = new Set<Area>(['approval', 'overview', 'users',
 
 @Component({
   selector: 'v-app',
-  imports: [Unlock, AccountWindow, PeoplePage, SignIn, TurnOnWindow, ApprovalPage, Bottom, CallingWindow, ClusterPage, ClusterWindows, CodePage, LiveList, LoginWindow, PersonWindow, SettingsPage, ShortcutsPage, UsersPage, QueryDock, QueryPage, RenameProgram, RunBar, SidePane, StatusBar, TabBar, TopBar, ExportPage, FilesPage, FolderWindow, HistoryPage, ImportPage, JobsPage, NewFile, NewTable, OverviewPage, QuestionWindow, RenameWindow, ServerPage, PasswordWindow, StartPage, Panes, DropPlaces, Everything, FileDrop, LayoutWindow, NoticesPane],
+  imports: [Unlock, AccountWindow, PeoplePage, SignIn, TurnOnWindow, ApprovalPage, Bottom, CallingWindow, ClusterPage, ClusterWindows, CodePage, LiveList, LoginWindow, Looking, PersonWindow, SettingsPage, ShortcutsPage, UsersPage, QueryDock, QueryPage, RenameProgram, RunBar, SidePane, StatusBar, TabBar, TopBar, ExportPage, FilesPage, FolderWindow, HistoryPage, ImportPage, JobsPage, NewFile, NewTable, OverviewPage, QuestionWindow, RenameWindow, ServerPage, PasswordWindow, StartPage, Panes, DropPlaces, Everything, FileDrop, LayoutWindow, NoticesPane],
   host: { class: 'app', '(document:keydown)': 'key($event)', '(window:beforeunload)': 'leaving($event)' },
   template: `
     @if (desk.locked()) {
@@ -143,6 +144,12 @@ const WHOLE: ReadonlySet<Area> = new Set<Area>(['approval', 'overview', 'users',
           </div>
         } @else if (work.area() === 'files') {
           <v-files-page />
+        } @else if (work.area() === 'looking') {
+          @defer (on immediate) {
+            <v-looking />
+          } @error {
+            <div class="message"><p>This page could not be loaded: there is no connection to the service.</p></div>
+          }
         } @else if (work.area() === 'server') {
           <v-server-page />
         } @else if (work.area() === 'new-file') {
@@ -345,7 +352,7 @@ export class App {
   }
 
   private unsafe(): boolean {
-    return this.work.unsaved().length > 0 || !!this.rights.open() || this.jobs.bound();
+    return this.work.unsaved().length > 0 || this.work.looked().unsaved > 0 || !!this.rights.open() || this.jobs.bound();
   }
 
   /** What a key of this place does; null: nothing now. */

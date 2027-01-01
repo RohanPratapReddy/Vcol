@@ -1,24 +1,23 @@
 import { Component, computed, input } from '@angular/core';
 import { moment, size } from '../../../packages/common/data';
 import { Bring } from '../../../packages/common/drop/drop';
-import { Icon } from '../../../packages/common/ui/icon';
+import { ComputerPlaces } from '../../../packages/common/pc/places';
 import { RowOf, Rows } from '../../../packages/common/ui/parts';
 import { nameOf } from '../../../packages/common/wire/link';
 import type { ExplorerUse } from '../explorer';
 
 @Component({
   selector: 'x-start',
-  imports: [Bring, Icon, Rows],
+  imports: [Bring, ComputerPlaces, Rows],
   template: `
-    <div class="center">
-      <span class="ring"><v-icon name="drive" /></span>
-      <h1>No file system is open</h1>
-      <p>Folders, files and their rights in one file. Everybody sees what they may see.</p>
-      <div class="line"><button type="button" class="btn main" (click)="u().choose()">Open a file system</button><button type="button" class="btn" (click)="u().make()">New file system</button></div>
-      <v-bring />
+    <div class="body">
+      <div class="head"><h1>File systems</h1><span class="end" [style]="'margin-left: auto'"><button type="button" class="btn" (click)="u().make()">New file system</button><button type="button" class="btn main" (click)="u().choose()">Open a file system</button></span></div>
+      <p class="mut" [style]="'margin: -8px 0 24px'">Folders, files and their rights in one file. Everybody sees what they may see.</p>
+      <v-computer-places [use]="u()" />
       @if (rows().length) {
-        <div class="wide"><h2 [style]="'margin-bottom: 8px'">Last changed</h2><v-rows [of]="rows()" [key]="170" /></div>
+        <section class="block"><h2>Last changed</h2><v-rows [of]="rows()" [key]="190" /></section>
       }
+      <v-bring />
     </div>
   `,
 })

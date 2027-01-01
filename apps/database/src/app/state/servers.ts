@@ -61,7 +61,7 @@ export class Servers {
   }
 
   nameOf(folder: number): string {
-    return folder >= FAR ? (this.of(folder)?.name ?? 'a server') : (this.link.folders()[folder] ?? '');
+    return folder >= FAR ? (this.of(folder)?.name ?? 'a server') : (this.link.folders()[folder] ?? this.link.spots().get(folder) ?? '');
   }
 
   connect(s: Server): void {

@@ -1,5 +1,6 @@
 import { Component, computed, input, signal } from '@angular/core';
 import { count, day, plural, size } from '../../../packages/common/data';
+import { ComputerPlaces } from '../../../packages/common/pc/places';
 import { Icon } from '../../../packages/common/ui/icon';
 import { Col, List } from '../../../packages/common/ui/list';
 import { Seg } from '../../../packages/common/ui/parts';
@@ -9,13 +10,14 @@ import { Known, SORTS, VersionUse } from '../version';
 /** Everything on this computer that has versions. */
 @Component({
   selector: 'v-overview',
-  imports: [List, Seg, Icon],
+  imports: [ComputerPlaces, List, Seg, Icon],
   template: `
     <div class="body">
       <div class="head"><h1>Versions</h1><span class="mut">of everything on this computer that has some</span></div>
       <div class="line" [style]="'justify-content: space-between; margin-bottom: 16px'"><v-seg name="Which" [of]="kinds()" [width]="122" [(value)]="sort" /><input #t class="field" [style]="'width: 200px'" type="search" placeholder="Find a name" [value]="text()" (input)="text.set(t.value)" /></div>
       <v-list [whole]="true" name="Everything with versions" [height]="46" [rows]="shown()" [cols]="cols" [icon]="icon" [(chosen)]="chosen" [none]="u().looking() ? 'Looking ..' : 'Nothing has versions yet.'" (opened)="u().show($event.place, $event.sort)" />
       <p class="small gap">Room: all versions together. What two versions have in common is kept once.</p>
+      <v-computer-places [style]="'display: block; margin-top: 32px'" [use]="u()" />
       <h2 [style]="'margin: 36px 0 12px'">What a version is good for</h2>
       @for (g of good; track g[1]) {
         <div class="line" [style]="'min-height: 26px'"><v-icon [name]="g[0]" /><b [style]="'width: 94px'">{{ g[1] }}</b><span class="mut">{{ g[2] }}</span></div>

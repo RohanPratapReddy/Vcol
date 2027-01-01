@@ -81,6 +81,19 @@ export interface Side {
   readonly inputs?: Readonly<Record<string, unknown>>;
 }
 
+/** A file or folder of this computer that is chosen in a list. */
+export interface Picked {
+  readonly at: Place;
+  readonly name: string;
+  readonly folder: boolean;
+  readonly file: boolean;
+}
+export interface Handle {
+  readonly word: string;
+  readonly icon: IconName;
+  readonly run: () => unknown;
+}
+
 /** What the window of all uses adds to the frame. An app by itself has none of it. */
 export interface Joined {
   /** The sign in the tab of a page. */
@@ -162,6 +175,14 @@ export abstract class Use {
   /** What it can do with files that were brought in, besides showing them. */
   takes(): { readonly word: string; readonly run: (files: readonly Place[]) => unknown } | null {
     return null;
+  }
+  /** Whether a file of this computer with that name is one for this use; null: the question makes no sense here. */
+  readonly own: ((name: string) => boolean) | null = null;
+  /** The drives and folders of this computer stand in its left pane. */
+  readonly computer: boolean = true;
+  /** What it can make of files and folders of this computer, besides opening them. */
+  handles(_of: readonly Picked[]): readonly Handle[] {
+    return [];
   }
   find(_text: string): readonly Found[] | Promise<readonly Found[]> {
     return [];

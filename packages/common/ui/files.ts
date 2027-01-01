@@ -1,8 +1,10 @@
 import { Component, booleanAttribute, computed, effect, inject, input, signal } from '@angular/core';
 import { moment, size } from '../data';
 import { Drops } from '../drop/drops';
+import { Computer, spotIcon } from '../pc/computer';
 import { Shell } from '../frame/shell';
 import { DESK, desk } from '../wire/desk';
+import type { Spot } from '../pc/drives';
 import { Link, Place, nameOf, under } from '../wire/link';
 import type { Entry } from '../wire/messages';
 import { iconOf } from './icon-of';
@@ -10,6 +12,8 @@ import { Col, List } from './list';
 import { Path } from './parts';
 import { Win } from './win';
 
+/** What Vcol makes or reads as tables. */
+const MADE = /\.(vcolx?|csv|jsonl|xlsx|sql|redis)$/;
 type Want = 'file' | 'folder' | 'new';
 
 /** Chooses a file, several, a folder, or a name for a new file, below the folders that the service offers. */
@@ -43,6 +47,7 @@ export class FilesWindow {
   protected readonly shell = inject(Shell);
   private readonly link = inject(Link);
   private readonly drops = inject(Drops);
+  private readonly pc = inject(Computer);
   readonly title = input.required<string>();
   readonly want = input<Want>('file');
   readonly many = input(false, { transform: booleanAttribute });
@@ -58,18 +63,25 @@ export class FilesWindow {
   protected readonly busy = signal(false);
   protected readonly chosen = signal<ReadonlySet<Entry>>(new Set());
   protected readonly name = signal('');
-  protected readonly icon = (e: Entry) => (e.folder ? ('folder' as const) : iconOf(e.path));
+  protected readonly icon = (e: Entry) => {
+    const s = this.at() ? undefined : this.spotOf(e);
+    return s ? spotIcon(s) : e.folder ? ('folder' as const) : iconOf(e.path);
+  };
+  /** The rows of the first list, by what they stand for: two drives may have one name. */
+  private readonly tops = computed(() => new Map(this.pc.spots().map((s): [Entry, Spot] => [{ path: s.name, folder: true, size: s.free, mtime: 0 }, s])));
+  private readonly spotOf = (e: Entry) => this.tops().get(e);
   protected readonly cols: readonly Col<Entry>[] = [
     { title: 'Name', text: (e) => nameOf(e.path), order: (a, b) => a.path.localeCompare(b.path), grow: 3 },
     { title: 'Size', text: (e) => (e.folder ? '' : size(e.size)), width: 110, right: true, look: 'num', order: (a, b) => a.size - b.size },
-    { title: 'Changed', text: (e) => moment(e.mtime), width: 170, look: 'mut', order: (a, b) => a.mtime - b.mtime },
+    { title: 'Changed', text: (e) => (!this.at() ? (e.size ? `${size(e.size)} free` : '') : moment(e.mtime)), width: 170, look: 'mut', order: (a, b) => a.mtime - b.mtime },
   ];
   protected readonly ways = computed(() => {
     const a = this.at();
-    return a ? ['Folders', this.link.folders()[a.folder] ?? '', ...(a.path ? a.path.split('/') : [])] : ['Folders'];
+    return a ? ['This computer', this.link.folderName(a.folder), ...(a.path ? a.path.split('/') : [])] : ['This computer'];
   });
   protected readonly shown = computed(() => {
-    const list = this.at() ? this.entries() : this.link.folders().map((path) => ({ path, folder: true, size: 0, mtime: 0 }));
+    if (!this.at()) return [...this.tops().keys()];
+    const list = this.entries();
     const seen = this.want() === 'folder' ? list.filter((e) => e.folder) : this.end() ? list.filter((e) => e.folder || e.path.endsWith(this.end())) : list;
     return [...seen].sort((a, b) => Number(b.folder) - Number(a.folder) || a.path.localeCompare(b.path, 'en', { numeric: true }));
   });
@@ -84,7 +96,7 @@ export class FilesWindow {
   constructor() {
     effect(() => {
       this.name.set(this.first());
-      const s = this.start() ?? (this.link.folders().length === 1 ? { folder: 0, path: '' } : null);
+      const s = this.start() ?? (this.pc.spots().length === 1 ? { folder: this.pc.spots()[0]!.no, path: '' } : null);
       this.at.set(s);
     });
     effect((clean) => {
@@ -95,7 +107,7 @@ export class FilesWindow {
       let over = false;
       clean(() => (over = true));
       this.busy.set(true);
-      void this.shell.try(() => this.link.list(a.folder, a.path, this.every() ? 'every' : true)).then((e) => {
+      void this.shell.try(() => this.read(a)).then((e) => {
         if (over) return;
         this.busy.set(false);
         if (e) this.entries.set(e);
@@ -103,12 +115,18 @@ export class FilesWindow {
     });
   }
 
+  private async read(a: Place): Promise<readonly Entry[]> {
+    if (!this.pc.knows('list')) return this.link.list(a.folder, a.path, this.every() ? 'every' : true);
+    let all: readonly Entry[] = [];
+    await this.pc.list(a, false, new AbortController().signal, (l) => (all = l.filter((t) => t.kind === 'folder' || (t.kind === 'file' && (this.every() || MADE.test(t.name)))).map((t) => ({ path: t.path, folder: t.kind === 'folder', size: t.size, mtime: t.mtime }))));
+    return all;
+  }
   private full(): string {
     const n = this.name().trim();
     return this.end() && !n.endsWith(this.end()) ? n + this.end() : n;
   }
   protected enter(e: Entry): void {
-    if (!this.at()) this.at.set({ folder: this.link.folders().indexOf(e.path), path: '' });
+    if (!this.at()) this.at.set({ folder: this.spotOf(e)!.no, path: '' });
     else if (e.folder) this.at.set({ folder: this.at()!.folder, path: e.path });
     else if (this.want() === 'file') this.take();
     else if (this.want() === 'new') this.name.set(nameOf(e.path));

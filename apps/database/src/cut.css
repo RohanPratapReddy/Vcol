@@ -1,0 +1,3 @@
+.vw :not(svg, svg *),
+.vw :not(svg, svg *)::before,
+.vw :not(svg, svg *)::after { all: revert; }

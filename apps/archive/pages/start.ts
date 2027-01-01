@@ -1,24 +1,23 @@
 import { Component, computed, input } from '@angular/core';
 import { moment, size } from '../../../packages/common/data';
 import { Bring } from '../../../packages/common/drop/drop';
-import { Icon } from '../../../packages/common/ui/icon';
+import { ComputerPlaces } from '../../../packages/common/pc/places';
 import { RowOf, Rows } from '../../../packages/common/ui/parts';
 import { nameOf } from '../../../packages/common/wire/link';
 import type { ArchiveUse } from '../archive';
 
 @Component({
   selector: 'a-start',
-  imports: [Bring, Icon, Rows],
+  imports: [Bring, ComputerPlaces, Rows],
   template: `
-    <div class="center">
-      <span class="ring"><v-icon name="pack" /></span>
-      <h1>No archive is open</h1>
-      <p>A folder becomes one small file. You can look into it, search it and change it without unpacking it.</p>
-      <div class="line"><button type="button" class="btn main" (click)="u().choose()">Open an archive</button><button type="button" class="btn" (click)="u().pack()">Pack a folder</button></div>
-      <v-bring />
+    <div class="body">
+      <div class="head"><h1>Archives</h1><span class="end" [style]="'margin-left: auto'"><button type="button" class="btn" (click)="u().pack()">Pack a folder</button><button type="button" class="btn main" (click)="u().choose()">Open an archive</button></span></div>
+      <p class="mut" [style]="'margin: -8px 0 24px'">A folder becomes one small file. You can look into it, search it and change it without unpacking it.</p>
+      <v-computer-places [use]="u()" />
       @if (rows().length) {
-        <div class="wide"><h2 [style]="'margin-bottom: 8px'">Last changed</h2><v-rows [of]="rows()" [key]="170" /></div>
+        <section class="block"><h2>Last changed</h2><v-rows [of]="rows()" [key]="190" /></section>
       }
+      <v-bring />
     </div>
   `,
 })

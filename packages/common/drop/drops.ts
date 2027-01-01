@@ -81,7 +81,7 @@ export class Drops {
   async pick(many: boolean): Promise<readonly Place[]> {
     return this.take(await ofPicker(false, many));
   }
-  private async show(given: readonly Given[]): Promise<void> {
+  async show(given: readonly Given[]): Promise<void> {
     if (!given.length) return;
     const held = await this.take(given);
     if (!held.length) return;

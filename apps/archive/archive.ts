@@ -6,7 +6,7 @@ import type { PatternHit } from '../../packages/common/find/patterns';
 import { Note, NoteText, Notes, textOf, titlesOf } from '../../packages/common/notes/notes';
 import { NoteWindow } from '../../packages/common/notes/part';
 import { Shell } from '../../packages/common/frame/shell';
-import { Found, LeftGroup, LeftRow, Mode, Page, Side, Tool, Use } from '../../packages/common/frame/use';
+import { Found, Handle, LeftGroup, LeftRow, Mode, Page, Picked, Side, Tool, Use } from '../../packages/common/frame/use';
 import { ask, askText } from '../../packages/common/ui/ask';
 import { chooseFile, chooseFiles } from '../../packages/common/ui/files';
 import type { MenuItem } from '../../packages/common/ui/menu';
@@ -304,6 +304,12 @@ export class ArchiveUse extends Use {
   }
   unpack(items: readonly Item[] = this.shell.now()?.key === 'contents' ? this.picked() : []): void {
     this.shell.open(new Page(this, `unpack:${Date.now()}`, 'Unpack', Unpack, { u: this, items }));
+  }
+  override readonly own = (name: string): boolean => ['packed', 'vcol'].includes(kindOf(name));
+  override handles(of: readonly Picked[]): readonly Handle[] {
+    const t = this.takes();
+    if (of.length === 1 && of[0]!.folder) return [{ word: 'Pack into an archive ..', icon: 'pack', run: () => this.pack(of[0]!.at) }];
+    return t && of.length && of.every((x) => x.file) ? [{ word: t.word, icon: 'pack', run: () => t.run(of.map((x) => x.at)) }] : [];
   }
   override takes() {
     const a = this.archive();

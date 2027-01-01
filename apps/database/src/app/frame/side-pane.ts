@@ -1,6 +1,7 @@
 import { Component, ElementRef, computed, inject, signal } from '@angular/core';
 import { NgTemplateOutlet } from '@angular/common';
-import { count, plural } from '../data/format';
+import { count, plural, size } from '../data/format';
+import { Computer } from '../state/computer';
 import { OpenFile } from '../state/files';
 import { Prefs } from '../state/prefs';
 import { FAR, Servers, stateWords } from '../state/servers';
@@ -78,7 +79,15 @@ interface Line {
         </div>
         <div role="tree" aria-label="Files and tables" (keydown)="key($event)"><ng-container *ngTemplateOutlet="list; context: { from: 0, to: border() }" /></div>
       } @else {
-        <p class="side-none">No file is open yet.</p>
+        <div class="side-group">
+          <span>This computer</span>
+          <button type="button" class="plain small" title="Open a file" aria-label="Open a file" (click)="work.pick()"><v-icon name="plus" /></button>
+        </div>
+        @for (s of pc.spots(); track s.no) {
+          <button type="button" class="side-line level-1" [title]="s.name" (click)="folder(s.no)"><span class="side-fold"></span><v-icon name="open" /><span class="side-label">{{ s.name }}</span><span class="side-note">{{ s.state === 'asking' ? 'asking ..' : s.size ? size(s.free) : '' }}</span></button>
+        } @empty {
+          <p class="side-none">No file is open yet.</p>
+        }
       }
       <div class="side-group">
         <span>Servers</span>
@@ -99,6 +108,12 @@ interface Line {
 })
 export class SidePane {
   protected readonly work = inject(Workspace);
+  protected readonly pc = inject(Computer);
+  protected readonly size = size;
+  protected folder(no: number): void {
+    this.pc.at.set({ folder: no, path: '' });
+    this.work.home();
+  }
   protected readonly moving = inject(Moving);
   protected readonly prefs = inject(Prefs);
   protected readonly servers = inject(Servers);

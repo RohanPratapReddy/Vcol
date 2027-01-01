@@ -1,6 +1,7 @@
 import { Component, computed, inject, input } from '@angular/core';
 import { count, plural, size } from '../../../packages/common/data';
 import { Bring } from '../../../packages/common/drop/drop';
+import { ComputerPlaces } from '../../../packages/common/pc/places';
 import { Shell } from '../../../packages/common/frame/shell';
 import { Icon } from '../../../packages/common/ui/icon';
 import { Col, List } from '../../../packages/common/ui/list';
@@ -12,7 +13,7 @@ import { shown } from '../values';
 /** Before a file is open. */
 @Component({
   selector: 'd-start',
-  imports: [Bring, Icon],
+  imports: [Bring, ComputerPlaces, Icon],
   template: `
     <div class="body">
       <div class="head"><h1>Datasets</h1><span class="mut">tables, sheets and pages in one file</span></div>
@@ -21,6 +22,7 @@ import { shown } from '../values';
         <button type="button" class="box pad" (click)="u().import()"><v-icon name="import" /><h2>Import</h2><span class="mut">spreadsheet, CSV, JSON lines, Parquet</span></button>
         <button type="button" class="box pad" (click)="u().paste('')"><v-icon name="grid" /><h2>Make a table</h2><span class="mut">paste rows, or name the columns and type</span></button>
       </div>
+      <v-computer-places [style]="'display: block; margin-top: 28px'" [use]="u()" />
       <v-bring />
       @if (u().known().length) {
         <h2 class="gap">Last changed</h2>

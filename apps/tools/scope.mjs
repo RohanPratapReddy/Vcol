@@ -1,11 +1,11 @@
-// Puts the styles of the database app (apps/database) below .db, so that they hold only inside it: hub/database.css. Made anew with every build, never committed.
+// Two sets of styles in one window. Inside the hub those of the database app hold only below .db (hub/database.css), inside the database app those of
+// the viewers only below .vw (database/src/viewers.css). Made anew with every build, never committed.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = join(dirname(fileURLToPath(import.meta.url)), '..');
-const from = join(here, 'database/src/styles');
-const text = ['tokens', 'base', 'frame', 'grid', 'panels', 'editor', 'views', 'settings', 'window'].map((n) => readFileSync(join(from, `${n}.css`), 'utf8')).join('\n').replace(/\/\*[\s\S]*?\*\//g, '');
+const read = (from, names) => names.map((n) => readFileSync(join(here, from, `${n}.css`), 'utf8')).join('\n').replace(/\/\*[\s\S]*?\*\//g, '');
 
 /** Commas between selectors, not those inside (). */
 function split(s) {
@@ -19,13 +19,14 @@ function split(s) {
   }
   return out.map((x) => x.trim()).filter(Boolean);
 }
+let box = '';
 function below(sel) {
   const root = /^(:root(?:\[[^\]]*\]|:[a-z-]+(?:\([^)]*\))?)*)\s*(.*)$/s.exec(sel);
-  if (root) return root[2] ? `${root[1]} .db ${root[2]}` : root[1];
+  if (root) return root[2] ? `${root[1]} ${box} ${root[2]}` : root[1];
   const page = /^(?:html|body)(?=$|[\s:.[>])\s*(.*)$/s.exec(sel);
-  if (page) return `.db ${page[1]}`.trim();
+  if (page) return `${box} ${page[1]}`.trim();
   // parts of the app stand on the element with .db itself, too
-  return `.db ${sel}`;
+  return `${box} ${sel}`;
 }
 function walk(css) {
   let out = '';
@@ -52,4 +53,9 @@ function walk(css) {
   }
   return out;
 }
-writeFileSync(join(here, 'hub/database.css'), `/* made by tools/scope.mjs from database/src/styles; not written by hand */\n${walk(text)}`);
+function make(to, name, from, names) {
+  box = name;
+  writeFileSync(join(here, to), `/* made by apps/tools/scope.mjs from ${from}; not written by hand */\n${walk(read(from, names))}`);
+}
+make('hub/database.css', '.db', 'database/src/styles', ['tokens', 'base', 'frame', 'grid', 'panels', 'editor', 'views', 'settings', 'window']);
+make('database/src/viewers.css', '.vw', '../packages/common/styles', ['tokens', 'base', 'frame', 'parts', 'viewers', 'sheets', 'narrow']);
