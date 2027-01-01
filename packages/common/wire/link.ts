@@ -13,7 +13,7 @@ export const aboveOf = (path: string): string => path.slice(0, Math.max(0, path.
 export const under = (above: string, name: string): string => (above ? `${above}/${name}` : name);
 
 /** Which part of the engine a question is for (backend/utils/app/use.c). */
-export type UseOf = 'places' | 'file' | 'archive' | 'fs' | 'versions' | 'pages' | 'git' | 'package' | 'config' | 'drop' | 'database' | 'perms' | 'blocks' | 'seal' | 'sign' | 'set' | 'folder' | 'many' | 'age' | 'about' | 'tree' | 'machine' | 'graphs' | 'copies' | 'addons' | 'identity' | 'filelog';
+export type UseOf = 'places' | 'file' | 'archive' | 'fs' | 'versions' | 'pages' | 'git' | 'package' | 'config' | 'drop' | 'database' | 'perms' | 'blocks' | 'seal' | 'sign' | 'set' | 'folder' | 'many' | 'age' | 'about' | 'tree' | 'machine' | 'graphs' | 'copies' | 'addons' | 'identity' | 'filelog' | 'descriptions';
 export interface UseOptions {
   /** Another file on the disk: what is packed, where it is unpacked. */
   readonly to?: Place;

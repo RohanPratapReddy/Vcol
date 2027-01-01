@@ -66,6 +66,9 @@ import type { Entry, GrepHit } from '../model';
       @if (stop()) {
         <button type="button" class="btn" (click)="stop()!.abort()">Stop</button>
       }
+      @if (asked() && what() !== 'twice' && u().changes() && u().notes()?.ready()) {
+        <button type="button" class="btn" (click)="keep()">Keep this search ..</button>
+      }
       @if (what() === 'names' && names().length) {
         <button type="button" class="btn" (click)="unpack()">Unpack these ..</button>
         <button type="button" class="btn main" [disabled]="chosen().size !== 1" (click)="folder()">Show in its folder</button>
@@ -95,10 +98,13 @@ export class Search {
   protected readonly lines = (n: number): string => plural(n, 'line');
   protected readonly cols: readonly Col<Entry>[] = [
     { title: 'Name', grow: 2, text: (e) => nameOf(e.path), order: (a, b) => nameOf(a.path).localeCompare(nameOf(b.path)) },
+    { title: 'Found in', grow: 2, look: 'mut', text: (e) => this.by().get(e.path) ?? 'the name' },
     { title: 'Folder', grow: 2, look: 'mut', text: (e) => aboveOf(e.path).replaceAll('/', ' / '), order: (a, b) => a.path.localeCompare(b.path) },
     { title: 'Size', width: 120, right: true, look: 'num', text: (e) => (e.kind === 'folder' ? '' : size(e.size)), order: (a, b) => a.size - b.size },
     { title: 'Changed', width: 160, look: 'mut', text: (e) => day(e.mtime_ms ?? 0), order: (a, b) => (a.mtime_ms ?? 0) - (b.mtime_ms ?? 0) },
   ];
+  /** Found by what people say about it, not by its name. */
+  private readonly by = signal<ReadonlyMap<string, string>>(new Map());
   protected readonly files = computed(() => {
     const by = new Map<string, GrepHit[]>();
     for (const h of this.hits()) by.set(h.path, [...(by.get(h.path) ?? []), h]);
@@ -122,6 +128,20 @@ export class Search {
       this.what();
       untracked(() => (this.asked.set(''), this.names.set([]), this.hits.set([])));
     });
+    effect(() => {
+      const q = this.u().wantedSearch();
+      if (!q) return;
+      untracked(() => {
+        const o = (q['options'] ?? {}) as Readonly<Record<string, unknown>>;
+        this.u().wantedSearch.set(null);
+        this.what.set(q['in'] === 'inside' ? 'inside' : 'names');
+        this.text.set(String(q['for'] ?? ''));
+        this.where.set(typeof o['where'] === 'string' ? o['where'] : '');
+        this.nocase.set(o['nocase'] !== false);
+        this.binary.set(o['binary'] === true);
+        setTimeout(() => void this.go()); // after the lists were emptied for the other kind of search
+      });
+    });
   }
   protected async go(): Promise<void> {
     const text = this.text().trim();
@@ -137,7 +157,14 @@ export class Search {
         // a word without signs means: anywhere in a name
         const p = /[*?/]/.test(text) ? text : `**/*${text}*`;
         const found = await a.ask<readonly Entry[]>({ do: 'find', pattern: where ? `${where}/${p}` : p, most: 5000 }, { stop: stop.signal });
-        this.names.set(found.filter((e) => e.path));
+        const said = /[*?/]/.test(text) ? [] : (this.u().notes()?.matching('entry', text) ?? []).filter((m) => !where || m.note.name.startsWith(`${where}/`));
+        const have = new Set(found.map((e) => e.path));
+        const more = said.flatMap((m): Entry[] => {
+          const i = have.has(m.note.name) ? undefined : this.u().item(m.note.name);
+          return i ? [i.entry ?? { path: i.path, kind: 'folder', size: 0 }] : [];
+        });
+        this.by.set(new Map(said.filter((m) => !have.has(m.note.name)).map((m) => [m.note.name, m.where])));
+        this.names.set([...more, ...found.filter((e) => e.path)]);
         this.u().status.set(`${plural(this.names().length, 'name')} found`);
       } else {
         this.hits.set(await a.ask<readonly GrepHit[]>({ do: 'grep', text, name: where || undefined, nocase: this.nocase(), binary: this.binary(), most: 500 }, { stop: stop.signal }));
@@ -169,6 +196,11 @@ export class Search {
   protected unpack(): void {
     const some = this.chosen().size ? [...this.chosen()] : this.names();
     this.u().unpack(some.map((e) => this.u().item(e.path)).filter((i) => i !== undefined));
+  }
+  protected keep(): void {
+    const inside = this.what() === 'inside';
+    const where = this.where().trim();
+    void this.u().notes()!.keep('search', 'Keep this search', { for: this.asked(), in: this.what(), options: { ...(where ? { where } : {}), ...(inside ? { nocase: this.nocase(), binary: this.binary() } : {}) } }, this.asked());
   }
   protected copy(): void {
     void copyText(this.hits().map((h) => `${h.path}:${h.line}: ${h.text}`).join('\n')).then(() => this.shell.say('Copied'));

@@ -1,4 +1,4 @@
-import { Component, computed, effect, inject, input, signal } from '@angular/core';
+import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
 import { count, plural } from '../../../packages/common/data';
 import { Shell } from '../../../packages/common/frame/shell';
 import { iconOf } from '../../../packages/common/ui/icon-of';
@@ -30,6 +30,9 @@ interface Hit {
       @if (stop()) {
         <button type="button" class="btn" (click)="stop()!.abort()">Stop</button>
       }
+      @if (asked() && u().changes() && u().notes()?.ready()) {
+        <button type="button" class="btn" (click)="keep()">Keep this search ..</button>
+      }
       @if (one(); as h) {
         <button type="button" class="btn" (click)="u().reveal(h.path)">Show in its folder</button><button type="button" class="btn main" (click)="open(h)">Open</button>
       }
@@ -49,7 +52,7 @@ export class SearchFs {
   protected readonly chosen = signal<ReadonlySet<Hit>>(new Set());
   protected readonly one = computed(() => [...this.chosen()][0] ?? null);
   protected readonly plural = plural;
-  protected readonly places = computed(() => [['/', 'everywhere'] as const, ...(this.u().folder() !== '/' ? [[this.u().folder(), outside(this.u().folder())] as const] : [])]);
+  protected readonly places = computed(() => [['/', 'everywhere'] as const, ...[...new Set([this.u().folder(), this.where()])].filter((p) => p !== '/').map((p) => [p, outside(p)] as const)]);
   protected readonly icon = (h: Hit) => (h.kind === 'folder' ? ('folder' as const) : iconOf(h.path));
   protected readonly cols: readonly Col<Hit>[] = [
     { title: 'File', width: 260, text: (h) => nameOf(h.path) },
@@ -61,6 +64,16 @@ export class SearchFs {
     effect(() => {
       if (this.asked()) this.u().status.set(`${plural(this.hits().length, 'place')} found`);
     });
+    effect(() => {
+      const q = this.u().wantedSearch();
+      if (!q) return;
+      untracked(() => {
+        this.u().wantedSearch.set(null);
+        this.text.set(String(q['for'] ?? ''));
+        this.where.set(typeof q['below'] === 'string' && q['below'] ? q['below'] : '/');
+        void this.go();
+      });
+    });
   }
   protected async go(): Promise<void> {
     const text = this.text().trim();
@@ -70,7 +83,8 @@ export class SearchFs {
     this.hits.set([]);
     try {
       const r = await this.u().fs()!.ask<{ hits: readonly Hit[]; seen: number; more: boolean }>({ do: 'find', text, path: this.where(), inside: true, most: 1000 }, { stop: stop.signal });
-      this.hits.set(r.hits);
+      const said = await this.said(text, stop.signal);
+      this.hits.set([...said, ...r.hits]);
       this.seen.set(r.seen);
       this.more.set(r.more);
       this.asked.set(text);
@@ -79,6 +93,16 @@ export class SearchFs {
     } finally {
       this.stop.set(null);
     }
+  }
+  /** Files found by what people say about them. Where they lie now is asked: they may have moved since. */
+  private async said(text: string, stop: AbortSignal): Promise<readonly Hit[]> {
+    const m = new Map((this.u().notes()?.matching('path', text) ?? []).map((x) => [Number(x.note.name), x.where]));
+    if (!m.size) return [];
+    const all = await this.u().fs()!.ask<readonly { readonly id: number; readonly path: string; readonly kind: Hit['kind'] }[]>({ do: 'walk', path: this.where(), most: 200_000 }, { stop });
+    return all.flatMap((e): Hit[] => (m.has(e.id) ? [{ path: e.path, kind: e.kind, text: m.get(e.id)! }] : []));
+  }
+  protected keep(): void {
+    void this.u().notes()!.keep('search', 'Keep this search', { for: this.asked(), ...(this.where() !== '/' ? { below: this.where() } : {}) }, this.asked());
   }
   protected async open(h: Hit): Promise<void> {
     await this.u().reveal(h.path, true);

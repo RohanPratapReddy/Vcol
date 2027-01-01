@@ -1,6 +1,7 @@
 import { Component, computed, effect, inject, input, signal } from '@angular/core';
 import { count, plural, said, size } from '../../../packages/common/data';
 import { Shell } from '../../../packages/common/frame/shell';
+import { NoteLost } from '../../../packages/common/notes/part';
 import { Meter, RowOf, Rows } from '../../../packages/common/ui/parts';
 import type { ExplorerUse } from '../explorer';
 import type { Report } from '../model';
@@ -9,7 +10,7 @@ type Work = 'check' | 'clean' | 'alike' | 'join';
 /** What takes the room, and what helps. */
 @Component({
   selector: 'x-care',
-  imports: [Meter, Rows],
+  imports: [Meter, Rows, NoteLost],
   template: `
     <div class="body">
       <div class="head"><h1>Care</h1><span class="mut">what takes the room, and what helps</span></div>
@@ -19,6 +20,7 @@ type Work = 'check' | 'clean' | 'alike' | 'join';
       <h2 [style]="'margin: 28px 0 10px'">What can be done</h2>
       <v-rows [of]="does()" [key]="170" />
       <p class="small gap">Check only reads. The other three write, and are a change like any other.</p>
+      <v-note-lost [notes]="u().notes()" [may]="u().changes()" [give]="give" />
       @if (bad()) {
         <div class="note"><b>Not everything is right.</b><span>{{ bad() }}</span></div>
       }
@@ -29,6 +31,13 @@ type Work = 'check' | 'clean' | 'alike' | 'join';
 export class Care {
   private readonly shell = inject(Shell);
   readonly u = input.required<ExplorerUse>();
+  protected readonly give = async (typed: string) => {
+    const path = `/${typed.replace(/^\/+|\/+$/g, '')}`;
+    const fs = this.u().fs()!;
+    await fs.read(path.slice(0, path.lastIndexOf('/')) || '/').catch(() => undefined);
+    const i = fs.item(path);
+    return i ? { name: String(i.id), more: { path } } : null;
+  };
   protected readonly size = size;
   protected readonly said = said;
   protected readonly at = signal(0);

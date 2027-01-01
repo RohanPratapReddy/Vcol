@@ -2,6 +2,10 @@ import { Component, ElementRef, booleanAttribute, computed, input, linkedSignal,
 import { Icon } from './icon';
 import type { IconName } from './icons';
 
+export interface Order {
+  readonly by: string;
+  readonly up: boolean;
+}
 export interface Col<T> {
   readonly title: string;
   readonly text: (row: T, k: number) => string;
@@ -29,9 +33,9 @@ export interface Col<T> {
           <span class="sign"></span>
         }
         @for (c of cols(); track $index; let first = $first) {
-          <span class="c" role="columnheader" [class.first]="first" [class.right]="c.right" [class.grows]="!c.width" [style.flex]="flex(c)" [attr.aria-sort]="sort()?.col === $index ? (sort()!.up ? 'ascending' : 'descending') : null">
+          <span class="c" role="columnheader" [class.first]="first" [class.right]="c.right" [class.grows]="!c.width" [style.flex]="flex(c)" [attr.aria-sort]="c.order && sort()?.by === c.title ? (sort()!.up ? 'ascending' : 'descending') : null">
             @if (c.order) {
-              <button type="button" (click)="turn($index)">{{ c.title }}{{ sort()?.col === $index ? (sort()!.up ? ' ↑' : ' ↓') : '' }}</button>
+              <button type="button" (click)="turn(c.title)">{{ c.title }}{{ sort()?.by === c.title ? (sort()!.up ? ' ↑' : ' ↓') : '' }}</button>
             } @else {
               {{ c.title }}
             }
@@ -81,7 +85,9 @@ export class List<T> {
   readonly menu = output<{ readonly event: MouseEvent; readonly row: T }>();
   /** Keys the list does not know. */
   readonly keyed = output<KeyboardEvent>();
-  protected readonly sort = signal<{ readonly col: number; readonly up: boolean } | null>(null);
+  /** The order it begins with, by the title of a column. */
+  readonly start = input<Order | null>(null);
+  readonly sort = linkedSignal<Order | null>(() => this.start());
   readonly at = linkedSignal({ source: () => this.rows(), computation: () => -1 });
   private anchor = 0;
   private readonly top = signal(0);
@@ -89,7 +95,7 @@ export class List<T> {
   private readonly body = viewChild.required<ElementRef<HTMLElement>>('body');
   protected readonly ordered = computed(() => {
     const s = this.sort();
-    const f = s && this.cols()[s.col]?.order;
+    const f = s && this.cols().find((c) => c.title === s.by)?.order;
     return f ? [...this.rows()].sort((a, b) => (s.up ? f(a, b) : f(b, a))) : this.rows();
   });
   protected readonly from = computed(() => (this.whole() ? 0 : Math.max(0, Math.min(Math.floor(this.top() / this.height()) - 5, this.ordered().length - 1))));
@@ -106,9 +112,9 @@ export class List<T> {
     this.top.set(b.scrollTop);
     this.tall.set(b.clientHeight);
   }
-  protected turn(col: number): void {
+  protected turn(by: string): void {
     const s = this.sort();
-    this.sort.set(s?.col !== col ? { col, up: true } : s.up ? { col, up: false } : null);
+    this.sort.set(s?.by !== by ? { by, up: true } : s.up ? { by, up: false } : null);
   }
   private pick(k: number, e: { readonly shiftKey: boolean; readonly ctrlKey: boolean; readonly metaKey: boolean }): void {
     const all = this.ordered();

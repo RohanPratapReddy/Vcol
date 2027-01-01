@@ -24,5 +24,5 @@ import type { ArchiveUse } from '../archive';
 })
 export class Start {
   readonly u = input.required<ArchiveUse>();
-  protected readonly rows = computed<readonly RowOf[]>(() => this.u().known().slice(0, 6).map((k) => ({ icon: 'pack', name: nameOf(k.place.path), value: moment(k.mtime), note: size(k.size), go: true, run: () => this.u().openFile(k.place) })));
+  protected readonly rows = computed<readonly RowOf[]>(() => this.u().known().slice(0, 6).map((k) => ({ icon: 'pack', name: nameOf(k.place.path), value: [this.u().titles().get(k.place), moment(k.mtime)].filter(Boolean).join(', '), note: size(k.size), go: true, run: () => this.u().openFile(k.place) })));
 }

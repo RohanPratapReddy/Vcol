@@ -1,9 +1,10 @@
-import { Component, ElementRef, computed, effect, inject, input, resource, signal, untracked } from '@angular/core';
+import { Component, ElementRef, computed, effect, inject, input, resource, signal, untracked, viewChild } from '@angular/core';
 import { TYPES, count, day, ending, kindOf, plural, size, sum } from '../../../packages/common/data';
 import { Shell } from '../../../packages/common/frame/shell';
 import { Icon } from '../../../packages/common/ui/icon';
 import { iconOf } from '../../../packages/common/ui/icon-of';
-import { Col, List } from '../../../packages/common/ui/list';
+import { NoteText, sameText, textOf } from '../../../packages/common/notes/notes';
+import { Col, List, Order } from '../../../packages/common/ui/list';
 import { Path, Seg } from '../../../packages/common/ui/parts';
 import { aboveOf } from '../../../packages/common/wire/link';
 import type { ArchiveUse } from '../archive';
@@ -54,11 +55,14 @@ export class Tile {
       <div class="view-head">
         <v-path [of]="path()" (went)="up($event)" />
         <div class="line">
+          @if (other()) {
+            <button type="button" class="link" (click)="always()">Always show this folder so</button>
+          }
           @if (u().tiles()) {
             <span class="mut">Size</span>
             <v-seg name="Size of the pictures" [of]="[[false, 'small'], [true, 'large']]" [width]="64" [(value)]="large" />
           }
-          <v-seg name="List or pictures" [of]="[[false, 'List', 'rowsv'], [true, 'Pictures', 'tiles']]" [value]="u().tiles()" (valueChange)="u().tiles.set($event)" />
+          <v-seg name="List or pictures" [of]="[[false, 'List', 'rowsv'], [true, 'Pictures', 'tiles']]" [value]="u().tiles()" (valueChange)="u().look1($event)" />
         </div>
       </div>
       <div class="view-main">
@@ -74,7 +78,7 @@ export class Tile {
             }
           </div>
         } @else {
-          <v-list [name]="u().folder() || a.name" [rows]="items()" [cols]="cols()" [icon]="icon" [iconLook]="look" [many]="true" [(chosen)]="chosen" none="This folder is empty." [style]="'flex: 1'" (opened)="u().show($event)" (looked)="shell.right.set(true)" (menu)="menu($event.event, $event.row)" (keyed)="key($event)" />
+          <v-list [name]="u().folder() || a.name" [rows]="items()" [cols]="cols()" [start]="order()" [icon]="icon" [iconLook]="look" [many]="true" [(chosen)]="chosen" none="This folder is empty." [style]="'flex: 1'" (opened)="u().show($event)" (looked)="shell.right.set(true)" (menu)="menu($event.event, $event.row)" (keyed)="key($event)" />
           <p class="small" [style]="'padding-top: 10px'">{{ chosen().size ? 'Space shows the file, Enter opens it large. Shift and arrows choose several.' : 'Enter opens, Backspace goes up. Nothing is unpacked before you open a file, and then only what it needs.' }}</p>
         }
       </div>
@@ -110,8 +114,31 @@ export class Contents {
     if (!i.folder) return kindOf(i.name) === 'program' || (i.entry?.mode ?? 0) & 0o111 ? 1 : 0;
     return (this.u().archive()?.entries() ?? []).filter((e) => e.path.startsWith(`${i.path}/`) && e.kind !== 'folder' && kindOf(e.path) === 'program').length;
   }
+  private title(i: Item): string {
+    return textOf(this.u().notes()?.find('entry', i.path), 'title');
+  }
+  private readonly table = viewChild<List<Item>>(List);
+  protected readonly order = computed<Order | null>(() => {
+    const s = this.u().viewOf(this.u().folder())?.text['sort'] as Partial<Order> | undefined;
+    return typeof s?.by === 'string' ? { by: s.by, up: s.up !== false } : null;
+  }, { equal: (a, b) => a?.by === b?.by && a?.up === b?.up });
+  private readonly shown = computed<NoteText>(() => {
+    const sort = this.u().tiles() ? this.order() : (this.table()?.sort() ?? null);
+    return { ...(this.u().tiles() ? { as: 'pictures' } : {}), ...(sort ? { sort } : {}) };
+  });
+  /** It is shown in another way than the one that was kept for it. */
+  protected readonly other = computed(() => {
+    const was = this.u().viewOf(this.u().folder())?.text;
+    return this.u().changes() && !!this.u().notes()?.ready() && !sameText(this.shown(), { ...(was?.['as'] === 'pictures' ? { as: 'pictures' } : {}), ...(this.order() ? { sort: this.order()! } : {}) });
+  });
+  protected always(): void {
+    const folder = this.u().folder();
+    const now = this.shown();
+    void this.u().notes()!.told(() => this.u().notes()!.save('view', folder || '/', Object.keys(now).length ? { below: folder, ...now } : null, this.u().viewOf(folder)), 'It is always shown so');
+  }
   protected readonly cols = computed<readonly Col<Item>[]>(() => [
     { title: 'Name', grow: 3, text: (i) => i.name, order: (a, b) => Number(b.folder) - Number(a.folder) || a.name.localeCompare(b.name, 'en', { numeric: true }) },
+    ...(this.items().some((i) => this.title(i)) ? [{ title: 'Title', grow: 3, text: (i: Item) => this.title(i), order: (a: Item, b: Item) => this.title(a).localeCompare(this.title(b), 'en', { numeric: true }) }] : []),
     { title: this.items().some((i) => i.folder) ? 'Files' : '', width: 100, right: true, look: 'num', text: (i) => (i.folder ? count(i.files) : ''), order: (a, b) => a.files - b.files },
     { title: 'Size', width: 130, right: true, look: 'num', text: (i) => size(i.size), order: (a, b) => a.size - b.size },
     this.u().archive()?.boxed()

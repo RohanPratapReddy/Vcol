@@ -1,6 +1,7 @@
 import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
 import { count, day, plural, size } from '../data';
 import { Shell } from '../frame/shell';
+import { wordsOf } from '../notes/notes';
 import { Icon } from '../ui/icon';
 import { Col, List as Rows } from '../ui/list';
 import { Kv } from '../ui/parts';
@@ -53,7 +54,10 @@ import type { VersionsPlace } from './place';
             }
           </div>
         }
-        <v-list [style]="'flex: 1'" [name]="f.name" [height]="42" [rows]="f.list()" [cols]="cols()" [icon]="icon" [(chosen)]="chosen" (opened)="f.whatChanged($event)" (looked)="f.openOld($event)" (menu)="menu($event.event, $event.row)" (keyed)="key($event)" />
+        @if (f.word1(); as w) {
+          <div class="line" [style]="'flex: none; margin-bottom: 10px'"><span>Only with the keyword <b>{{ w }}</b></span><button type="button" class="link" (click)="f.word1.set('')">Show all</button></div>
+        }
+        <v-list [style]="'flex: 1'" [name]="f.name" [height]="42" [rows]="rows()" [cols]="cols()" [icon]="icon" [(chosen)]="chosen" (opened)="f.whatChanged($event)" (looked)="f.openOld($event)" (menu)="menu($event.event, $event.row)" (keyed)="key($event)" />
         @if (f.sort === 'archive') {
           <p class="small" [style]="'padding: 12px 0'">A file that is the same in several packings is kept once: all {{ f.count() }} take {{ size(f.room()) }}, as single files {{ size(full()) }}.</p>
         } @else if (f.sort === 'fs') {
@@ -88,6 +92,10 @@ import type { VersionsPlace } from './place';
 export class List {
   private readonly shell = inject(Shell);
   readonly f = input.required<VersionsPlace>();
+  protected readonly rows = computed(() => {
+    const w = this.f().word1();
+    return w ? this.f().list().filter((v) => wordsOf(this.f().notes?.find('version', String(v.version))).includes(w)) : this.f().list();
+  });
   protected readonly busy = signal(false);
   protected readonly chosen = signal<ReadonlySet<Version>>(new Set());
   protected readonly picked = computed(() => [...this.chosen()][0] ?? null);

@@ -1,6 +1,7 @@
 import { Component, computed, inject, input } from '@angular/core';
 import { copyText, count, percent, plural, said, size } from '../../../packages/common/data';
 import { Shell } from '../../../packages/common/frame/shell';
+import { NoteLost } from '../../../packages/common/notes/part';
 import { ask } from '../../../packages/common/ui/ask';
 import { chooseFile } from '../../../packages/common/ui/files';
 import { Icon } from '../../../packages/common/ui/icon';
@@ -12,7 +13,7 @@ import type { Item } from '../model';
 /** What takes the room, what helps, and what is broken. */
 @Component({
   selector: 'a-care',
-  imports: [Rows, Meter, Icon],
+  imports: [Rows, Meter, Icon, NoteLost],
   template: `
     @if (u().archive(); as a) {
       @if (bad().length) {
@@ -48,6 +49,7 @@ import type { Item } from '../model';
           <h2 [style]="'margin: 28px 0 10px'">What can be done</h2>
           <v-rows [of]="does()" [key]="156" />
           <p class="small gap">Pack anew writes a second file first and takes its place only after the test. No other program may have the archive open.</p>
+          <v-note-lost [notes]="u().notes()" [may]="u().changes()" [give]="give" />
         </div>
       }
     }
@@ -56,6 +58,10 @@ import type { Item } from '../model';
 export class Care {
   private readonly shell = inject(Shell);
   readonly u = input.required<ArchiveUse>();
+  protected readonly give = (typed: string) => {
+    const i = this.u().item(typed.replace(/^\/+|\/+$/g, ''));
+    return Promise.resolve(i ? { name: i.path, more: {} } : null);
+  };
   protected readonly count = count;
   protected readonly size = size;
   protected readonly percent = percent;

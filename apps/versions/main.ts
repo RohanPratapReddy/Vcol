@@ -1,6 +1,7 @@
 import { startApp } from '../../packages/common/frame/start';
-import { GitUse } from './git/git';
 import { FOR_GIT } from './git/open';
 import { VersionUse } from './version';
 
-startApp(FOR_GIT ? GitUse : VersionUse);
+// most people never open the window for code: it is loaded when it is wanted
+if (FOR_GIT) void import('./git/git').then((m) => startApp(m.GitUse));
+else startApp(VersionUse);

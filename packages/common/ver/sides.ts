@@ -1,6 +1,8 @@
 import { Component, computed, inject, input, linkedSignal, resource } from '@angular/core';
 import { copyText, count, day, moment, size } from '../data';
 import { Shell } from '../frame/shell';
+import { textOf } from '../notes/notes';
+import { NotePart } from '../notes/part';
 import { Icon } from '../ui/icon';
 import { Choice, Kv, Meter } from '../ui/parts';
 import { aboveOf } from '../wire/link';
@@ -10,7 +12,7 @@ import type { VersionsPlace } from './place';
 /** Beside the list: the version that is chosen, or what is not kept yet. */
 @Component({
   selector: 'v-ver-list-side',
-  imports: [Kv, Icon],
+  imports: [Kv, Icon, NotePart],
   template: `
     @let f = this.f();
     @if (f.chosen(); as v) {
@@ -18,6 +20,7 @@ import type { VersionsPlace } from './place';
       @if (note()) {
         <section class="part"><h3>Note</h3><p class="lines">{{ note() }}</p></section>
       }
+      <v-note-part [notes]="f.notes" kind="version" [key]="'' + v.version" [called]="f.called(v.version)" [title]="false" [may]="true" (word)="f.withWord($event)" />
       @if (v.parent !== null) {
         <section class="part"><h3>Compared with the one before</h3>
           @if (f.files) {
@@ -49,6 +52,7 @@ import type { VersionsPlace } from './place';
           <p class="small">Nothing has changed since {{ f.called(f.newest()?.version ?? 0) }}.</p>
         }
       </section>
+      <v-note-part [notes]="f.notes" kind="versions" key="versions" [called]="'all ' + f.word + 's of ' + f.name" [words]="false" [may]="true" />
       @if (f.aside().length) {
         <section class="part"><h3>Put aside</h3><p class="small">{{ f.aside().length === 1 ? 'Changes that wait' : f.aside().length + ' times changes that wait' }} until you bring them back.</p><button type="button" class="link" (click)="f.show('unkept', 'Not kept yet')">Look at them ..</button></section>
       }
@@ -56,13 +60,18 @@ import type { VersionsPlace } from './place';
         <section class="part"><h3 class="amb">To decide</h3><p class="small">A trial copy is being taken over and waits for you.</p><button type="button" class="btn" (click)="f.show('over', 'To decide', { branch: f.status()!.branch })">Go on</button></section>
       }
       @for (t of f.copies(); track t.name) {
-        <section class="part"><h3>Trial copy</h3><b>{{ t.name }}</b><p class="small">Begun {{ day(t.made) }}. The original is not touched by it.</p><button type="button" class="link" (click)="f.show('numbers', t.name, { trial: t.name })">Compare with the original ..</button></section>
+        <section class="part"><h3>Trial copy</h3><b>{{ t.name }}</b>
+          @if (titleOf(t.index); as x) {
+            <p>{{ x }}</p>
+          }
+          <p class="small">Begun {{ day(t.made) }}. The original is not touched by it.</p><button type="button" class="link" (click)="f.show('numbers', t.name, { trial: t.name })">Compare with the original ..</button></section>
       }
     }
   `,
 })
 export class ListSide {
   readonly f = input.required<VersionsPlace>();
+  protected readonly titleOf = (index: number): string => textOf(this.f().notes?.find('branch', String(index)), 'title');
   protected readonly moment = moment;
   protected readonly day = day;
   protected readonly name = tableName;
@@ -135,10 +144,11 @@ export class CompareSide {
 
 @Component({
   selector: 'v-ver-trial-side',
-  imports: [Kv, Choice],
+  imports: [Kv, Choice, NotePart],
   template: `
     @if (it(); as t) {
       <section class="part"><v-kv [of]="[['Begun', day(t.made)], ['Versions in it', '' + t.forward], ['Newer in the original', '' + t.backward]]" /></section>
+      <v-note-part [notes]="f().notes" kind="branch" [key]="'' + t.index" [called]="t.name" [words]="false" [may]="true" />
       <section class="part"><h3>Who may change it</h3><v-choice name="Who may change it" [of]="[[false, 'whoever may change ' + f().name], [true, 'nobody, it is finished']]" [value]="closed()" (valueChange)="close(t.name, $event)" /></section>
       <section class="part">
         <button type="button" class="link" (click)="f().openTrial(t.name)">Open it</button>

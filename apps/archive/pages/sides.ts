@@ -1,13 +1,15 @@
 import { Component, computed, inject, input, resource } from '@angular/core';
 import { asText, copyText, count, kindOf, moment, percent, plural, said, size, took } from '../../../packages/common/data';
 import { Shell } from '../../../packages/common/frame/shell';
+import { NotePart } from '../../../packages/common/notes/part';
 import { Kv, Meter } from '../../../packages/common/ui/parts';
 import type { ArchiveUse } from '../archive';
 import type { Item } from '../model';
 
+const WHY = 'There is none. Switch to "Change" to add one.';
 @Component({
   selector: 'a-archive-side',
-  imports: [Kv, Meter],
+  imports: [Kv, Meter, NotePart],
   template: `
     @if (u().archive(); as a) {
       @let i = a.info()!;
@@ -19,6 +21,7 @@ import type { Item } from '../model';
       </section>
       <section class="part"><v-kv [of]="[['Changed', moment(a.mtime()) || '-'], ['Last tested', tested()], ['Encrypted', i.encrypted ? 'yes' : 'no'], ['Sealed by', i.sealed_by || 'nobody']]" /></section>
       <section class="part"><button type="button" class="btn main" (click)="u().unpack([])">Unpack all</button><button type="button" class="btn" (click)="u().test()">Test</button></section>
+      <v-note-part [notes]="u().notes()" kind="archive" key="archive" [called]="a.name" [words]="false" [first]="true" [may]="u().changes()" [why]="why" />
       @if (!a.boxed()) {
         <section class="part">
           <h3>Earlier packings</h3>
@@ -37,6 +40,7 @@ export class ArchiveSide {
   protected readonly count = count;
   protected readonly size = size;
   protected readonly percent = percent;
+  protected readonly why = WHY;
   protected readonly moment = moment;
   protected readonly tested = computed(() => {
     const t = this.u().archive()?.tested();
@@ -45,13 +49,32 @@ export class ArchiveSide {
 }
 
 @Component({
+  selector: 'a-folder-side',
+  imports: [Kv, NotePart],
+  template: `
+    <section class="part"><v-kv [of]="[['Files', count(item().files)], ['Size', size(item().size)], ['Changed', moment(item().mtime) || '-']]" /></section>
+    <v-note-part [notes]="u().notes()" kind="entry" [key]="item().path" [called]="item().name" [may]="u().changes()" [why]="why" (word)="u().searchAgain({ for: $event })" />
+    <section class="part"><button type="button" class="link" (click)="u().unpack([item()])">Unpack this folder ..</button></section>
+  `,
+})
+export class FolderSide {
+  readonly u = input.required<ArchiveUse>();
+  readonly item = input.required<Item>();
+  protected readonly count = count;
+  protected readonly size = size;
+  protected readonly moment = moment;
+  protected readonly why = WHY;
+}
+
+@Component({
   selector: 'a-file-side',
-  imports: [Kv],
+  imports: [Kv, NotePart],
   template: `
     @if (first.value(); as t) {
       <section class="part"><button type="button" class="box pale" [style]="'display: block; overflow: hidden; width: 100%; height: 190px; padding: 12px 14px; text-align: left'" (click)="u().show(item())"><span class="small lines">{{ t }}</span></button></section>
     }
     <section class="part"><v-kv [of]="facts()" /></section>
+    <v-note-part [notes]="u().notes()" kind="entry" [key]="item().path" [called]="item().name" [may]="u().changes()" [why]="why" (word)="u().searchAgain({ for: $event })" />
     @if (same().length) {
       <section class="part">
         <h3>The same file is also in</h3>
@@ -73,6 +96,7 @@ export class FileSide {
   private readonly shell = inject(Shell);
   readonly u = input.required<ArchiveUse>();
   readonly item = input.required<Item>();
+  protected readonly why = WHY;
   protected readonly above = (p: string): string => p.slice(0, Math.max(0, p.lastIndexOf('/')));
   protected readonly text = computed(() => ['text', 'markdown', 'table'].includes(kindOf(this.item().name)));
   protected readonly first = resource({

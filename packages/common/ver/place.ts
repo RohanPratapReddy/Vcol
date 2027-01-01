@@ -1,7 +1,9 @@
 import { computed, signal } from '@angular/core';
 import { copyText, plural } from '../data';
+import { Drops } from '../drop/drops';
 import { Shell } from '../frame/shell';
 import { LeftRow, Page, Side, Tool, Use } from '../frame/use';
+import { Note, Notes } from '../notes/notes';
 import { ask, askText } from '../ui/ask';
 import { chooseFile } from '../ui/files';
 import type { MenuItem } from '../ui/menu';
@@ -27,6 +29,10 @@ export const sheetOf = (p: Page): VerPage => p.key.split(':')[1] as VerPage;
 /** The versions of one file, with the pages that show them, for whichever app they stand in. */
 export class VersionsPlace extends Family {
   readonly shell: Shell;
+  /** What people say about versions and trial copies. */
+  readonly notes: Notes | null;
+  /** Only versions with this keyword are listed. */
+  readonly word1 = signal('');
   readonly chosen = signal<Version | null>(null);
   readonly trial = signal('');
   readonly aside = signal<readonly Aside[]>([]);
@@ -41,11 +47,13 @@ export class VersionsPlace extends Family {
   ) {
     super(use.injector.get(Link), sort, place);
     this.shell = use.injector.get(Shell);
+    this.notes = use.injector.get(Drops).of(place) ? null : new Notes(this.shell, this.link, place, 'versions');
     void this.again();
   }
   async again(): Promise<void> {
     await this.shell.try(async () => {
       await this.load();
+      if (this.has()) await this.notes?.load();
       this.aside.set(this.files || !this.list().length ? [] : ((await this.ask<{ readonly details?: readonly Aside[] }>({ do: 'stashes' })).details ?? []));
     });
     const c = this.chosen();
@@ -64,6 +72,19 @@ export class VersionsPlace extends Family {
   compareWith(from: number, to: number = NOW, table?: string): void {
     this.look.set('numbers');
     this.show('compare', `${this.called(from)} and ${this.called(to)}`, { from, to, ...(table ? { table } : {}) });
+  }
+  keepComparison(from: number, to: number): void {
+    void this.notes!.keep('compare', 'Keep this comparison', { from, to: to === NOW ? 'now' : to }, `${this.called(from)} and ${this.called(to)}`);
+  }
+  private compareAgain(n: Note): void {
+    const from = Number(n.text['from']);
+    const to = n.text['to'] === 'now' ? NOW : Number(n.text['to']);
+    if (!this.find(from) || (to !== NOW && !this.find(to))) return this.shell.say(`One of the two ${this.word}s is not there any more`);
+    this.compareWith(from, to);
+  }
+  withWord(w: string): void {
+    this.word1.set(w);
+    this.all();
   }
   /** What a version did: it and the one before it. */
   whatChanged(v: Version): void {
@@ -290,6 +311,10 @@ export class VersionsPlace extends Family {
     return [
       { key: 'ver:good', icon: 'lock', name: 'Kept for good', right: String(this.list().filter((v) => v.keep).length || ''), run: () => this.show('good', 'Kept for good') },
       ...(this.files ? [] : [{ key: 'ver:trials', icon: 'trial', name: 'Trial copies', right: String(this.copies().length || ''), run: () => this.show('trials', 'Trial copies') } as const]),
+      ...(this.notes?.kind('compare') ?? []).map((n): LeftRow => ({
+        key: `ver:kept:${n.number}`, icon: 'comp', name: n.name, run: () => this.compareAgain(n),
+        menu: () => [{ label: 'Compare again', icon: 'comp', run: () => this.compareAgain(n) }, { label: 'Rename ..', icon: 'input', run: () => this.notes!.rename(n) }, { label: 'Delete', icon: 'trash', line: true, run: () => this.notes!.drop(n) }],
+      })),
       { key: 'ver:room', icon: 'care', name: 'Room and checks', run: () => this.show('room', 'Room and checks') },
     ];
   }

@@ -3,6 +3,7 @@ import { Page } from '../frame/use';
 import { LendSide } from '../frame/lend';
 import { count, day, percent, plural } from '../data';
 import { Shell } from '../frame/shell';
+import { textOf } from '../notes/notes';
 import { ask } from '../ui/ask';
 import { Icon } from '../ui/icon';
 import { Col, List as Rows } from '../ui/list';
@@ -43,6 +44,7 @@ export class Trials {
   protected readonly good = ['new prices, and what they do to the revenue', 'cleaning a table before everybody gets it', 'an import that you do not trust yet', 'a new column, a new rule'];
   protected readonly cols: readonly Col<Trial>[] = [
     { title: 'Name', text: (t) => t.name },
+    { title: 'What for', look: 'mut', text: (t) => textOf(this.f().notes?.find('branch', String(t.index)), 'title') },
     { title: 'Of', width: 150, look: 'mut', text: () => this.f().name },
     { title: 'Begun from', width: 230, text: (t) => (t.stands === null ? '' : `${this.f().called(t.stands)}, ${day(t.made)}`) },
     { title: 'Versions in it', width: 130, right: true, look: 'num', text: (t) => count(t.forward) },

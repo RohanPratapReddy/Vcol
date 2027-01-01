@@ -76,6 +76,9 @@ const MOST = 2000;
       }
     </div>
     <div class="foot"><span class="said">{{ foot() }}</span>
+      @if (f.notes?.ready() && a() !== b()) {
+        <button type="button" class="btn" (click)="f.keepComparison(a(), b())">Keep this comparison ..</button>
+      }
       @if (f.files) {
         <button type="button" class="btn" [disabled]="!files.value()?.length" (click)="report()">Save the list ..</button>
         @if (file(); as c) {

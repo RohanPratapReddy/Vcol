@@ -1,7 +1,10 @@
 import { Injector, computed, signal } from '@angular/core';
 import { byName, count, kindOf, plural, size } from '../../packages/common/data';
 import { TxtModel } from '../../packages/common/view/txt';
+import { Drops } from '../../packages/common/drop/drops';
 import type { PatternHit } from '../../packages/common/find/patterns';
+import { Note, NoteText, Notes, textOf, titlesOf } from '../../packages/common/notes/notes';
+import { NoteWindow } from '../../packages/common/notes/part';
 import { Shell } from '../../packages/common/frame/shell';
 import { Found, LeftGroup, LeftRow, Mode, Page, Side, Tool, Use } from '../../packages/common/frame/use';
 import { ask, askText } from '../../packages/common/ui/ask';
@@ -38,6 +41,16 @@ export class ExplorerUse extends Use {
   readonly folder = signal('/');
   readonly picked = signal<readonly Item[]>([]);
   readonly tiles = signal(false);
+  /** As the person looks at folders that have no way of their own. */
+  private pictured = false;
+  private readonly said = signal<Notes | null>(null);
+  /** What people say about the files. With several people only when the service leaves out what this one may not know of. */
+  readonly notes = computed(() => {
+    const n = this.said();
+    return n && (n.filtered() || (this.fs()?.people() ?? []).filter((p) => p.kind === 'user').length < 2) ? n : null;
+  });
+  readonly titles = signal<ReadonlyMap<Place, string>>(new Map());
+  readonly wantedSearch = signal<NoteText | null>(null);
   readonly known = signal<readonly { readonly place: Place; readonly size: number; readonly mtime: number }[]>([]);
   readonly mounts = signal<readonly Mounted[]>([]);
   readonly tenants = signal<readonly Tenant[]>([]);
@@ -78,8 +91,10 @@ export class ExplorerUse extends Use {
     };
     add('/', 1);
     const mine = this.mounts().filter((m) => m.file === fs.name).length;
+    const kept = this.notes()?.kind('search') ?? [];
     return [
       { title: 'Folders', rows },
+      ...(kept.length ? [{ title: 'Searches', rows: kept.map((s): LeftRow => ({ key: `s:${s.number}`, icon: 'search', name: s.name, run: () => this.searchAgain(s.text), menu: () => this.keptMenu(s) })) }] : []),
       {
         title: 'File system',
         rows: [
@@ -169,6 +184,7 @@ export class ExplorerUse extends Use {
     found.sort((a, b) => b.mtime - a.mtime);
     const are = await Promise.all(found.slice(0, 60).map((x) => this.link.use<boolean>('fs', x.place, { do: 'is' }).catch(() => false)));
     this.known.set(found.filter((_, k) => are[k]));
+    this.titles.set(await titlesOf(this.link, this.known().slice(0, 6).map((k) => k.place), 'files'));
   }
   async choose(): Promise<void> {
     const p = await chooseFile(this.shell, { title: 'Open a file system', end: '.vcol' });
@@ -178,7 +194,9 @@ export class ExplorerUse extends Use {
     if (!at.path.endsWith('.vcol') || !(await this.link.use<boolean>('fs', at, { do: 'is' }))) return false;
     if (this.fs() && !(await this.shut())) return true;
     const fs = new FileSystem(this.link, at);
-    await fs.load();
+    const notes = this.injector.get(Drops).of(at) ? null : new Notes(this.shell, this.link, at, 'files');
+    await Promise.all([fs.load(), notes?.load()]);
+    this.said.set(notes);
     this.fs.set(fs);
     this.place.set(at);
     this.folder.set('/');
@@ -189,6 +207,8 @@ export class ExplorerUse extends Use {
     this.status.set(`You see what ${fs.user()} may see`);
     this.states.set(new VersionsPlace(this, 'fs', at));
     void this.beside();
+    const first = textOf(this.notes()?.find('files', 'files'), 'first');
+    if (first) await this.reveal(`/${outside(first)}`, true);
     return true;
   }
   /** What stands in the left pane, and may be refused to this user. */
@@ -204,6 +224,7 @@ export class ExplorerUse extends Use {
     this.fs.set(null);
     this.place.set(null);
     this.states.set(null);
+    this.said.set(null);
     this.change.set(false);
     this.picked.set([]);
     return true;
@@ -212,7 +233,7 @@ export class ExplorerUse extends Use {
   async again(): Promise<void> {
     const fs = this.fs();
     if (!fs) return;
-    await this.shell.try(() => fs.load());
+    await Promise.all([this.shell.try(() => fs.load()), this.said()?.load()]);
     const open = ['/', ...this.unfolded(), this.folder()];
     fs.forget();
     await Promise.all([...new Set(open)].map((p) => fs.read(p).catch(() => undefined)));
@@ -237,8 +258,33 @@ export class ExplorerUse extends Use {
   page(key: string, title: string, view: Page['view'], more: Readonly<Record<string, unknown>> = {}): void {
     if (this.fs()) this.shell.open(new Page(this, key, title, view, { u: this, ...more }));
   }
+  viewOf(folder: string): Note | undefined {
+    return this.notes()?.find('view', folder);
+  }
+  look1(tiles: boolean): void {
+    this.tiles.set(tiles);
+    if (!this.viewOf(this.folder())) this.pictured = tiles;
+  }
+  searchAgain(q: NoteText): void {
+    this.wantedSearch.set({ ...q });
+    this.page('search', 'Search', SearchFs);
+  }
+  private keptMenu(s: Note): readonly MenuItem[] {
+    const w = this.change();
+    const why = 'Switch to "Change" at the top right first';
+    return [
+      { label: 'Search again', icon: 'search', run: () => this.searchAgain(s.text) },
+      { label: 'Rename ..', icon: 'input', run: w ? () => this.notes()!.rename(s) : null, why },
+      { label: 'Delete', icon: 'trash', line: true, run: w ? () => this.notes()!.drop(s) : null, why },
+    ];
+  }
+  describe(i: Item): void {
+    void this.shell.window(NoteWindow, { notes: this.notes(), kind: 'path', key: String(i.id), called: i.name, more: { path: i.path }, seen: this.notes()!.find('path', String(i.id)) });
+  }
   go(folder: string): void {
     const fs = this.fs()!;
+    const as = textOf(this.viewOf(folder), 'as');
+    this.tiles.set(as ? as === 'pictures' : this.pictured);
     this.folder.set(folder);
     this.picked.set([]);
     this.unfolded.update((s) => {
@@ -359,6 +405,7 @@ export class ExplorerUse extends Use {
       { label: 'Move to ..', icon: 'folderin', run: w ? () => this.move(items) : null, why },
       { label: 'Second name for it ..', icon: 'copy', run: w && file ? () => this.secondName(file) : null, why },
       { label: 'Link to it ..', icon: 'link', run: w && one ? () => this.linkTo(one) : null, why },
+      ...(one && this.notes()?.ready() ? [{ label: 'Description ..', icon: 'label' as const, run: w ? () => this.describe(one) : null, why }] : []),
       { label: 'Rights ..', icon: 'lock', line: true, run: one ? () => this.rights(one.path) : null },
       { label: 'Why may somebody ..?', icon: 'people', run: one ? () => this.why(one.path) : null },
       { label: 'Older states', icon: 'clock', run: file ? () => this.olderOf(file.path) : null, why: 'Only files have them' },

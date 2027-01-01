@@ -1,7 +1,10 @@
 import { Injector, computed, signal } from '@angular/core';
 import { count, kindOf, plural, size } from '../../packages/common/data';
 import { TxtModel } from '../../packages/common/view/txt';
+import { Drops } from '../../packages/common/drop/drops';
 import type { PatternHit } from '../../packages/common/find/patterns';
+import { Note, NoteText, Notes, textOf, titlesOf } from '../../packages/common/notes/notes';
+import { NoteWindow } from '../../packages/common/notes/part';
 import { Shell } from '../../packages/common/frame/shell';
 import { Found, LeftGroup, LeftRow, Mode, Page, Side, Tool, Use } from '../../packages/common/frame/use';
 import { ask, askText } from '../../packages/common/ui/ask';
@@ -14,7 +17,7 @@ import { Keeper, Viewed, Way } from '../../packages/common/view/viewed';
 import { commandOf, openViewed, sidesOf } from '../../packages/common/view/view-page';
 import { Archive, Item, Report } from './model';
 import { Care } from './pages/care';
-import { ArchiveSide, CareSide, FileSide, SearchSide } from './pages/sides';
+import { ArchiveSide, CareSide, FileSide, FolderSide, SearchSide } from './pages/sides';
 import { Contents } from './pages/contents';
 import { NewArchive } from './pages/new-archive';
 import { PutIn } from './pages/put-in';
@@ -33,6 +36,13 @@ export class ArchiveUse extends Use {
   readonly folder = signal('');
   readonly picked = signal<readonly Item[]>([]);
   readonly tiles = signal(false);
+  /** As the person looks at folders that have no way of their own. */
+  private pictured = false;
+  /** What people say about it; null for an archive from outside or one that was only dropped here. */
+  readonly notes = signal<Notes | null>(null);
+  /** A search that was kept, or a keyword that was clicked. */
+  readonly titles = signal<ReadonlyMap<Place, string>>(new Map());
+  readonly wantedSearch = signal<NoteText | null>(null);
   readonly unfolded = signal<ReadonlySet<string>>(new Set());
   readonly looked = signal<readonly string[]>([]);
   /** Archives in the folders of the service, newest first. */
@@ -75,8 +85,10 @@ export class ArchiveUse extends Use {
     };
     add('', 1);
     const n = this.older()?.count() ?? 0;
+    const kept = this.notes()?.kind('search') ?? [];
     return [
       { title: '', rows },
+      ...(kept.length ? [{ title: 'Searches', rows: kept.map((s): LeftRow => ({ key: `s:${s.number}`, icon: 'search', name: s.name, run: () => this.searchAgain(s.text), menu: () => this.keptMenu(s) })) }] : []),
       {
         title: 'Also here',
         rows: [
@@ -120,7 +132,7 @@ export class ArchiveUse extends Use {
     const older = this.older()?.sides(p);
     if (older?.length) return older;
     if (!a) return [];
-    if (p?.key === 'contents') return this.picked().length === 1 && !this.picked()[0]!.folder ? [{ title: this.picked()[0]!.name, view: FileSide, inputs: { u: this, item: this.picked()[0] } }] : [{ title: a.name, view: ArchiveSide, inputs: { u: this } }];
+    if (p?.key === 'contents') return this.picked().length === 1 ? [{ title: this.picked()[0]!.name, view: this.picked()[0]!.folder ? FolderSide : FileSide, inputs: { u: this, item: this.picked()[0] } }] : [{ title: a.name, view: ArchiveSide, inputs: { u: this } }];
     if (p?.key === 'search') return [{ title: 'How to search', view: SearchSide }];
     if (p?.key === 'care') return [{ title: 'Last test', view: CareSide, inputs: { u: this } }];
     return [];
@@ -149,6 +161,7 @@ export class ArchiveUse extends Use {
     found.sort((a, b) => b.mtime - a.mtime);
     const are = await Promise.all(found.slice(0, 60).map((x) => this.link.use<boolean>('archive', x.place, { do: 'is' }).catch(() => false)));
     this.known.set(found.filter((_, k) => are[k]));
+    this.titles.set(await titlesOf(this.link, this.known().slice(0, 6).map((k) => k.place), 'archive'));
   }
   async choose(): Promise<void> {
     const p = await chooseFile(this.shell, { title: 'Open an archive', end: '.vcol' });
@@ -166,9 +179,11 @@ export class ArchiveUse extends Use {
       if (a.boxed() && e instanceof VcolError) throw new VcolError(e.code, `${nameOf(at.path)} came from outside and can only be opened in a closed room: ${e.message}`);
       throw e;
     }
+    const notes = await this.described(a);
     this.change.set(false);
     this.folder.set('');
     this.picked.set([]);
+    this.notes.set(notes);
     this.archive.set(a);
     this.place.set(at);
     const start = this.shell.pages().find((p) => p.use === this && p.key === 'start');
@@ -176,7 +191,15 @@ export class ArchiveUse extends Use {
     if (start) void this.shell.close(start, true);
     this.status.set(`${plural(a.total().files, 'file')} packed in ${size(a.info()!.size)}`);
     if (!a.boxed()) this.older.set(new VersionsPlace(this, 'archive', at));
+    const first = this.item(textOf(notes?.find('archive', 'archive'), 'first'));
+    if (first) await this.show(first);
     return true;
+  }
+  private async described(a: Archive): Promise<Notes | null> {
+    if (a.boxed() || this.injector.get(Drops).of(a.place)) return null;
+    const n = new Notes(this.shell, this.link, a.place, 'archive');
+    await n.load();
+    return n;
   }
   /** Sent by a browser or over the network: the service remembers that beside the file. */
   private async foreign(at: Place): Promise<boolean> {
@@ -186,6 +209,7 @@ export class ArchiveUse extends Use {
     const a = this.archive();
     if (!a || (await ask(this.shell, `Do you trust who sent ${a.name}?`, ['Then it is opened as your own files are: it can be changed, and unpacked with the programs that are in it.'], [['No', true], ['Yes, I trust the sender']])) !== 1) return;
     a.boxed.set(false);
+    this.notes.set(await this.described(a));
     await this.again();
     this.older.set(new VersionsPlace(this, 'archive', a.place));
   }
@@ -194,13 +218,14 @@ export class ArchiveUse extends Use {
     this.archive.set(null);
     this.place.set(null);
     this.older.set(null);
+    this.notes.set(null);
     this.change.set(false);
     return true;
   }
   async again(): Promise<void> {
     const a = this.archive();
     if (!a) return;
-    await this.shell.try(() => a.load());
+    await Promise.all([this.shell.try(() => a.load()), this.notes()?.load()]);
     if (!a.folders().has(this.folder())) this.folder.set('');
     this.picked.set([]);
   }
@@ -209,7 +234,16 @@ export class ArchiveUse extends Use {
   private page(key: string, title: string, view: Page['view'], more: Readonly<Record<string, unknown>> = {}): void {
     this.shell.open(new Page(this, key, title, view, { u: this, ...more }));
   }
+  viewOf(folder: string): Note | undefined {
+    return this.notes()?.find('view', folder || '/');
+  }
+  look1(tiles: boolean): void {
+    this.tiles.set(tiles);
+    if (!this.viewOf(this.folder())) this.pictured = tiles;
+  }
   go(folder: string): void {
+    const as = textOf(this.viewOf(folder), 'as');
+    this.tiles.set(as ? as === 'pictures' : this.pictured);
     this.folder.set(folder);
     this.picked.set([]);
     this.unfolded.update((s) => {
@@ -240,6 +274,22 @@ export class ArchiveUse extends Use {
     if (!this.archive()) return;
     this.wanted.set(what);
     this.page('search', 'Search', Search);
+  }
+  searchAgain(q: NoteText): void {
+    this.wantedSearch.set({ ...q });
+    this.search(q['in'] === 'inside' ? 'inside' : 'names');
+  }
+  private keptMenu(s: Note): readonly MenuItem[] {
+    const w = this.change();
+    const why = 'Switch to "Change" at the top right first';
+    return [
+      { label: 'Search again', icon: 'search', run: () => this.searchAgain(s.text) },
+      { label: 'Rename ..', icon: 'input', run: w ? () => this.notes()!.rename(s) : null, why },
+      { label: 'Delete', icon: 'trash', line: true, run: w ? () => this.notes()!.drop(s) : null, why },
+    ];
+  }
+  describe(i: Item): void {
+    void this.shell.window(NoteWindow, { notes: this.notes(), kind: 'entry', key: i.path, called: i.name, seen: this.notes()!.find('entry', i.path) });
   }
   readonly wanted = signal<'names' | 'inside' | 'twice'>('names');
   care(): void {
@@ -320,6 +370,7 @@ export class ArchiveUse extends Use {
       { label: 'Replace with ..', icon: 'pack', run: w && file ? () => this.replace(file) : null, why },
       { label: 'Rename', note: 'F2', icon: 'input', run: w && one ? () => this.rename(one) : null, why },
       { label: 'Move to ..', icon: 'folderin', run: w ? () => this.move(items) : null, why },
+      ...(one && this.notes()?.ready() ? [{ label: 'Description ..', icon: 'label' as const, run: w ? () => this.describe(one) : null, why }] : []),
       { label: 'Search in it', icon: 'search', line: true, run: () => this.search('inside') },
       { label: 'Take out for good ..', note: 'Del', icon: 'trash', care: true, line: true, run: w ? () => this.takeOut(items) : null, why },
     ];
@@ -388,8 +439,9 @@ export class ArchiveUse extends Use {
     const t = text.toLowerCase();
     const out: Found[] = [];
     for (const e of this.archive()?.entries() ?? []) {
-      if (!nameOf(e.path).toLowerCase().includes(t)) continue;
-      out.push({ icon: e.kind === 'folder' ? 'folder' : 'doc', name: nameOf(e.path), where: aboveOf(e.path), run: () => (e.kind === 'folder' ? this.go(e.path) : void this.show(this.item(e.path)!)) });
+      const title = textOf(this.notes()?.find('entry', e.path), 'title');
+      if (!nameOf(e.path).toLowerCase().includes(t) && !title.toLowerCase().includes(t)) continue;
+      out.push({ icon: e.kind === 'folder' ? 'folder' : 'doc', name: title ? `${nameOf(e.path)}: ${title}` : nameOf(e.path), where: aboveOf(e.path), run: () => (e.kind === 'folder' ? this.go(e.path) : void this.show(this.item(e.path)!)) });
       if (out.length === 40) break;
     }
     return out;

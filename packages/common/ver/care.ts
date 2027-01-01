@@ -2,6 +2,8 @@ import { Component, computed, effect, inject, input, linkedSignal, resource, sig
 import { Page } from '../frame/use';
 import { LendSide } from '../frame/lend';
 import { count, day, percent, plural, said, size, sum } from '../data';
+import { Note } from '../notes/notes';
+import { NoteLost } from '../notes/part';
 import { Shell } from '../frame/shell';
 import { askText } from '../ui/ask';
 import { Icon } from '../ui/icon';
@@ -178,7 +180,7 @@ export class Clean {
 /** Is everything whole, and what does it take? */
 @Component({
   selector: 'v-ver-room',
-  imports: [Ways, Meter, Icon],
+  imports: [Ways, Meter, Icon, NoteLost],
   host: { class: 'sheet', '[style.height.%]': '100' },
   template: `
     @let f = this.f();
@@ -195,6 +197,7 @@ export class Clean {
         }
       }
       <div [style]="'margin-top: 24px'"><v-rows [of]="ways()" [key]="240" /></div>
+      <v-note-lost [notes]="f.notes" [may]="true" [there]="there" />
     </div>
     <div class="foot"><span class="said">{{ at() ? 'Checked ' + said(at()) : '' }}</span></div>
   `,
@@ -202,6 +205,8 @@ export class Clean {
 export class Room {
   private readonly shell = inject(Shell);
   readonly f = input.required<VersionsPlace>();
+  /** The service looks for trial copies under another name than it gives them. */
+  protected readonly there = (n: Note): boolean => n.kind === 'branch' && this.f().trials().some((t) => String(t.index) === n.name);
   protected readonly size = size;
   protected readonly said = said;
   protected readonly full = computed(() => sum(this.f().list().map((v) => v.bytes)));

@@ -1,15 +1,18 @@
-import { Component, ElementRef, computed, effect, inject, input, resource, signal, untracked } from '@angular/core';
+import { Component, ElementRef, computed, effect, inject, input, resource, signal, untracked, viewChild } from '@angular/core';
 import { TYPES, count, day, ending, kindOf, moment, plural, size, sum } from '../../../packages/common/data';
 import { Shell } from '../../../packages/common/frame/shell';
+import { NoteText, sameText, textOf } from '../../../packages/common/notes/notes';
+import { NotePart } from '../../../packages/common/notes/part';
 import { askText } from '../../../packages/common/ui/ask';
 import { Icon } from '../../../packages/common/ui/icon';
 import { iconOf } from '../../../packages/common/ui/icon-of';
-import { Col, List } from '../../../packages/common/ui/list';
+import { Col, List, Order } from '../../../packages/common/ui/list';
 import { Kv, Path, Seg } from '../../../packages/common/ui/parts';
 import { aboveOf } from '../../../packages/common/wire/link';
 import type { ExplorerUse } from '../explorer';
 import { Item, may, whoMay } from '../model';
 
+const WHY = 'There is none. Switch to "Change" to add one.';
 const MODES = { linux: 'like Linux', mask8: '8 for each', mask16: 'all 16 for each' } as const;
 @Component({
   selector: 'x-tile',
@@ -51,7 +54,12 @@ export class FileTile {
     @if (u().fs(); as fs) {
       <div class="view-head">
         <v-path [of]="path()" (went)="up($event)" />
-        <v-seg name="List or pictures" [of]="[[false, 'List', 'rowsv'], [true, 'Pictures', 'tiles']]" [value]="u().tiles()" (valueChange)="u().tiles.set($event)" />
+        <div class="line">
+          @if (other()) {
+            <button type="button" class="link" (click)="always()">Always show this folder so</button>
+          }
+        <v-seg name="List or pictures" [of]="[[false, 'List', 'rowsv'], [true, 'Pictures', 'tiles']]" [value]="u().tiles()" (valueChange)="u().look1($event)" />
+        </div>
       </div>
       @if (closed(); as why) {
         <div class="center">
@@ -74,7 +82,7 @@ export class FileTile {
               }
             </div>
           } @else {
-            <v-list [style]="'flex: 1'" [name]="u().folder()" [rows]="items()" [cols]="cols()" [icon]="icon" [many]="true" [(chosen)]="chosen" [none]="read() ? 'This folder is empty.' : 'Reading ..'" (opened)="u().show($event)" (looked)="shell.right.set(true)" (menu)="menu($event.event, $event.row)" (keyed)="key($event)" />
+            <v-list [style]="'flex: 1'" [name]="u().folder()" [rows]="items()" [cols]="cols()" [start]="order()" [icon]="icon" [many]="true" [(chosen)]="chosen" [none]="read() ? 'This folder is empty.' : 'Reading ..'" (opened)="u().show($event)" (looked)="shell.right.set(true)" (menu)="menu($event.event, $event.row)" (keyed)="key($event)" />
             @if (u().folder() === '/') {
               <p class="small" [style]="'padding-top: 10px'">Everything is in one file. You see it as the user {{ fs.user() }}.</p>
             }
@@ -102,11 +110,34 @@ export class Files {
   protected readonly size = size;
   protected readonly one = (i: Item): ReadonlySet<Item> => new Set([i]);
   protected readonly icon = (i: Item) => (i.kind === 'folder' ? ('folder' as const) : i.kind === 'link' ? ('link' as const) : !may(i, 'read') ? ('lock' as const) : iconOf(i.name));
+  private title(i: Item): string {
+    return textOf(this.u().notes()?.find('path', String(i.id)), 'title');
+  }
+  private readonly table = viewChild<List<Item>>(List);
+  protected readonly order = computed<Order | null>(() => {
+    const s = this.u().viewOf(this.u().folder())?.text['sort'] as Partial<Order> | undefined;
+    return typeof s?.by === 'string' ? { by: s.by, up: s.up !== false } : null;
+  }, { equal: (a, b) => a?.by === b?.by && a?.up === b?.up });
+  private readonly shown = computed<NoteText>(() => {
+    const sort = this.u().tiles() ? this.order() : (this.table()?.sort() ?? null);
+    return { ...(this.u().tiles() ? { as: 'pictures' } : {}), ...(sort ? { sort } : {}) };
+  });
+  /** It is shown in another way than the one that was kept for it. */
+  protected readonly other = computed(() => {
+    const was = this.u().viewOf(this.u().folder())?.text;
+    return this.u().changes() && !!this.u().notes()?.ready() && !sameText(this.shown(), { ...(was?.['as'] === 'pictures' ? { as: 'pictures' } : {}), ...(this.order() ? { sort: this.order()! } : {}) });
+  });
+  protected always(): void {
+    const folder = this.u().folder();
+    const now = this.shown();
+    void this.u().notes()!.told(() => this.u().notes()!.save('view', folder, Object.keys(now).length ? now : null, this.u().viewOf(folder)), 'It is always shown so');
+  }
   protected readonly cols = computed<readonly Col<Item>[]>(() => {
     const fs = this.u().fs();
     const called = (n: number): string => fs?.called(n) ?? '';
     return [
       { title: 'Name', grow: 3, text: (i) => i.name, order: (a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }) },
+      ...(this.items().some((i) => this.title(i)) ? [{ title: 'Title', grow: 3, text: (i: Item) => this.title(i), order: (a: Item, b: Item) => this.title(a).localeCompare(this.title(b), 'en', { numeric: true }) }] : []),
       { title: 'Owner', width: 110, look: 'mut', text: (i) => called(i.owner), order: (a, b) => called(a.owner).localeCompare(called(b.owner)) },
       { title: 'Group', width: 100, look: 'mut', text: (i) => called(i.group) },
       { title: 'Who may', width: 130, look: 'mut', text: whoMay },
@@ -157,10 +188,11 @@ export class Files {
 
 @Component({
   selector: 'x-self-side',
-  imports: [Kv],
+  imports: [Kv, NotePart],
   template: `
     @if (u().fs()?.facts(); as f) {
       <section class="part"><h3>This file system</h3><v-kv [of]="[['Files and folders', count(f.files + f.folders)], ['In use', size(f.bytes)], ['On the disk', size(f.size)], ['Rights', modes[f.mode]]]" /></section>
+      <v-note-part [notes]="u().notes()" kind="files" key="files" [called]="u().fs()!.name" [words]="false" [first]="true" [may]="u().changes()" [why]="why" />
       <section class="part"><h3>You</h3><v-kv [of]="[['User', f.user.name], ['Groups', groups()]]" /><button type="button" class="link" (click)="u().somebodyElse()">Another user ..</button></section>
       <section class="part"><h3>Older states</h3><v-kv [of]="[['Kept of each file', '' + f.most], ['Take up', size(f.older)]]" /></section>
       <section class="part"><button type="button" class="btn main" (click)="u().connect()">Use as a folder ..</button><p class="small gap">Then every program can open these files.</p></section>
@@ -171,15 +203,17 @@ export class SelfSide {
   readonly u = input.required<ExplorerUse>();
   protected readonly count = count;
   protected readonly size = size;
+  protected readonly why = WHY;
   protected readonly modes = MODES;
   protected readonly groups = computed(() => this.u().fs()!.groupsOf(this.u().fs()!.facts()!.user.id).join(', ') || 'none');
 }
 
 @Component({
   selector: 'x-stat-side',
-  imports: [Kv, Icon],
+  imports: [NotePart, Kv, Icon],
   template: `
     <section class="part"><h3>{{ item().name }}</h3><v-kv [of]="facts()" /></section>
+    <v-note-part [notes]="u().notes()" kind="path" [key]="'' + item().id" [called]="item().name" [more]="{ path: item().path }" [may]="u().changes()" [why]="why" (word)="u().searchAgain({ for: $event })" />
     <section class="part"><h3>You may</h3>
       @for (s of can(); track s[0]) {
         <div class="line" [style]="'margin: 0; min-height: 26px'"><v-icon [name]="s[1] ? 'tick' : 'cross'" [class]="s[1] ? 'grn' : ''" /><span>{{ s[0] }}</span></div>
@@ -202,6 +236,7 @@ export class StatSide {
   private readonly shell = inject(Shell);
   readonly u = input.required<ExplorerUse>();
   readonly item = input.required<Item>();
+  protected readonly why = WHY;
   protected may(r: 'write-meta'): boolean {
     return may(this.item(), r);
   }
