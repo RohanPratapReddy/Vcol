@@ -6,6 +6,7 @@ on:
     paths:
       - ".github/workflows/addons.yml"
       - "vcol/src/backend/utils/addons/**"
+      - "vcol/src/backend/utils/versioning/external/**"
       - "vcol/src/backend/_safe/addons/**"
       - "vcol/src/tests/addon*"
       - "vcol/src/tests/start_lists.py"
