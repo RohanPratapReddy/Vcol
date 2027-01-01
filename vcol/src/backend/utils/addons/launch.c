@@ -392,19 +392,34 @@ typedef HRESULT(WINAPI *LaFind)(PCWSTR name, PSID *sid);
 
 static int la_wno(const char *what) { return la_no("%s: error %lu of Windows", what, (unsigned long)GetLastError()); }
 /* one container for each version of each add-on; its folder has the name with the SHA-256 */
+static void la_container_name(const char *folder, wchar_t w[65]) {
+    const char *name = folder;
+    for (const char *p = folder; *p; p++) if (*p == '/' || *p == '\\') name = p + 1;
+    memcpy(w, L"vcol.addon.", 12 * sizeof *w);                       /* at most 64 letters */
+    size_t n = wcslen(w);
+    const size_t len = strlen(name);
+    for (const char *p = len > 64 - n ? name + len - (64 - n) : name; *p && n < 64; p++) w[n++] = (wchar_t)(unsigned char)*p;
+    w[n] = 0;
+}
+/* the add-on is gone: its container goes too, with its folder below AppData\Local\Packages and its entry in the registry of Windows */
+static int la_gone(const char *folder) {
+    HMODULE m = LoadLibraryExA("userenv.dll", NULL, 0x800);
+    FARPROC a = m ? GetProcAddress(m, "DeleteAppContainerProfile") : NULL;
+    HRESULT(WINAPI *drop)(PCWSTR name);
+    if (!a) return LA_FAILED;
+    memcpy(&drop, &a, sizeof drop);
+    wchar_t w[65];
+    la_container_name(folder, w);
+    return SUCCEEDED(drop(w)) ? 0 : LA_FAILED;
+}
 static PSID la_container(const char *folder) {
     HMODULE m = LoadLibraryExA("userenv.dll", NULL, 0x800);          /* only from the folder of the system */
     if (!m) return NULL;
     LaMake make; LaFind find; FARPROC a = GetProcAddress(m, "CreateAppContainerProfile"), b = GetProcAddress(m, "DeriveAppContainerSidFromAppContainerName");
     if (!a || !b) return NULL;
     memcpy(&make, &a, sizeof make); memcpy(&find, &b, sizeof find);
-    const char *name = folder;
-    for (const char *p = folder; *p; p++) if (*p == '/' || *p == '\\') name = p + 1;
-    wchar_t w[65] = L"vcol.addon.";                                  /* at most 64 letters */
-    size_t n = wcslen(w);
-    const size_t len = strlen(name);
-    for (const char *p = len > 64 - n ? name + len - (64 - n) : name; *p && n < 64; p++) w[n++] = (wchar_t)(unsigned char)*p;
-    w[n] = 0;
+    wchar_t w[65];
+    la_container_name(folder, w);
     PSID sid = NULL;
     HRESULT r = make(w, w, L"An add-on of Vcol", NULL, 0, &sid);
     if (r == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) r = find(w, &sid);
@@ -432,10 +447,11 @@ static void la_word(wchar_t *line, size_t room, const char *w) {     /* the word
 }
 static int vcol_addon_launch(int argc, char **argv) {
     LaAsk a;
+    if (argc == 1 && !strncmp(argv[0], "gone=", 5)) return la_gone(argv[0] + 5);
     if (la_ask(argc, argv, &a)) return la_no("this is how Vcol starts add-ons, and nothing for people");
     const int boxed = !((a.without & LA_FILES) && (a.without & LA_NETWORK));
     if (boxed && (a.without & (LA_FILES | LA_NETWORK))) return la_no("on Windows files and network have one lock: locks=all-but-files,network");
-    wchar_t *line = (wchar_t *)calloc(32768, sizeof *line), *work = sys_wide(a.work), *folder = sys_wide(a.folder), env[1024] = L"";
+    wchar_t *line = (wchar_t *)calloc(32768, sizeof *line), *work = sys_wide(a.work), *folder = sys_wide(a.folder), env[2048] = L"";
     if (!line || !work || !folder) return la_no("out of memory");
     if (a.with) la_word(line, 32768, a.with);
     la_word(line, 32768, a.run);
@@ -445,18 +461,27 @@ static int vcol_addon_launch(int argc, char **argv) {
         GetWindowsDirectoryW(root, MAX_PATH);
         size_t n = 0;
         const int most = a.threads > 0 ? a.threads : 1;
-        n += (size_t)_snwprintf(env + n, 1024 - n, L"CUDA_CACHE_DISABLE=1") + 1;
-        n += (size_t)_snwprintf(env + n, 1024 - n, L"MKL_NUM_THREADS=%d", most) + 1;
-        n += (size_t)_snwprintf(env + n, 1024 - n, L"OMP_NUM_THREADS=%d", most) + 1;
-        n += (size_t)_snwprintf(env + n, 1024 - n, L"OPENBLAS_NUM_THREADS=%d", most) + 1;
-        n += (size_t)_snwprintf(env + n, 1024 - n, L"PYTHONDONTWRITEBYTECODE=1") + 1;
-        n += (size_t)_snwprintf(env + n, 1024 - n, L"PYTHONNOUSERSITE=1") + 1;
-        n += (size_t)_snwprintf(env + n, 1024 - n, L"SystemRoot=%ls", root) + 1;
-        n += (size_t)_snwprintf(env + n, 1024 - n, L"VCOL_ADDON_THREADS=%d", most) + 1;
+        n += (size_t)_snwprintf(env + n, 2048 - n, L"CUDA_CACHE_DISABLE=1") + 1;
+        const wchar_t *own = !wcsncmp(work, L"\\\\?\\", 4) ? work + 4 : work;      /* without LOCALAPPDATA Windows starts nothing in a container (error 203); it puts the folder of the container in its place */
+        if (wcslen(own) > 400) return la_no("the folder in which the add-on works has too long a name");
+        n += (size_t)_snwprintf(env + n, 2048 - n, L"LOCALAPPDATA=%ls", own) + 1;
+        n += (size_t)_snwprintf(env + n, 2048 - n, L"MKL_NUM_THREADS=%d", most) + 1;
+        n += (size_t)_snwprintf(env + n, 2048 - n, L"OMP_NUM_THREADS=%d", most) + 1;
+        n += (size_t)_snwprintf(env + n, 2048 - n, L"OPENBLAS_NUM_THREADS=%d", most) + 1;
+        n += (size_t)_snwprintf(env + n, 2048 - n, L"PYTHONDONTWRITEBYTECODE=1") + 1;
+        n += (size_t)_snwprintf(env + n, 2048 - n, L"PYTHONNOUSERSITE=1") + 1;
+        n += (size_t)_snwprintf(env + n, 2048 - n, L"SystemRoot=%ls", root) + 1;
+        n += (size_t)_snwprintf(env + n, 2048 - n, L"TEMP=%ls", own) + 1;
+        n += (size_t)_snwprintf(env + n, 2048 - n, L"TMP=%ls", own) + 1;
+        n += (size_t)_snwprintf(env + n, 2048 - n, L"VCOL_ADDON_THREADS=%d", most) + 1;
         env[n] = 0;
     }
     LaBox box = {NULL, NULL, 0, 0};
+    HANDLE turn = NULL;
     if (boxed) {
+        /* one after the other: of two that make the same container at once, the second finds half of it. Until the add-on is started; if this process dies, Windows lets go by itself */
+        turn = CreateMutexW(NULL, FALSE, L"Local\\vcol.addon.start");
+        if (turn) WaitForSingleObject(turn, 20000);
         if (!(box.sid = la_container(a.folder))) return la_wno("the container for the add-on cannot be made. The owner can allow that it is missing: locks=all-but-files,network");
         if (la_may_read(folder, box.sid) || la_may_read(work, box.sid)) return la_wno("the container cannot be given the right to read the add-on");
     }
@@ -479,17 +504,25 @@ static int vcol_addon_launch(int argc, char **argv) {
         || (boxed && !UpdateProcThreadAttribute(s.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &box, sizeof box, NULL, NULL))
         || (!a.helpers && !(a.without & LA_PROGRAMS) && !UpdateProcThreadAttribute(s.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &policy, sizeof policy, NULL, NULL)))
         return la_wno("the locks for the add-on cannot be set");
-    /* it stands still until it is in the job */
-    if (!CreateProcessW(NULL, line, NULL, NULL, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, env, !wcsncmp(work, L"\\\\?\\", 4) ? work + 4 : work, &s.StartupInfo, &p))
+    /* it stands still until it is in the job. It has no console: for one, even a hidden one, Windows starts a program of its own (conhost), which the lock for programs does not let through */
+    if (!CreateProcessW(NULL, line, NULL, NULL, TRUE, CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, env, !wcsncmp(work, L"\\\\?\\", 4) ? work + 4 : work, &s.StartupInfo, &p))
         return la_wno("the add-on cannot be started (a script needs its interpreter: --with; an interpreter has to lie where containers may read, as C:\\Program Files)");
+    if (turn) { ReleaseMutex(turn); CloseHandle(turn); }
     if (!AssignProcessToJobObject(job, p.hProcess)) { TerminateProcess(p.hProcess, LA_FAILED); return la_wno("the limits for the add-on cannot be set"); }
-    for (int k = 0; k < 3; k++) CloseHandle(pipes[k]);               /* or the other side would never see the end */
+    for (int k = 0; k < 2; k++) CloseHandle(pipes[k]);               /* or the other side would never see the end. The third one stays: here it is said why the add-on ended */
     ResumeThread(p.hThread);
     HANDLE wait[2] = {p.hProcess, OpenProcess(SYNCHRONIZE, FALSE, (DWORD)a.parent)};
     WaitForMultipleObjects(wait[1] ? 2 : 1, wait, FALSE, INFINITE);
     DWORD code = 124;
     if (WaitForSingleObject(p.hProcess, 0) == WAIT_OBJECT_0) GetExitCodeProcess(p.hProcess, &code);
     TerminateJobObject(job, LA_FAILED);
+    if (code >= 120) {                                               /* a crash, or a library of it that the locks keep away */
+        const char *cut = a.with ? a.with : "", *last = cut;
+        for (const char *p = cut; *p; p++) if (*p == '/' || *p == '\\') last = p;
+        if (a.with && boxed && (code == 0xC0000135u || code == 0xC0000022u))
+            la_no("icacls \"%.*s\" /grant \"*S-1-15-2-1:(OI)(CI)RX\" is needed: add-ons may not read the folder of this interpreter", (int)(last - cut), cut);
+        else la_no("the add-on ended with 0x%08lX", (unsigned long)code);
+    }
     return code < 120 ? (int)code : 124;
 }
 #endif

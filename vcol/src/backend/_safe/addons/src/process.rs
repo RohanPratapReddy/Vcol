@@ -99,6 +99,15 @@ fn start(l: &Launch, work: &WorkDir) -> Result<Child> {
     lock(starter()).send(Job { command: c, back }).map_err(|_| gone())?;
     rx.recv().map_err(|_| gone())?
 }
+/// Windows: the container of a copy that is taken away. Only the launcher can say its name.
+#[cfg(windows)]
+pub(crate) fn forget_container(dir: &Path) {
+    use std::os::windows::process::CommandExt;
+    let Ok(l) = registry::launcher() else { return };
+    let _ = Command::new(l).arg("__addon").arg(pair("gone", dir)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x0800_0000).status();      // no window
+}
+#[cfg(not(windows))]
+pub(crate) fn forget_container(_: &Path) {}
 fn pair(k: &str, p: &Path) -> std::ffi::OsString {
     let mut s = std::ffi::OsString::from(k);
     s.push("=");

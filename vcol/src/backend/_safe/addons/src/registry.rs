@@ -603,10 +603,17 @@ fn asked(name: &str, need: &Need) -> Result<()> {
 
 /* ---------------------------------------------------------------- registering */
 
+/// Takes a copy away. Windows keeps a container for each copy that ever started: that goes with it.
+fn discard(dir: &Path) -> std::io::Result<()> {
+    let r = fs::remove_dir_all(dir);
+    process::forget_container(dir);
+    r
+}
+
 /// Copied, described and tried, but not registered. Dropping it takes the copy away.
 pub struct Candidate { entry: Entry, dir: PathBuf, taken: bool, pub notes: Vec<String> }
 impl Drop for Candidate {
-    fn drop(&mut self) { if !self.taken { let _ = fs::remove_dir_all(&self.dir); } }
+    fn drop(&mut self) { if !self.taken { let _ = discard(&self.dir); } }
 }
 impl Candidate {
     /// `path`: the wrapper, or a folder in which exactly one file is called wrapper (with any ending). `with`: the interpreter.
@@ -690,6 +697,7 @@ impl Candidate {
             if old.as_ref().is_none_or(|o| o.folder != to) {
                 let _ = fs::remove_dir_all(root.join(&to));           // left behind by a program that was ended
                 fs::rename(&self.dir, root.join(&to)).map_err(|e| io(&self.dir, e))?;
+                process::forget_container(&self.dir);                          // the one of the trial; under the new name it gets another
                 self.taken = true;
             }
             self.entry.folder.clone_from(&to);
@@ -700,7 +708,7 @@ impl Candidate {
         })?;
         process::drop_kept(&name);
         process::forgive(&name);
-        if let Some(o) = old { if o.folder != to { let _ = fs::remove_dir_all(root.join(&o.folder)); } }
+        if let Some(o) = old { if o.folder != to { let _ = discard(&root.join(&o.folder)); } }
         note(&format!("add-on {name} {} was added: {}", self.entry.description.version, hex(&self.entry.sha256)));
         wish_wrapper(&self.entry)
     }
@@ -715,7 +723,7 @@ fn clear_old(root: &Path) {
         let Ok(all) = fs::read_dir(&d) else { continue };
         for p in all.flatten().map(|e| e.path()) {
             let ours = d != *root || p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("new-"));
-            if ours && old(&p) { let _ = fs::remove_dir_all(&p); }
+            if ours && old(&p) { let _ = discard(&p); }
         }
     }
 }
@@ -807,7 +815,7 @@ pub fn remove(name: &str) -> Result<()> {
     let e = change(|r| { let e = Arc::clone(r.find(name)?); r.entries.retain(|x| x.description.name != e.description.name); Ok(e) })?;
     process::drop_kept(name);
     let d = e.dir()?;
-    fs::remove_dir_all(&d).or_else(|x| if x.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(io(&d, x)) })?;
+    discard(&d).or_else(|x| if x.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(io(&d, x)) })?;
     note(&format!("add-on {name} was removed"));
     unwish(name)
 }

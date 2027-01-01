@@ -236,7 +236,7 @@ int vcol_addon_attach(const char *lang, const char *name, const char *from, cons
     *stage = *with = *addon = NULL;
 #ifdef _WIN32
     (void)lang; (void)name; (void)from; (void)words;
-    return vlb_no(err, errlen, VU_E_UNSUPPORTED, "attach is not built for Windows yet: Windows has no locks for add-ons, and a host would only start if the owner let them all go");
+    return vlb_no(err, errlen, VU_E_UNSUPPORTED, "attach is not built for Windows yet. An add-on that is a program, or a script with its interpreter, works there: vcol addon add PATH --with INTERPRETER");
 #else
     static const struct { const char *word, *suffix, *program, *wrapper; int lang; } langs[] = {{"python", "python", "python3", "wrapper.py", 1}, {"node", "js", "node", "wrapper.mjs", 2},
         {"javascript", "js", "node", "wrapper.mjs", 2}, {"typescript", "js", "node", "wrapper.mjs", 2}, {"java", "java", "java", "wrapper.java", 3}, {"kotlin", "java", "java", "wrapper.java", 3},

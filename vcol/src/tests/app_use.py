@@ -875,6 +875,55 @@ def told(d):                             # what is said about the files of a fil
     s.end()
 
 
+def tenants(d):                          # descriptions for people of a tenant: their folder is "/" for them
+    data, files, master, _ = with_users(d, ("boss", "all, grant, users"), ("ada", "all"), ("bea", "all"), ("adm", "all"))
+    s = Service(files, more=("--master-file", master), data=data)
+    boss = Page(s)
+    login(boss, "boss")
+    pages = {}
+    for n in "ada", "bea", "adm":
+        pages[n] = Page(s, secret=boss.secret)
+        login(pages[n], n)
+    Use(boss, "fs", "fs.vcol")("make", mode="mask16", first="boss", keep=0)
+    o = Use(pages["adm"], "fs", "fs.vcol")                             # nobody in there, with every right on the file: the administrator
+    first = [u["signin"] for u in o("facts")["users"] if u["name"] == "boss"][0]
+    for k, (n, t) in enumerate((("ada", "red"), ("bea", "blue")), 1):
+        o("owner", path="/" + t, owner=o("user_add", name=n, kind="user", signin=first + k, tenant=o("tenant_add", name=t)["id"])["id"])
+    seen = {}
+    for n in "ada", "bea":                                             # both have a folder and a file with the same names
+        f = Use(pages[n], "fs", "fs.vcol")
+        assert f("facts")["user"]["name"] == n
+        f("folder", path="/plans")
+        f("write", path="/plans/a.txt", data=n.encode())
+        seen[n] = {x["path"]: x["id"] for x in f("walk", path="/")}
+        assert set(seen[n]) == {"/plans", "/plans/a.txt"}, seen
+    q = {n: Use(pages[n], "descriptions", "fs.vcol") for n in pages}
+    rev = 0
+    for n in "ada", "bea":
+        rev = q[n]("save", revision=rev, objects=[{"kind": "path", "name": str(i), "text": {"title": "%s of %s" % (p, n), "path": p}} for p, i in seen[n].items()])["revision"]
+    rev = q["adm"]("save", revision=rev, objects=[{"kind": "files", "text": {"title": "All tenants"}}, {"kind": "view", "name": "/", "text": {"as": "list"}}, {"kind": "view", "name": "/plans", "text": {"as": "list"}},
+                                                  {"kind": "search", "name": "secret plan of blue", "text": {"for": "x"}}])["revision"]
+    whole = q["adm"]("list", texts=True, check=True)
+    assert len(whole["objects"]) == 8 and [m["name"] for m in whole["missing"]] == ["/plans"], whole      # at the top there is no folder that is called so
+    for n, other in ("ada", "bea"), ("bea", "ada"):
+        l = q[n]("list", texts=True, check=True)
+        assert {(o["kind"], o["text"]["path"], o["text"]["title"]) for o in l["objects"]} == {("path", p, "%s of %s" % (p, n)) for p in seen[n]}, l
+        assert l["missing"] == [] and l["filtered"] is True and other not in str(l["objects"]) and "blue" not in str(l["objects"]) and "red" not in str(l["objects"]), l
+        theirs = [o["number"] for o in whole["objects"] if o["kind"] == "path" and int(o["name"]) in seen[other].values()][0]
+        mine = l["objects"][0]["number"]
+        fails(-2, lambda: q[n]("get", number=theirs))
+        for k in ({"number": theirs, "text": {"title": "x"}}, {"kind": "path", "name": str(seen[other]["/plans"]), "text": {"path": "/plans"}}, {"kind": "files", "text": {"title": "x"}}, {"kind": "view", "name": "/plans", "text": {}},
+                  {"kind": "search", "name": "s", "text": {"for": "x"}}, {"kind": "mount", "name": "m", "text": {}}, {"number": mine, "name": str(seen[other]["/plans"])}):
+            fails(-4, lambda: q[n]("save", revision=rev, objects=[k]))
+        fails(-4, lambda: q[n]("drop", revision=rev, numbers=[theirs]))
+    # moved by themselves: it goes along, and the other one notices nothing
+    Use(pages["ada"], "fs", "fs.vcol")("move", path="/plans/a.txt", as_="/b.txt")
+    t = {o["text"]["path"] for o in q["ada"]("list", texts=True)["objects"]}
+    assert t == {"/plans", "/b.txt"}, t
+    assert len(q["adm"]("list", check=True)["missing"]) == 1
+    s.end()
+
+
 def places(d):                           # what the hub asks: all files together
     os.mkdir(os.path.join(d, "own"), 0o700)
     s, p, at = begin(d, data=os.path.join(d, "own"))      # what the hub keeps does not go among the settings of whoever runs this
@@ -1366,7 +1415,7 @@ def inside_of(at):
     return at("")
 
 
-TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows, doubts, pages_of, beside, users, places, told, tools, terminal, drop, cells)}
+TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows, doubts, pages_of, beside, users, places, told, tenants, tools, terminal, drop, cells)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

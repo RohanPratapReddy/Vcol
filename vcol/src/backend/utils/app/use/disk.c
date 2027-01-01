@@ -339,6 +339,7 @@ static int wu_disk(WuAsk *q, WJBuf *out) {
                 if (!(rc = vfs_as(v, VFS_ADMIN, WU_ERR(q))) && !(rc = vfs_principals(v, pf_is, &one, WU_ERR(q))) && !(rc = vfs_as(v, user, WU_ERR(q))) && one.found != 1) rc = vu_fail(WU_ERR(q), VU_E_NOTFOUND, one.found ? "several are called %s" : "nobody is called %s", name);
                 id[k] = one.id; free(name);
             }
+            if (!rc && both && wu_in(" owner perm policy rule_add rule_remove rules ", q->what)) rc = vfs_as(v, VFS_ADMIN, WU_ERR(q));      /* rights are the work of the administrator, who comes everywhere for that: the folder of a tenant belongs to nobody else at first */
             char drop[80] = " at files "; for (int k = 0; k < 6; k++) if (id[k]) { strcat(drop, some[k]); strcat(drop, " "); }
             if (!rc && !(rc = wu_words(q, &w, drop, " file handle user care every_s read_only wait_ms idle_ms level "))) {
                 for (int k = 0; k < 6; k++) if (id[k]) wu_n(&w, some[k], id[k]);

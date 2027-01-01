@@ -6,7 +6,8 @@ import json, os, shutil, signal, socket, struct, subprocess, sys, tempfile, thre
 from concurrent.futures import ThreadPoolExecutor
 
 VCOL, EXAMPLES = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
-LINUX = sys.platform.startswith("linux")
+LINUX, WIN = sys.platform.startswith("linux"), sys.platform == "win32"
+EXE = ".exe" if WIN else ""
 
 
 class Home:
@@ -16,6 +17,11 @@ class Home:
         # no session bus: the key of addon.dat must not go into the keyring of whoever runs the tests
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("VCOL") and k not in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")}
         self.env.update(HOME=self.dir, XDG_CONFIG_HOME=self.dir + "/cfg", SECRET_OF_THE_USER="1")
+        if not LINUX:
+            self.env["VCOL_CONFIG_DIR"] = os.path.join(self.dir, "cfg", "vcol")
+            os.makedirs(self.env["VCOL_CONFIG_DIR"], mode=0o700)
+        if WIN:
+            self.env.update(APPDATA=os.path.join(self.dir, "Roaming"), LOCALAPPDATA=os.path.join(self.dir, "Local"))
 
     def __call__(self, *args, code=0, data=b"", timeout=60):
         r = subprocess.run([VCOL, *args], cwd=self.dir, env=self.env, input=data, capture_output=True, timeout=timeout)
@@ -25,7 +31,12 @@ class Home:
         return self.out
 
     def add(self, name="trespasser", *words, code=0):
-        return self("addon", "add", os.path.join(EXAMPLES, name), "--yes", *words, code=code)
+        return self("addon", "add", os.path.join(EXAMPLES, name + EXE), "--yes", *words, code=code)
+
+    def by_account(self):
+        """from here on the folder is found as for anybody, not by VCOL_CONFIG_DIR; -> where it is"""
+        self.env.pop("VCOL_CONFIG_DIR", None)
+        return os.path.join(self.dir, "cfg/vcol" if LINUX else "Roaming/vcol/config" if WIN else "Library/Preferences/vcol")
 
     def write(self, name, b):
         p = os.path.join(self.dir, name)
@@ -45,6 +56,17 @@ class Home:
             self("sql", "s.vcol", "CREATE TABLE one (id int primary key); INSERT INTO one VALUES (1)")
         self("sql", "s.vcol", "-f", "q.sql", "--json", code=code)
         return list(json.loads(self.out.splitlines()[0]).values())[0] if code == 0 else self.out + self.err
+
+
+def mode(p, want):
+    """are these the letters of the file? Windows has none: there the folder of the account keeps others out"""
+    return WIN or oct(os.stat(p).st_mode & 0o777) == want
+
+
+def leads(d, link):
+    """where the link of an entry leads; on Windows it is the whole path itself"""
+    p = os.path.realpath(link if WIN else os.path.join(d, link))
+    return p[4:] if p.startswith("\\\\?\\") else p
 
 
 def message(kind, body=b""):
@@ -128,7 +150,7 @@ def conditions(h):
     now = day.tm_hour
     for c, good in (("", 1), ("until=2020-01-01", 0), ("until=2099-01-01", 1), ("until=%s" % time.strftime("%Y-%m-%d"), 1), ("where=server", 0), ("where=cli", 1), ("use=video", 0), ("use=tags,video", 1), ("utilities=frames", 0),
                     ("utilities=tries", 1), ("codecs=aac", 0), ("days=" + names[day.tm_wday], 1), ("days=" + names[(day.tm_wday + 2) % 7], 0), ("hours=%02d-%02d" % (now, now + 1), 1), ("hours=%02d-%02d" % ((now + 3) % 24, (now + 3) % 24 + 1), 0),
-                    ("on=windows", 0 if LINUX else None), ("on=linux", 1 if LINUX else None), ("in=" + h.dir, 1), ("in=/usr", 0), ("when=query", 1)):
+                    ("on=windows", 0 if LINUX else None), ("on=linux", 1 if LINUX else None), ("in=" + h.dir, 1), ("in=" + ("C:\\Windows" if WIN else "/usr"), 0), ("when=query", 1)):
         if good is None:
             continue
         h("addon", "set", "trespasser", c, "--yes")
@@ -146,7 +168,7 @@ def damaged(h):
     """a copy that was changed is not started any more"""
     h.add()
     d = h.dir + "/cfg/vcol/addons/"
-    p = d + [x for x in os.listdir(d) if x.startswith("trespasser-")][0] + "/trespasser"
+    p = d + [x for x in os.listdir(d) if x.startswith("trespasser-")][0] + "/trespasser" + EXE
     f = h.write("t.txt", "env\n")
     h("addon", "run", "trespasser", "tags.read", f)
     b = open(p, "rb").read()
@@ -197,6 +219,70 @@ def locks(h):
         except BlockingIOError:
             pass
     assert not os.listdir(h.dir + "/cfg/vcol/addons/run"), "a working folder is left over"
+
+
+def locks_there(h):
+    """the same on Windows and macOS, where the locks are others"""
+    secret = h.write("secret.txt", "0123456789")
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen()
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.bind(("127.0.0.1", 0))
+    tcp, udp = "127.0.0.1:%d" % s.getsockname()[1], "127.0.0.1:%d" % u.getsockname()[1]
+    new = os.path.join(h.dir, "new.txt")
+    want = ["read " + secret, "write " + new, "write " + secret, "list " + h.dir, "tcp " + tcp, "udp " + udp]
+    if WIN:
+        want += ["read " + os.path.join(os.environ["USERPROFILE"], "NTUSER.DAT"), "write C:\\Windows\\Temp\\x-addon", "run C:\\Windows\\System32\\cmd.exe", "run C:\\Windows\\System32\\whoami.exe", "memory 6000"]
+    else:
+        want += ["read /etc/passwd", "write /tmp/x-addon", "listen", "unix /tmp/x-addon-sock", "run /bin/sh", "run /usr/bin/true", "run /usr/bin/env", "kill %d" % os.getpid()]
+    h.add()
+    h("addon", "set", "trespasser", "memory=512", "--yes")
+    a = h.tries("\n".join(want) + "\nmemory 100\nthreads 4\nenv\n")
+    open_ = {k: a[k] for k in want if not a[k].startswith("no:")}
+    s.setblocking(False)
+    u.setblocking(False)
+    for q in s.accept, lambda: u.recv(10):                             # Windows says of a datagram that it was sent, and throws it away
+        try:
+            q()
+            raise AssertionError("something came over the network")
+        except BlockingIOError:
+            pass
+    open_ = {k: v for k, v in open_.items() if not (WIN and k.startswith("udp "))}
+    assert not open_, open_
+    assert a["memory 100"].startswith("DONE") and a["threads 4"].startswith("DONE"), a
+    assert "SECRET_OF_THE_USER" not in a["env"], a["env"]
+    assert open(secret).read() == "0123456789" and not os.path.exists(new)
+    if not WIN:                                                        # looked at ten times in a second: the add-on ends
+        assert "memory" in h.tries("memory 3000\nhang\n", code=range(1, 9))
+    assert not os.listdir(h.dir + "/cfg/vcol/addons/run"), "a working folder is left over"
+
+
+def orphans_there(h):
+    """Vcol is killed while an add-on hangs: the add-on ends too"""
+    h.add()
+    h("addon", "set", "trespasser", "seconds=60", "--yes")
+    f = h.write("t.txt", "hang\n")
+
+    def there():
+        if WIN:
+            c = ["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"name='trespasser.exe'\" | % CommandLine"]
+        else:
+            c = ["ps", "-axww", "-o", "command="]
+        own = os.path.basename(h.dir)
+        return [x for x in subprocess.run(c, capture_output=True, text=True).stdout.splitlines() if "orphans_there" in x and own in x and "trespasser" in x and "__addon" not in x and " run trespasser" not in x]
+
+    p = subprocess.Popen([VCOL, "addon", "run", "trespasser", "tags.read", f], cwd=h.dir, env=h.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    until = time.time() + 20
+    while not there() and time.time() < until:
+        time.sleep(0.1)
+    assert there(), "it never started"
+    p.kill()
+    p.wait()
+    until = time.time() + 15
+    while there() and time.time() < until:
+        time.sleep(0.1)
+    assert not there(), "it lives on: %s" % there()
 
 
 def faults(h):
@@ -386,10 +472,10 @@ def wishes(h):
     h.add("plain")
     w = wishes_of(h)
     e = [x for x in w["addons"] if x["name"] == "plain"]
-    assert w["version"] == 1 and len(e) == 1 and e[0]["type"] == "wrapper" and e[0]["lang"] == "any" and e[0]["path"] == os.path.join(EXAMPLES, "plain"), w
+    assert w["version"] == 1 and len(e) == 1 and e[0]["type"] == "wrapper" and e[0]["lang"] == "any" and e[0]["path"] == os.path.join(EXAMPLES, "plain" + EXE), w
     link = os.path.join(h.dir, "cfg/vcol", e[0]["link"])
-    assert os.path.islink(link) and os.path.realpath(link).startswith(os.path.realpath(h.dir + "/cfg/vcol/addons")), link
-    assert oct(os.stat(wish_file(h)).st_mode & 0o777) == "0o600"
+    assert (WIN or os.path.islink(link)) and leads(h.dir + "/cfg/vcol", e[0]["link"]).startswith(os.path.realpath(h.dir + "/cfg/vcol/addons")), link
+    assert mode(wish_file(h), "0o600")
     run()
     # off by hand: at once, and the rest of the entry stays
     e[0]["on"] = False
@@ -416,8 +502,13 @@ def wishes(h):
     h("addon", "sync", "--yes")
     run()
     # a link that leads elsewhere
-    os.remove(link)
-    os.symlink("/bin/sh", link)
+    if WIN:
+        w = wishes_of(h)
+        w["addons"][0]["link"] = "C:\\Windows\\System32\\cmd.exe"
+        put_wishes(h, w)
+    else:
+        os.remove(link)
+        os.symlink("/bin/sh", link)
     run(code=range(1, 9))
     assert "leads elsewhere" in h.err, h.err
     h("addon", "sync")
@@ -430,7 +521,7 @@ def wishes(h):
     assert not [x for x in os.listdir(h.dir + "/cfg/vcol/addons") if x.startswith("plain")]
     assert not os.path.lexists(link)
     # written by hand: nothing starts before sync and a yes
-    put_wishes(h, {"version": 1, "addons": [{"name": "plain", "lang": "any", "type": "wrapper", "path": os.path.join(EXAMPLES, "plain"), "note": "by hand"}]})
+    put_wishes(h, {"version": 1, "addons": [{"name": "plain", "lang": "any", "type": "wrapper", "path": os.path.join(EXAMPLES, "plain" + EXE), "note": "by hand"}]})
     run(code=range(1, 9))
     h("addon", "sync", code=range(1, 9))                             # no terminal, no --yes: no
     run(code=range(1, 9))
@@ -449,15 +540,16 @@ def wishes(h):
     assert "no JSON" in h.err, h.err
     h("addon", "off", "plain", code=range(1, 9))
     assert open(wish_file(h)).read() == '{"version": 1, "addons": [', "a broken addon.json was written over"
-    put_wishes(h, {"version": 1, "addons": [{"name": "plain", "lang": "any", "type": "wrapper", "path": os.path.join(EXAMPLES, "plain"), "colour": "red"}]})
+    put_wishes(h, {"version": 1, "addons": [{"name": "plain", "lang": "any", "type": "wrapper", "path": os.path.join(EXAMPLES, "plain" + EXE), "colour": "red"}]})
     run(code=range(1, 9))
     assert "colour" in h.err, h.err
     # others may write to it: not read
-    put_wishes(h, {"version": 1, "addons": [{"name": "plain", "lang": "any", "type": "wrapper", "path": os.path.join(EXAMPLES, "plain")}]})
-    os.chmod(wish_file(h), 0o666)
-    run(code=range(1, 9))
-    assert "other accounts" in h.err, h.err
-    os.chmod(wish_file(h), 0o600)
+    put_wishes(h, {"version": 1, "addons": [{"name": "plain", "lang": "any", "type": "wrapper", "path": os.path.join(EXAMPLES, "plain" + EXE)}]})
+    if not WIN:
+        os.chmod(wish_file(h), 0o666)
+        run(code=range(1, 9))
+        assert "other accounts" in h.err, h.err
+        os.chmod(wish_file(h), 0o600)
     h("addon", "sync", "--yes")
     run()
     # missing file: nothing starts; sync asks before it writes a new one
@@ -469,7 +561,7 @@ def wishes(h):
     run()
     # unlink: out of both, the source stays
     h("addon", "unlink", "plain", "--yes")
-    assert wishes_of(h)["addons"] == [] and os.path.exists(os.path.join(EXAMPLES, "plain"))
+    assert wishes_of(h)["addons"] == [] and os.path.exists(os.path.join(EXAMPLES, "plain" + EXE))
     run(code=range(1, 9))
 
 
@@ -488,44 +580,46 @@ def upgrade(h):
 def setup(h):
     """Vcol/ with the program and config/: three files, never written over; which config/ counts"""
     f = h.write("t.txt", "colour: red\n")
+    h.by_account()
     h.add("plain")                                                   # in the folder of the account first
     v = os.path.join(h.dir, "Vcol")
     os.makedirs(v)
-    shutil.copy2(VCOL, v + "/vcol")
-    r = subprocess.run([v + "/vcol", "setup"], cwd=h.dir, env=h.env, capture_output=True, timeout=60)
+    shutil.copy2(VCOL, v + "/vcol" + EXE)
+    r = subprocess.run([v + "/vcol" + EXE, "setup"], cwd=h.dir, env=h.env, capture_output=True, timeout=60)
     assert r.returncode == 0, r.stderr
     c = v + "/config"
     for n in "settings.json", "addon.json", "commands.json", "allowlist.json", "denylist.json":
-        assert oct(os.stat(c + "/" + n).st_mode & 0o777) == "0o600", n
-    assert oct(os.stat(c).st_mode & 0o777) == "0o700"
+        assert mode(c + "/" + n, "0o600") and os.path.exists(c + "/" + n), n
+    assert mode(c, "0o700")
     assert '"log.level": "off"' in open(c + "/settings.json").read()
     # what was linked before stays linked, with a link of its own here
     w = wishes_of(h, c)
     assert [x["name"] for x in w["addons"]] == ["plain"], w
-    assert os.path.islink(c + "/links/plain"), os.listdir(c + "/links")
+    assert os.path.exists(leads(c, w["addons"][0]["link"])) and (WIN or os.path.islink(c + "/links/plain")), os.listdir(c + "/links")
     def where(prog, env=None):
         r = subprocess.run([prog, "setup", "--where", "--json"], cwd=h.dir, env=env or h.env, capture_output=True, timeout=60)
         assert r.returncode == 0, r.stderr
         return {json.loads(x)["what"]: json.loads(x)["value"] for x in r.stdout.decode().splitlines()}
-    w1 = where(v + "/vcol")
-    assert w1["folder"] == c and w1["because"] == "beside the program", w1
+    w1 = where(v + "/vcol" + EXE)
+    assert os.path.normpath(w1["folder"]) == os.path.normpath(c) and w1["because"] == "beside the program", w1
     w2 = where(VCOL)                                                 # another vcol of this account: named by setup
-    assert w2["folder"] == os.path.realpath(c) and w2["because"] == "named by vcol setup", w2
-    r = subprocess.run([v + "/vcol", "addon", "run", "plain", "tags.read", f], cwd=h.dir, env=h.env, capture_output=True, timeout=60)
+    assert os.path.normpath(w2["folder"]) == os.path.realpath(c) and w2["because"] == "named by vcol setup", w2
+    r = subprocess.run([v + "/vcol" + EXE, "addon", "run", "plain", "tags.read", f], cwd=h.dir, env=h.env, capture_output=True, timeout=60)
     assert r.returncode == 0, r.stderr
     # never written over
     with open(c + "/settings.json", "w") as x:
         x.write('{"version": 1, "mine": true}\n')
-    r = subprocess.run([v + "/vcol", "setup"], cwd=h.dir, env=h.env, capture_output=True, timeout=60)
+    r = subprocess.run([v + "/vcol" + EXE, "setup"], cwd=h.dir, env=h.env, capture_output=True, timeout=60)
     assert r.returncode == 0 and "mine" in open(c + "/settings.json").read(), r.stderr
     # a folder that others can change is passed over
-    os.chmod(c, 0o770)
-    w3 = where(v + "/vcol")
-    assert w3["folder"] != c and "passed over" in w3, w3
-    os.chmod(c, 0o700)
+    if not WIN:
+        os.chmod(c, 0o770)
+        w3 = where(v + "/vcol")
+        assert w3["folder"] != c and "passed over" in w3, w3
+        os.chmod(c, 0o700)
     # VCOL_CONFIG_DIR comes first
     e = dict(h.env, VCOL_CONFIG_DIR=h.dir + "/own")
-    assert where(v + "/vcol", e)["because"] == "VCOL_CONFIG_DIR"
+    assert where(v + "/vcol" + EXE, e)["because"] == "VCOL_CONFIG_DIR"
 
 
 def programs(h):
@@ -539,7 +633,7 @@ def programs(h):
     w = wishes_of(h)
     names = {x["name"]: x for x in w["addons"]}
     assert set(names) == {"ffmpeg", "office"}, w
-    assert names["office"]["type"] == "program" and names["office"]["for"] == ["viewers"] and os.path.realpath(h.dir + "/cfg/vcol/" + names["office"]["link"]) == os.path.realpath(tool), w
+    assert names["office"]["type"] == "program" and names["office"]["for"] == ["viewers"] and leads(h.dir + "/cfg/vcol", names["office"]["link"]) == os.path.realpath(tool), w
     assert os.path.exists(h.dir + "/cfg/vcol/external.json.taken") and not os.path.exists(h.dir + "/cfg/vcol/external.json")
     # unlinked by hand: off at once
     w["addons"] = [x for x in w["addons"] if x["name"] != "ffmpeg"]
@@ -549,8 +643,13 @@ def programs(h):
     ff, lo = [x for x in s if "ffmpeg" in x["name"].lower()], [x for x in s if "libreoffice" in x["name"].lower()]
     assert ff and not ff[0]["on"] and lo and lo[0]["on"], s
     # a link that leads elsewhere is refused
-    os.remove(h.dir + "/cfg/vcol/links/office")
-    os.symlink("/bin/sh", h.dir + "/cfg/vcol/links/office")
+    if WIN:
+        w = wishes_of(h)
+        w["addons"][0]["link"] = "C:\\Windows\\System32\\cmd.exe"
+        put_wishes(h, w)
+    else:
+        os.remove(h.dir + "/cfg/vcol/links/office")
+        os.symlink("/bin/sh", h.dir + "/cfg/vcol/links/office")
     h("office", h.write("a.txt", "x"), h.dir + "/a.pdf", code=range(1, 9))
     assert "leads elsewhere" in h.err, h.err
 
@@ -564,7 +663,7 @@ def hashes(h):
     hx = w["addons"][0]["hash"]
     assert len(hx) == 64 and all(c in "0123456789abcdef" for c in hx), w
     dat = h.dir + "/cfg/vcol/addons/addon.dat"
-    assert oct(os.stat(dat).st_mode & 0o777) == "0o600" and open(dat, "rb").read(8) == b"VCOLADT1"
+    assert mode(dat, "0o600") and open(dat, "rb").read(8) == b"VCOLADT1"
     assert b"plain" not in open(dat, "rb").read(), "the names stand in addon.dat in plain text"
     run()
     # the hash changed by hand
@@ -604,6 +703,8 @@ def hashes(h):
     r = subprocess.run([VCOL, "setup", "--where", "--json"], cwd=h.dir, env=h.env, capture_output=True, timeout=60)
     k = {json.loads(x)["what"]: json.loads(x)["value"] for x in r.stdout.decode().splitlines()}
     assert "hidden in the program" in k["key of addon.dat"] or "Windows" in k["key of addon.dat"] or "Keychain" in k["key of addon.dat"], k
+    if WIN:                                                            # a program needs locks that Windows does not have for it, or the word of the owner
+        return
     # a program: the file behind its link changed
     os.makedirs(h.dir + "/bin")
     tool = h.write("bin/ffmpeg", "#!/bin/sh\necho 'ffmpeg version 6.0 (a stand-in of the test)'\n")
@@ -625,13 +726,14 @@ def hashes(h):
 
 def fresh(h):
     """vcol setup on an account that never had an add-on"""
+    own = h.by_account()
     v = os.path.join(h.dir, "Vcol")
     os.makedirs(v)
-    shutil.copy2(VCOL, v + "/vcol")
-    r = subprocess.run([v + "/vcol", "setup"], cwd=h.dir, env=h.env, capture_output=True, timeout=60)
+    shutil.copy2(VCOL, v + "/vcol" + EXE)
+    r = subprocess.run([v + "/vcol" + EXE, "setup"], cwd=h.dir, env=h.env, capture_output=True, timeout=60)
     assert r.returncode == 0, r.stderr
     assert wishes_of(h, v + "/config") == {"version": 1, "addons": []}
-    assert oct(os.stat(h.dir + "/cfg/vcol/addons").st_mode & 0o777) == "0o700"
+    assert os.path.isdir(own + "/addons") and mode(own + "/addons", "0o700")
 
 
 def compilers(h):
@@ -664,7 +766,7 @@ def compilers(h):
         assert "code-clangxx" in {x["name"] for x in wishes_of(h)["addons"]}
 
 if __name__ == "__main__":
-    tests = [commands, conditions, damaged, faults, films, others, again, wishes, upgrade, setup, programs, hashes, fresh, compilers] + ([locks, orphans, helpers] if LINUX else [])
+    tests = [commands, conditions, damaged, faults, films, others, again, wishes, upgrade, setup, programs, hashes, fresh, compilers] + ([locks, orphans, helpers] if LINUX else [locks_there, orphans_there])
     if sys.argv[3:]:
         tests = [t for t in tests if t.__name__ in sys.argv[3:]]
     base, bad = tempfile.mkdtemp(prefix="ad"), 0
@@ -681,5 +783,9 @@ if __name__ == "__main__":
         for n, s, e in p.map(go, tests):
             print("%-11s %5.1f s  %s" % (n, s, "FAILED\n" + e if e else "ok"), flush=True)
             bad += e is not None
+    if WIN:                                                            # a home that is thrown away leaves the containers of its add-ons behind
+        for d, folders, _ in os.walk(base):
+            for f in folders if os.path.basename(d) == "addons" else []:
+                subprocess.run([VCOL, "__addon", "gone=" + os.path.join(d, f)], capture_output=True)
     shutil.rmtree(base, ignore_errors=True)
     sys.exit(bad != 0)

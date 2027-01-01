@@ -1,0 +1,109 @@
+name: add-ons
+
+# The locks around add-ons are others on each system. ci runs these tests on Linux; here they run on macOS and Windows, beside ci, and only when something about add-ons has changed.
+on:
+  push:
+    paths:
+      - ".github/workflows/addons.yml"
+      - "vcol/src/backend/utils/addons/**"
+      - "vcol/src/backend/_safe/addons/**"
+      - "vcol/src/tests/addon*"
+      - "vcol/src/tests/start_lists.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read          # least privilege
+
+concurrency:
+  group: addons-${{ github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  addons:
+    name: add-ons (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    steps:
+      # actions/checkout cannot fetch from this repository (SHA-256 git object format).
+      # .github/actions/checkout-sha256 documents the same steps; a local action is not
+      # on disk until this checkout finishes, so the first step stays inline.
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+      - name: install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install openssl@3
+      - name: install dependencies (Windows MSYS2)
+        id: msys2
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e  # v2.35.0 (node24)
+        with:
+          msystem: UCRT64
+          update: true
+          path-type: inherit
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-openssl make
+      - name: build static zstd
+        shell: bash
+        env:
+          MSYS2_LOC: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            MSYS2_ROOT="$(cygpath -u "$MSYS2_LOC")"
+            export PATH="$MSYS2_ROOT/ucrt64/bin:$MSYS2_ROOT/usr/bin:$PATH"
+            CC=gcc python3 sdks/python/libzstd.py "$RUNNER_TEMP/zstd-static"
+          else
+            python3 sdks/python/libzstd.py "$RUNNER_TEMP/zstd-static"
+          fi
+      - name: build the program and the add-ons of the tests
+        shell: bash
+        env:
+          MSYS2_LOC: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          target=
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            MSYS2_ROOT="$(cygpath -u "$MSYS2_LOC")"
+            export PATH="$MSYS2_ROOT/ucrt64/bin:$MSYS2_ROOT/usr/bin:$PATH"
+            export CC=gcc
+            rustup target add x86_64-pc-windows-gnu      # libraries that this gcc can link
+            target="--target x86_64-pc-windows-gnu"
+          fi
+          export ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include"
+          export ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            OSSL_PREFIX="$(brew --prefix openssl@3)"
+            export ZSTD_CFLAGS="$ZSTD_CFLAGS -I$OSSL_PREFIX/include"
+            export ZSTD_LIBS="$ZSTD_LIBS -L$OSSL_PREFIX/lib"
+          fi
+          make -j3 -f vcol/Makefile cli ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
+          cargo build --release --locked $target -p vcol-addons --examples --manifest-path vcol/src/backend/_safe/Cargo.toml --target-dir .dmp/build/addons
+          mkdir -p .dmp/trial
+          cp .dmp/build/addons/${target#--target }/release/examples/{plain,trespasser,shop}* .dmp/trial/
+          ls -l .dmp/build/vcol* .dmp/trial
+          if [ "$RUNNER_OS" = "Windows" ]; then cp "$MSYS2_ROOT"/ucrt64/bin/{libcrypto-3-x64,zlib1,libwinpthread-1,libgcc_s_seh-1}.dll .dmp/build/ || true; fi
+      - name: the locks, the faults, the registry (tests/addons.py)
+        shell: bash
+        run: python3 vcol/src/tests/addons.py .dmp/build/vcol$([ "$RUNNER_OS" = Windows ] && echo .exe) .dmp/trial
+      - name: functions and libraries (tests/addon_functions.py)
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: python3 vcol/src/tests/addon_functions.py .dmp/build/vcol .dmp/trial
+      - name: what may be started (tests/start_lists.py)
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: python3 vcol/src/tests/start_lists.py .dmp/build/vcol .dmp/trial
