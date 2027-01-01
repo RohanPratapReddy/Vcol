@@ -130,6 +130,25 @@ mod imp {
         fn SecKeychainFindGenericPassword(keychain: *const c_void, service_len: u32, service: *const u8, account_len: u32, account: *const u8, password_len: *mut u32, password: *mut *mut c_void, item: *mut *mut c_void) -> i32;
         fn SecKeychainAddGenericPassword(keychain: *mut c_void, service_len: u32, service: *const u8, account_len: u32, account: *const u8, password_len: u32, password: *const c_void, item: *mut *mut c_void) -> i32;
         fn SecKeychainItemFreeContent(attributes: *mut c_void, data: *mut c_void) -> i32;
+        fn SecKeychainGetUserInteractionAllowed(state: *mut u8) -> i32;
+        fn SecKeychainSetUserInteractionAllowed(state: u8) -> i32;
+    }
+    /// Without this the Keychain opens a window when it is locked or missing, and waits for somebody: over SSH, in a service or in a script for ever. So a window only for a person at a terminal; else
+    /// an error comes at once. What the program around us had set comes back.
+    struct Quiet(Option<u8>);
+    impl Quiet {
+        fn new() -> Self {
+            use std::io::IsTerminal;
+            if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() { return Self(None); }
+            let mut was = 1u8;
+            // SAFETY: `was` is one byte that lives during the call
+            unsafe { if SecKeychainGetUserInteractionAllowed(&mut was) != 0 { was = 1; } SecKeychainSetUserInteractionAllowed(0); }
+            Self(Some(was))
+        }
+    }
+    impl Drop for Quiet {
+        // SAFETY: takes only a number
+        fn drop(&mut self) { if let Some(was) = self.0 { unsafe { SecKeychainSetUserInteractionAllowed(was); } } }
     }
     fn find(acct: &[u8]) -> std::result::Result<Option<Zeroizing<Vec<u8>>>, i32> {
         let (mut n, mut p) = (0u32, std::ptr::null_mut::<c_void>());
@@ -144,6 +163,7 @@ mod imp {
         Ok(Some(out))
     }
     pub fn seed(dir: &Path, make: bool) -> Result<Zeroizing<[u8; 64]>> {
+        let _quiet = Quiet::new();
         let acct = account(dir);
         let a = acct.as_bytes();
         if a.len() > u32::MAX as usize { return Err(Refusal::Invalid("a folder name that is too long".into())); }
@@ -158,7 +178,7 @@ mod imp {
                 Ok(s)
             }
             Ok(None) => Err(Refusal::NotAllowed("the Keychain holds no key for addon.dat".into())),
-            Err(r) => Err(Refusal::NotAllowed(format!("the Keychain does not give the key for addon.dat (error {r}); it may be locked"))),
+            Err(r) => Err(Refusal::NotAllowed(format!("the Keychain does not give the key for addon.dat (error {r}); it may be locked, or asks first whether this program may have it: run vcol addon list in a terminal of this computer"))),
         }
     }
 }

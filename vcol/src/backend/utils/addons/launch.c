@@ -253,6 +253,7 @@ static int la_lock(const LaAsk *a) {
 /* ================================================================ macOS */
 #elif defined(__APPLE__)
 #include <libproc.h>
+#include <netinet/in.h>
 #define LA_HERE 1
 /* not in a header of Apple's, but there since 10.6; browsers use it for the same */
 extern int sandbox_init_with_parameters(const char *profile, uint64_t flags, const char *const parameters[], char **error);
@@ -277,7 +278,18 @@ static int la_lock(const LaAsk *a) {
     free(prefix); free(folder); free(work); free(run); free(with); free(second);
     if (bad) return LA_FAILED;
     if (!(a->without & LA_FILES)) { const int fd = open("/etc/passwd", O_RDONLY | O_CLOEXEC); if (fd >= 0) return close(fd), la_no("the lock for files was set and does not hold"); }
-    if (!(a->without & LA_NETWORK)) { const int fd = socket(AF_INET, SOCK_DGRAM, 0); if (fd >= 0) return close(fd), la_no("the lock for the network was set and does not hold"); }
+    if (!(a->without & LA_NETWORK)) {                                /* macOS lets a socket be made; nothing may be sent, connected or waited for with it */
+        struct sockaddr_in to;
+        memset(&to, 0, sizeof to); to.sin_family = AF_INET; to.sin_addr.s_addr = htonl(INADDR_LOOPBACK); to.sin_port = htons(9);
+        const int u = socket(AF_INET, SOCK_DGRAM, 0), t2 = socket(AF_INET, SOCK_STREAM, 0);
+        int open_ = u >= 0 && (sendto(u, "", 1, 0, (struct sockaddr *)&to, sizeof to) >= 0 || errno != EPERM);
+        open_ |= t2 >= 0 && (!connect(t2, (struct sockaddr *)&to, sizeof to) || errno != EPERM);
+        to.sin_port = 0;
+        open_ |= t2 >= 0 && (!bind(t2, (struct sockaddr *)&to, sizeof to) || errno != EPERM);
+        if (u >= 0) close(u);
+        if (t2 >= 0) close(t2);
+        if (open_) return la_no("the lock for the network was set and does not hold");
+    }
     return 0;
 }
 #elif !defined(_WIN32)

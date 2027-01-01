@@ -17,7 +17,7 @@ Numbers are little-endian. "Refused" means that a reader does not use the file. 
 They belong to a data file, for `sales.vcol` they are `sales.avcol`, `sales.vvcol` and `sales.fvcol`, and lie in the [`Config.vcol`](../config-vcol.md) of the folder. One file can have several of them.
 
 - The first 512 bytes are those of [a file beside the data](header.md#header): 9, 10 or 11 at 53, bits 0 and 5 at 51.
-- List, contents, limits and checks are those of a [`.dvcol`](dvcol.md): at most 10,000 objects and 64 MiB, one JSON object of at most 1 MiB for each. Members that are not known are kept. The number of a table is always "none".
+- List, contents, limits and checks are those of a [`.dvcol`](dvcol.md): at most 10,000 objects and 16 MiB, one JSON object of at most 1 MiB for each. Members that are not known are kept. The number of a table is always "none".
 - **Nothing in them runs, nothing gives a right, and no data are in them.** When one is lost, the data are whole.
 - What an object is about may be gone: that is reported (`vcol describe FILE --check`) and never an error.
 - An older data file, without a uid, has them too; then the form with 320 bytes is used, as for a `.dvcol`.

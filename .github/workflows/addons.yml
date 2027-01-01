@@ -95,7 +95,10 @@ jobs:
           mkdir -p .dmp/trial
           cp .dmp/build/addons/${target#--target }/release/examples/{plain,trespasser,shop}* .dmp/trial/
           ls -l .dmp/build/vcol* .dmp/trial
-          if [ "$RUNNER_OS" = "Windows" ]; then cp "$MSYS2_ROOT"/ucrt64/bin/{libcrypto-3-x64,zlib1,libwinpthread-1,libgcc_s_seh-1}.dll .dmp/build/ || true; fi
+          if [ "$RUNNER_OS" = "Windows" ]; then      # the launcher starts with an empty environment: what it needs lies beside it
+            ldd .dmp/build/vcol.exe | awk '$3 ~ /ucrt64/ {print $3}' | sort -u | while read -r f; do cp "$f" .dmp/build/; done
+            ls .dmp/build/*.dll
+          fi
       - name: the locks, the faults, the registry (tests/addons.py)
         shell: bash
         run: python3 vcol/src/tests/addons.py .dmp/build/vcol$([ "$RUNNER_OS" = Windows ] && echo .exe) .dmp/trial
