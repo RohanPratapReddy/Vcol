@@ -10,6 +10,8 @@
 #include <string.h>
 #include <time.h>
 #include "../backend/vcol.h"
+const char *sys_env(const char *name);
+const char *sys_env(const char *name) { const char *s = getenv(name); return s && *s ? s : NULL; }      /* only the kernels are in here, not utils/sys: the environment alone, no settings.json */
 #include "../backend/kernels/kernel.c"
 #include "../backend/utils/addons/addons.h"
 #include "../backend/utils/addons/kernels.c"
