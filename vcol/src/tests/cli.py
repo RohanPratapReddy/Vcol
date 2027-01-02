@@ -1402,6 +1402,19 @@ def archive_small(v):
         with open(v.path("out/" + n), "rb") as f:
             assert f.read() == b, n
     assert len(os.listdir(v.path("out"))) == 224
+    os.makedirs(v.path("g"))
+    for k in range(6):
+        with open(v.path("g/r%d.bin" % k), "wb") as f:
+            f.write(os.urandom(900000))
+    v("archive", "g.vcol", "pack", "g")
+    for k in range(4):
+        v("archive", "g.vcol", "rm", "r%d.bin" % k, "--yes")
+        left = 900000 * (5 - k)
+        assert os.path.getsize(v.path("g.vcol")) < 2 * left + 200000, (k, os.path.getsize(v.path("g.vcol")))
+    v("archive", "g.vcol", "test")
+    for k in (4, 5):
+        v("archive", "g.vcol", "unpack", "g%d" % k, "r%d.bin" % k)
+        assert open(v.path("g%d/r%d.bin" % (k, k)), "rb").read() == open(v.path("g/r%d.bin" % k), "rb").read()
     assert not [n for n in os.listdir(v.path(".")) if n.startswith("a.vcol") and n not in ("a.vcol", "a.vcol.lock", "a.vcol.readers")], os.listdir(v.path("."))
 
 

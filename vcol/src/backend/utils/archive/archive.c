@@ -2799,21 +2799,24 @@ int vac_open(const char *file, const VacOpen *o, Vac **out, char *err, size_t er
     return VU_OK;
 }
 #define VAK_SMALL (1u << 20)
-/* a small archive is not left with more room that nothing uses than a third of what it needs: each change writes the index anew, and for a few files that is more than they are. Copying so little takes
- * milliseconds. Whoever works with it at this moment is not waited for: the next one who closes it does it */
+#define VAK_QUICK (64u << 20)                                         /* so much is copied in less than a second */
+/* An archive that was changed gives back the room that nothing uses, when copying the rest takes little time. Small ones when that room is more than a quarter of the file, or when their tables are in many
+ * pieces: each change writes some of the index anew, and for a few files that is more than they are. Larger ones when it is more than half: whoever takes one file out of a group has the others written
+ * anew. Who works with the archive at this moment is not waited for: the next one who closes it does it */
 static void vac_shorter(const char *file) {                           /* nobody here has it open: closing it writes too */
     Vdb *d = NULL; VdbOpt o; V9Stat st; WJBuf b = {0}; char e[300];
-    if (v9_stat(file, &st) || (uint64_t)st.st_size > VAK_SMALL) return;
+    if (v9_stat(file, &st)) return;
+    const uint64_t size = (uint64_t)st.st_size; const int small = size <= VAK_SMALL;
     memset(&o, 0, sizeof o); o.wait_ms = 1; o.idle_ms = UINT32_MAX;
     int rc = vdb_open(file, &o, &d, e, sizeof e);
-    VReg *r = rc ? NULL : vr_look(file, e, sizeof e); char *join[8]; uint32_t n = 0;      /* each change is a piece of about 2 KB in six tables */
+    VReg *r = rc || !small ? NULL : vr_look(file, e, sizeof e); char *join[8]; uint32_t n = 0;      /* each change is a piece of about 2 KB in six tables */
     for (uint32_t k = 0; r && k < r->ndb; k++) if (!vr_db_in(r, &r->db[k], e, sizeof e)) for (uint32_t t = 0; t < r->db[k].nt && n < 8; t++) { VrTab *x = &r->db[k].t[t]; if (x->nseg >= 4 && !vr_head(r, x, e, sizeof e) && x->name && strcmp(x->name, "data")) join[n++] = vac_dup(x->name); }
     vr_free(r);
     for (uint32_t k = 0; k < n; k++) { if (!rc) rc = vdb_fold(d, join[k], NULL, e, sizeof e); free(join[k]); }
     if (!rc && !(rc = vdb_state(d, &b, e, sizeof e))) {
         wjb_put(&b, "", 1);
         const char *w = strstr((const char *)b.p, "\"dead\":"); const uint64_t dead = w ? strtoull(w + 7, NULL, 10) : 0;
-        if (dead >= 8192 && (n || dead > (uint64_t)st.st_size / 4)) rc = vdb_vacuum(d, NULL, e, sizeof e);
+        if (dead >= 8192 && dead <= size && (small ? n || dead > size / 4 : dead > size / 2 && size - dead <= VAK_QUICK)) rc = vdb_vacuum(d, NULL, e, sizeof e);
     }
     free(b.p); if (rc) VCOL_LOG_INFO(VCOL_SUB_DB, "%s: not made shorter: %s", file, e);
     if (d) (void)vdb_close(d, e, sizeof e);
