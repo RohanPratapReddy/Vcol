@@ -417,8 +417,8 @@ export class ArchiveUse extends Use {
       { label: 'Take out for good ..', note: 'Del', icon: 'trash', care: true, line: true, run: w ? () => this.takeOut(items) : null, why },
     ];
   }
-  private async does(q: { readonly do: string } & Readonly<Record<string, unknown>>, said: string): Promise<void> {
-    if ((await this.shell.try(() => this.archive()!.ask(q))) === undefined) return;
+  private async does(q: { readonly do: string } & Readonly<Record<string, unknown>>, said: string, word = `Writing into ${this.archive()!.name}`): Promise<void> {
+    if ((await this.shell.try(() => this.copying.during(word, () => this.archive()!.ask(q)))) === undefined) return;
     this.status.set(said);
     await this.again();
   }
@@ -449,7 +449,7 @@ export class ArchiveUse extends Use {
     const a = this.archive()!;
     const again = items.flatMap((i) => (i.entry && !i.folder ? a.same(i.entry).slice(0, 1).map((x) => `The bytes of ${i.name} stay in ${x.path}.`) : []));
     const k = await ask(this.shell, `Take ${items.length === 1 ? items[0]!.name : plural(items.length, 'file')} out of the archive?`, [items.slice(0, 8).map((i) => `${i.name}  ${i.folder ? plural(i.files, 'file') + ', ' : ''}${size(i.size)}`).join('\n') + (items.length > 8 ? `\nand ${items.length - 8} more` : ''), 'Their bytes leave the file. There is no undo and no waste bin in an archive.\nEarlier packings, copies and backups still have them.', ...again.slice(0, 3)], [['Keep them'], ['Take out for good', true]]);
-    if (k === 1) await this.does({ do: 'remove', names: items.map((i) => i.path) }, `${items.length === 1 ? items[0]!.name : plural(items.length, 'file')} left the archive`);
+    if (k === 1) await this.does({ do: 'remove', names: items.map((i) => i.path) }, `${items.length === 1 ? items[0]!.name : plural(items.length, 'file')} left the archive`, `Taking ${items.length === 1 ? items[0]!.name : plural(items.length, 'file')} out`);
   }
   async test(): Promise<void> {
     const a = this.archive()!;

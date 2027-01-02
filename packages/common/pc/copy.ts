@@ -68,6 +68,17 @@ export class Copying {
   readonly held = signal<Held | null>(null);
   /** What is being copied now, for the pages where it began and where it goes to. */
   readonly now = signal<readonly Going[]>([]);
+  /** Work in a file of Vcol of which the service can tell no part and that it does not stop: only said, once it takes longer. */
+  readonly busy = signal('');
+  async during<R>(word: string, f: () => Promise<R>): Promise<R> {
+    const t = window.setTimeout(() => this.busy.set(word), 500);
+    try {
+      return await f();
+    } finally {
+      clearTimeout(t);
+      this.busy.set('');
+    }
+  }
   /** Grows with every copy, so that lists look again. */
   readonly done = signal(0);
 

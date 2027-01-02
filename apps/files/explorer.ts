@@ -564,7 +564,9 @@ export class ExplorerUse extends Use {
     const more = items.filter((i) => i.kind === 'file' && i.names > 1).map((i) => `${i.name} has a second name. That one stays.`);
     const k = await ask(this.shell, `Delete ${items.length === 1 ? items[0]!.name : plural(items.length, 'thing')}?`, [items.slice(0, 8).map((i) => `${i.name}  ${i.kind === 'folder' ? (i.files === undefined ? 'folder' : plural(i.files, 'file')) : size(i.size)}`).join('\n') + (items.length > 8 ? `\nand ${items.length - 8} more` : ''), 'Their older states go, too. A deleted file cannot be brought back from here.\nThe room is given back by the next cleaning.', ...more.slice(0, 3)], [['Keep them'], ['Delete', true]]);
     if (k !== 1) return;
-    for (const i of items) if ((await this.shell.try(() => this.fs()!.ask({ do: 'remove', path: i.path, all: i.kind === 'folder' }).then(() => true))) === undefined) break;
+    await this.copying.during(`Deleting ${items.length === 1 ? items[0]!.name : plural(items.length, 'thing')}`, async () => {
+      for (const i of items) if ((await this.shell.try(() => this.fs()!.ask({ do: 'remove', path: i.path, all: i.kind === 'folder' }).then(() => true))) === undefined) break;
+    });
     await this.again();
   }
 
