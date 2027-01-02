@@ -283,6 +283,7 @@ export class Shell {
     const c = new AbortController();
     const no = ++this.jobNo;
     const put = (v: Partial<Job>): void => this.jobs.update((all) => all.map((j) => (j.no === no ? { ...j, ...v } : j)));
+    this.toast.set(null); // what was said about earlier work
     this.jobs.update((all) => [{ no, use, name, at: Date.now(), state: 'runs' as const, done: 0, total: 0, text: '', stop: () => c.abort(), show }, ...all].slice(0, 100));
     try {
       const r = await f(c.signal, (done, total) => put({ done, total }));

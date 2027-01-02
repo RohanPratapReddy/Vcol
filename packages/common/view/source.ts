@@ -10,6 +10,9 @@ interface Part {
   readonly look: string;
 }
 
+/** A letter that somebody wants to write into the text, not into a field beside it. */
+export const types = (e: KeyboardEvent): boolean => !e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1 && e.key !== ' ' && !/^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test((e.target as Element).tagName);
+
 /** What a letter of the old text became: one place, so many letters gone, and new ones. */
 export function difference(was: string, now: string): { readonly at: number; readonly n: number; readonly text: string } | null {
   if (was === now) return null;

@@ -1,5 +1,5 @@
 import { NgComponentOutlet, NgTemplateOutlet } from '@angular/common';
-import { Component, ElementRef, HostListener, afterRenderEffect, booleanAttribute, computed, inject, input, viewChild } from '@angular/core';
+import { Component, DestroyRef, ElementRef, HostListener, afterNextRender, afterRenderEffect, booleanAttribute, computed, inject, input, viewChild } from '@angular/core';
 import { clock, plural } from '../data';
 import { DropPlace } from '../drop/drop';
 import { Icon } from '../ui/icon';
@@ -195,8 +195,15 @@ export class Frame {
   constructor() {
     // the tab of the page that is shown is always in sight
     afterRenderEffect(() => {
-      if (this.shell.now()) this.tabs()?.nativeElement.querySelector('.chosen')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      const p = this.shell.now();
+      p?.title(); // it may become longer
+      this.shell.pages();
+      if (p) this.tabs()?.nativeElement.querySelector('.chosen')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     });
+    // and when a pane beside it opens
+    const see = new ResizeObserver(() => this.again());
+    afterNextRender(() => this.tabs() && see.observe(this.tabs()!.nativeElement));
+    inject(DestroyRef).onDestroy(() => see.disconnect());
   }
   /** Over the page the list goes away once something was chosen in it. */
   protected leave(e: Event): void {

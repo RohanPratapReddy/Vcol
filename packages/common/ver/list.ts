@@ -91,7 +91,9 @@ and the newest of them has the same content.</p>
         <span class="said">{{ picked() ? '1 ' + f.word + ' chosen' : 'A lock: kept for good' }}</span>
         @if (picked(); as v) {
           <button type="button" class="btn" (click)="f.openOld(v)">{{ f.files && !f.one ? 'Look into it' : 'Open it' }}</button>
-          @if (f.one) {
+          @if (f.gone() || f.broken()) {
+            <button type="button" class="btn main" (click)="f.bring(v)">Go back to this {{ f.word }} ..</button>
+          } @else if (f.one) {
             <button type="button" class="btn" (click)="f.compareWith(v.version)">Compare with now</button>
             <button type="button" class="btn main" (click)="f.bring(v)">Go back to this version ..</button>
           } @else if (f.sort === 'archive') {
@@ -106,8 +108,12 @@ and the newest of them has the same content.</p>
             }
           }
         } @else {
+          @if (f.gone() || f.broken()) {
+            <button type="button" class="btn main" [disabled]="!f.newest()" (click)="f.bring(f.newest()!)">Go back to the newest version ..</button>
+          } @else {
           <button type="button" class="btn" [disabled]="!f.newest()" (click)="f.compareWith(f.newest()!.version)">Compare ..</button>
           <button type="button" class="btn main" (click)="f.keepNow()">Keep now ..</button>
+          }
         }
       </div>
     }
@@ -158,14 +164,14 @@ export class List {
     const num = { width: 88, right: true, look: 'num' } as const;
     const base: Col<Version>[] = [
       { title: { archive: 'Packing', fs: 'State', dataset: 'Version', database: 'Version', file: 'Version' }[f.sort], grow: 1, text: this.name, order: (a, b) => this.name(a).localeCompare(this.name(b)) },
-      { title: 'Kept on', width: 150, look: 'mut', text: (v) => moment(v.time), order: (a, b) => a.time - b.time },
+      { title: 'Kept on', width: 150, firm: true, look: 'mut', text: (v) => moment(v.time), order: (a, b) => a.time - b.time },
     ];
-    const by: Col<Version> = { title: 'By', width: 80, look: 'mut', text: (v) => v.author };
-    if (f.one) return [...base, by, { ...num, width: 110, title: 'Size', text: (v) => size(v.bytes), order: (a, b) => a.bytes - b.bytes }, { ...num, width: 150, title: 'Than before', text: (v) => grown(v.bytes, f.find(v.parent ?? 0)?.bytes) }];
-    if (f.sort === 'dataset') return [...base, by, { ...num, title: 'Rows', text: (v) => count(v.rows) }, { ...num, title: 'New', text: n((v) => did(v.changes).in, '+') }, { ...num, title: 'Changed', text: n((v) => did(v.changes).cells) }, { ...num, title: 'Gone', text: n((v) => did(v.changes).out, '-') }];
-    if (f.sort === 'database') return [...base, by, { ...num, title: 'Tables', text: n((v) => v.changes.length) }, { ...num, title: 'New rows', text: n((v) => did(v.changes).in) }, { ...num, title: 'Changed', text: n((v) => did(v.changes).cells) }, { ...num, title: 'Gone', text: n((v) => did(v.changes).out) }, { title: 'Structure', width: 160, text: (v) => did(v.changes).shape }];
-    const c = [{ ...num, title: 'Files', text: (v: Version) => (this.files().has(v.version) ? count(this.files().get(v.version)!.n) : '..') }, { ...num, title: 'New', text: files('new') }, { ...num, title: f.sort === 'fs' ? 'Changed' : 'Replaced', text: files('changed') }, { ...num, title: f.sort === 'fs' ? 'Deleted' : 'Taken out', text: files('gone') }];
-    return [...base, ...c, f.sort === 'fs' ? { ...num, title: 'Rights', text: files('rights') } : { ...num, width: 110, title: 'As one file', text: (v) => size(v.bytes) }];
+    const by: Col<Version> = { spare: 9, title: 'By', width: 80, look: 'mut', text: (v) => v.author };
+    if (f.one) return [...base, by, { ...num, width: 110, title: 'Size', text: (v) => size(v.bytes), order: (a, b) => a.bytes - b.bytes }, { ...num, width: 150, spare: 4, title: 'Than before', text: (v) => grown(v.bytes, f.find(v.parent ?? 0)?.bytes) }];
+    if (f.sort === 'dataset') return [...base, by, { ...num, title: 'Rows', text: (v) => count(v.rows) }, { ...num, spare: 4, title: 'New', text: n((v) => did(v.changes).in, '+') }, { ...num, spare: 5, title: 'Changed', text: n((v) => did(v.changes).cells) }, { ...num, spare: 3, title: 'Gone', text: n((v) => did(v.changes).out, '-') }];
+    if (f.sort === 'database') return [...base, by, { ...num, spare: 6, title: 'Tables', text: n((v) => v.changes.length) }, { ...num, spare: 4, title: 'New rows', text: n((v) => did(v.changes).in) }, { ...num, spare: 5, title: 'Changed', text: n((v) => did(v.changes).cells) }, { ...num, spare: 3, title: 'Gone', text: n((v) => did(v.changes).out) }, { title: 'Structure', width: 160, text: (v) => did(v.changes).shape }];
+    const c = [{ ...num, spare: 6, title: 'Files', text: (v: Version) => (this.files().has(v.version) ? count(this.files().get(v.version)!.n) : '..') }, { ...num, spare: 4, title: 'New', text: files('new') }, { ...num, spare: 5, title: f.sort === 'fs' ? 'Changed' : 'Replaced', text: files('changed') }, { ...num, title: f.sort === 'fs' ? 'Deleted' : 'Taken out', text: files('gone') }];
+    return [...base, ...c, f.sort === 'fs' ? { ...num, spare: 5, title: 'Rights', text: files('rights') } : { ...num, width: 110, spare: 7, title: 'As one file', text: (v) => size(v.bytes) }];
   });
 
   constructor() {

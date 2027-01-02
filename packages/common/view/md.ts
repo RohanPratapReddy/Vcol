@@ -8,7 +8,7 @@ import { messageOf } from '../wire/connection';
 import { Link } from '../wire/link';
 import { Formula } from './formula';
 import { Blocks, Facts, Tree, Went, factsOf } from './md-draw';
-import { Source } from './source';
+import { Source, types } from './source';
 import { NoteState, Viewed } from './viewed';
 
 /** What a page of Markdown and its right pane share. */
@@ -46,7 +46,7 @@ const TOOLS: readonly (readonly [IconName | null, string, string, string, boolea
 @Component({
   selector: 'v-md',
   imports: [Blocks, Source, Icon, Formula],
-  host: { class: 'sheet' },
+  host: { class: 'sheet', '(keydown)': 'key($event)' },
   template: `
     @if (formula(); as f) {
       <v-formula [tex]="f.tex" [where]="f.where" [name]="v().name" (put)="put($event)" (closed)="formula.set(null)" />
@@ -101,6 +101,7 @@ export class Md {
   protected readonly m = computed(() => MdModel.of(this.v()));
   protected readonly writes = computed(() => this.v().change());
   protected readonly problem = signal('');
+  private readonly filled = signal(false);
   protected readonly formula = signal<{ readonly tex: string; readonly where: string; readonly at: number; readonly n: number } | null>(null);
   protected readonly line = signal(1);
   protected readonly tools = TOOLS;
@@ -119,6 +120,11 @@ export class Md {
       const v = this.v();
       untracked(() => void this.load(v));
     });
+    effect(() => {
+      const v = this.v();
+      if (this.filled() && v.way() !== 'read' && v.open()) untracked(() => v.change() || void v.writable(v.notes, 'markdown'));
+      else if (v.keeper.why() !== null && v.change() && !v.unsaved()) untracked(() => v.change.set(false));
+    });
   }
   private async load(v: Viewed): Promise<void> {
     try {
@@ -127,6 +133,7 @@ export class Md {
       this.m().first = t.text;
       this.m().text.set(t.text);
       this.m().changed.set(new Set());
+      this.filled.set(true);
       await this.redraw();
     } catch (e) {
       this.problem.set(messageOf(e));
@@ -154,6 +161,9 @@ export class Md {
       this.draw();
     });
   }
+  protected key(e: KeyboardEvent): void {
+    if (this.filled() && !this.writes() && types(e)) this.v().onlyLooks(this.v().notes, 'markdown');
+  }
   protected async tick(line: number): Promise<void> {
     await this.shell.try(() => this.v().notes.do({ do: 'tick', line }));
     const t = await this.v().notes.ask<{ text: string }>({ do: 'text' });
@@ -167,8 +177,9 @@ export class Md {
   }
   protected async away(): Promise<void> {
     await this.shell.try(() => this.v().throwAway(this.v().notes, 'markdown'));
-    await this.load(this.v());
     this.v().change.set(false);
+    await this.load(this.v());
+    if (this.v().way() !== 'read' && this.v().open()) await this.v().writable(this.v().notes, 'markdown');
   }
   protected copy(): void {
     const v = this.v();

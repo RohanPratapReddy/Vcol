@@ -233,6 +233,24 @@ export class Viewed {
     return true;
   }
 
+  /** "Change" is on, for the app and for the drive that it lies on. */
+  open(): boolean {
+    return this.keeper.why() === null && !this.waits();
+  }
+  /** Lets it be written without a second switch. What can only be looked at stays so, without a word. */
+  async writable(s: Session, kind: ViewKind): Promise<void> {
+    if (s.state()?.change === false) await this.throwAway(s, kind).catch(() => undefined);
+    if (s.state()?.change && this.open()) this.change.set(true);
+  }
+  /** Somebody types, but only looks so far. */
+  onlyLooks(s: Session, kind: ViewKind): void {
+    const no = this.keeper.why();
+    const mode = this.shell.use()?.mode;
+    if (no === null) this.shell.say(`You are only looking at ${this.name}`, 'Change', () => void this.write(s, kind));
+    else if (mode?.turn && !mode.change() && !this.keeper.older && !/\.vcolx?$/i.test(this.name)) this.shell.say(`You are only looking at ${this.name}`, mode.words[1], () => mode.turn(true));
+    else this.shell.say(no);
+  }
+
   sessionOf(way: Way): Session | null {
     const k = this.kind();
     if (way === 'hex') return this.hex;

@@ -5,7 +5,7 @@ import { askText } from '../ui/ask';
 import { Kv, Tick } from '../ui/parts';
 import { messageOf } from '../wire/connection';
 import { newLines } from './md';
-import { Hit, Source } from './source';
+import { Hit, Source, types } from './source';
 import { TextState, Viewed, taste } from './viewed';
 
 /** Up to here the page holds the text itself; larger files are read line by line, as they are looked at. */
@@ -121,6 +121,7 @@ export class Txt {
   protected readonly m = computed(() => TxtModel.of(this.v()));
   protected readonly writes = computed(() => this.v().change());
   protected readonly problem = signal('');
+  private readonly filled = signal(false);
   protected readonly put = signal('');
   protected readonly hits = signal<readonly Hit[]>([]);
   protected readonly at = signal(-1);
@@ -153,6 +154,11 @@ export class Txt {
       else if (s?.changed) v.tell(`${plural(this.changed().size || 1, 'line')} changed, not saved`);
       else if (this.hits().length) v.tell(`"${this.m().find()}" ${this.at() + 1} of ${this.hits().length}, line ${this.hits()[this.at()]?.line ?? ''}`);
       else if (s) v.tell(`${v.name}: ${this.lines()}`);
+    });
+    effect(() => {
+      const v = this.v();
+      if (this.filled() && v.open()) untracked(() => v.change() || void v.writable(v.text, 'text'));
+      else if (v.keeper.why() !== null && v.change() && !v.unsaved()) untracked(() => v.change.set(false));
     });
     effect(() => {
       const line = this.m().goto();
@@ -211,10 +217,11 @@ export class Txt {
     const m = this.m();
     const s = v.text.state()!;
     m.whole.set(s.size <= WHOLE);
-    if (!m.whole()) return this.window();
+    if (!m.whole()) return this.window().then(() => this.filled.set(true));
     const t = await this.all();
     m.was = t.text;
     m.text.set(t.text);
+    this.filled.set(true);
     void v.text.ask<{ words: number }>({ do: 'measure' }).then((w) => m.words.set(w), () => undefined);
   }
   private async offer(s: TextState): Promise<void> {
@@ -353,7 +360,7 @@ export class Txt {
     ]);
   }
   protected key(e: KeyboardEvent): void {
-    if (!(e.ctrlKey || e.metaKey)) return;
+    if (!(e.ctrlKey || e.metaKey)) return void (this.filled() && !this.writes() && types(e) && this.v().onlyLooks(this.v().text, 'text'));
     if (e.key.toLowerCase() === 's' && this.writes()) void this.save();
     else if (e.key.toLowerCase() === 'g') void askText(this.shell, { title: 'Go to a line', word: 'Line', button: 'Go' }).then((l) => l && this.to(Number(l)));
     else return;

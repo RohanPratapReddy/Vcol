@@ -1,4 +1,4 @@
-import { Component, ElementRef, booleanAttribute, computed, input, linkedSignal, model, output, signal, viewChild } from '@angular/core';
+import { Component, DestroyRef, ElementRef, afterNextRender, booleanAttribute, computed, inject, input, linkedSignal, model, output, signal, viewChild } from '@angular/core';
 import { Icon } from './icon';
 import type { IconName } from './icons';
 
@@ -13,6 +13,10 @@ export interface Col<T> {
   readonly width?: number;
   readonly grow?: number;
   readonly right?: boolean;
+  /** Never narrower than `width`. */
+  readonly firm?: boolean;
+  /** Left out when there is no room for all: the highest number first. */
+  readonly spare?: number;
   readonly look?: string | ((row: T) => string);
   /** Rows can be put in the order of this column. */
   readonly order?: (a: T, b: T) => number;
@@ -32,7 +36,7 @@ export interface Col<T> {
         @if (icon()) {
           <span class="sign"></span>
         }
-        @for (c of cols(); track $index; let first = $first) {
+        @for (c of fits(); track $index; let first = $first) {
           <span class="c" role="columnheader" [class.first]="first" [class.right]="c.right" [class.grows]="!c.width" [style.flex]="flex(c)" [attr.aria-sort]="c.order && sort()?.by === c.title ? (sort()!.up ? 'ascending' : 'descending') : null">
             @if (c.order) {
               <button type="button" (click)="turn(c.title)">{{ c.title }}{{ sort()?.by === c.title ? (sort()!.up ? ' ↑' : ' ↓') : '' }}</button>
@@ -54,7 +58,7 @@ export interface Col<T> {
           @if (icon(); as f) {
             <span class="sign"><v-icon [name]="f(r)" [class]="iconLook()?.(r) ?? ''" /></span>
           }
-          @for (c of cols(); track $index; let first = $first) {
+          @for (c of fits(); track $index; let first = $first) {
             <span class="c {{ look(c, r) }}" role="gridcell" [class.first]="first" [class.right]="c.right" [class.grows]="!c.width" [style.flex]="flex(c)" [title]="c.text(r, k)">{{ c.text(r, k) }}</span>
           }
         </div>
@@ -95,6 +99,18 @@ export class List<T> {
   private anchor = 0;
   private readonly top = signal(0);
   private readonly tall = signal(800);
+  private readonly wide = signal(0);
+  protected readonly fits = computed(() => {
+    const w = this.wide();
+    let all = this.cols();
+    const need = (): number => all.reduce((n, c) => n + (c.width ?? 170), this.icon() ? 50 : 20);
+    while (w && need() > w) {
+      const last = Math.max(...all.map((c) => c.spare ?? 0));
+      if (!last) break;
+      all = all.filter((c) => c.spare !== last);
+    }
+    return all;
+  });
   private readonly body = viewChild.required<ElementRef<HTMLElement>>('body');
   protected readonly ordered = computed(() => {
     const s = this.sort();
@@ -104,8 +120,13 @@ export class List<T> {
   protected readonly from = computed(() => (this.whole() ? 0 : Math.max(0, Math.min(Math.floor(this.top() / this.height()) - 5, this.ordered().length - 1))));
   protected readonly seen = computed(() => (this.whole() ? this.ordered() : this.ordered().slice(this.from(), this.from() + Math.ceil(this.tall() / this.height()) + 12)));
 
+  constructor() {
+    const see = new ResizeObserver(([e]) => this.wide.set(Math.round(e!.contentRect.width)));
+    afterNextRender(() => see.observe(this.body().nativeElement));
+    inject(DestroyRef).onDestroy(() => see.disconnect());
+  }
   protected flex(c: Col<T>): string {
-    return c.width ? `0 ${c.right ? 0 : 1} ${c.width}px` : `${c.grow ?? 1} 1 0`;
+    return c.width ? `0 ${c.right || c.firm ? 0 : 1} ${c.width}px` : `${c.grow ?? 1} 1 0`;
   }
   protected look(c: Col<T>, r: T): string {
     return typeof c.look === 'function' ? c.look(r) : (c.look ?? '');

@@ -1,4 +1,4 @@
-import { Injector, Signal, computed, inject, runInInjectionContext, signal } from '@angular/core';
+import { Injector, Signal, computed, effect, inject, runInInjectionContext, signal, untracked } from '@angular/core';
 import { plural } from '../../packages/common/data';
 import { Shell } from '../../packages/common/frame/shell';
 import { Found, Handle, LeftGroup, Mode, Page, Picked, Side, Tool, Use } from '../../packages/common/frame/use';
@@ -37,7 +37,19 @@ export class HomeUse extends Use {
     this.hub = get.hub;
     this.link = get.link;
     this.joint = get.joint;
+    // other programs and the other uses may have changed something meanwhile
+    effect(() => {
+      const p = this.shell.now();
+      if (p?.use === this && (p.key === 'start' || p.key.startsWith('folder:'))) untracked(() => this.fresh());
+    });
+    addEventListener('focus', () => this.shell.now()?.use === this && this.fresh());
     this.browser = !DESK && !['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
+  }
+  private last = 0;
+  private fresh(): void {
+    if (!this.hub.looked() || Date.now() - this.last < 2000) return;
+    this.last = Date.now();
+    void this.hub.look();
   }
   override readonly title = computed(() => {
     const k = this.shell.now()?.key ?? '';
