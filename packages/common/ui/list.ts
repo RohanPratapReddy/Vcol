@@ -50,7 +50,7 @@ export interface Col<T> {
       <div [style.height.px]="from() * height()"></div>
       @for (r of seen(); track $index) {
         @let k = from() + $index;
-        <div class="list-row" role="row" [id]="id + k" [style.height.px]="height()" [class.at]="k === at() && picks()" [attr.aria-selected]="chosen().has(r)" (click)="click($event, k)" (dblclick)="opened.emit(r)" (contextmenu)="context($event, k)">
+        <div class="list-row" role="row" [id]="id + k" [style.height.px]="height()" [class.at]="k === at() && picks()" [attr.aria-selected]="chosen().has(r)" (click)="click($event, k)" (dblclick)="opened.emit(r)" [attr.draggable]="drags() || null" (dragstart)="drag($event, k)" (contextmenu)="context($event, k)">
           @if (icon(); as f) {
             <span class="sign"><v-icon [name]="f(r)" [class]="iconLook()?.(r) ?? ''" /></span>
           }
@@ -83,6 +83,9 @@ export class List<T> {
   readonly opened = output<T>();
   readonly looked = output<T>();
   readonly menu = output<{ readonly event: MouseEvent; readonly row: T }>();
+  /** The chosen rows can be drawn to another place of the window. */
+  readonly drags = input(false, { transform: booleanAttribute });
+  readonly dragged = output<DragEvent>();
   /** Keys the list does not know. */
   readonly keyed = output<KeyboardEvent>();
   /** The order it begins with, by the title of a column. */
@@ -141,6 +144,14 @@ export class List<T> {
     e.preventDefault();
     if (!this.chosen().has(r)) this.pick(k, { shiftKey: false, ctrlKey: false, metaKey: false });
     this.menu.emit({ event: e, row: r });
+  }
+  protected drag(e: DragEvent, k: number): void {
+    if (!this.drags()) return;
+    if (!this.chosen().has(this.ordered()[k]!)) this.pick(k, { shiftKey: false, ctrlKey: false, metaKey: false });
+    this.dragged.emit(e);
+  }
+  focus(): void {
+    this.body().nativeElement.focus();
   }
   protected key(e: KeyboardEvent): void {
     if (e.altKey) return this.keyed.emit(e); // ways of the window, not of the list

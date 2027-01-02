@@ -238,8 +238,7 @@ export class VersionsPlace extends Family {
     this.shell.say('It is deleted');
   }
   /** The file was renamed by another program: its versions get the new name, too. */
-  async follow(): Promise<void> {
-    const was = this.was();
+  async follow(was = this.was()): Promise<void> {
     if ((await this.shell.try(() => this.ask({ do: 'follow', was }).then(() => true))) === undefined) return;
     await this.again();
     void this.use.look();

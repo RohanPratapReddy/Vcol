@@ -6,8 +6,10 @@ import { Page, Use } from '../frame/use';
 import { Col, List } from '../ui/list';
 import type { MenuItem } from '../ui/menu';
 import { Kv, Path, Tick } from '../ui/parts';
-import { Link, Place } from '../wire/link';
+import { chooseFile } from '../ui/files';
+import { Link, Place, nameOf } from '../wire/link';
 import { Computer, thingIcon } from './computer';
+import { Copying } from './copy';
 import { At, Thing, besideOf } from './drives';
 import { ComputerPlaces } from './places';
 
@@ -132,6 +134,7 @@ export class ComputerPage {
   private readonly link = inject(Link);
   protected readonly shell = inject(Shell);
   protected readonly pc = inject(Computer);
+  private readonly copying = inject(Copying);
   readonly use = input.required<Use>();
   readonly at = input.required<Where>();
   protected readonly plural = plural;
@@ -170,7 +173,7 @@ export class ComputerPage {
   protected readonly does = computed(() => {
     const p = this.picked();
     const older = this.shell.older;
-    return [...this.use().handles(p), ...(older && p.length === 1 && p[0]!.file ? [{ word: 'Versions ..', icon: 'clock' as const, run: () => older(p[0]!.at) }] : [])];
+    return [...this.use().handles(p), ...(this.copying.can() && p.length ? [{ word: 'Copy to ..', icon: 'copy' as const, run: () => this.copyTo() }] : []), ...(older && p.length === 1 && p[0]!.file ? [{ word: 'Versions ..', icon: 'clock' as const, run: () => older(p[0]!.at) }] : [])];
   });
   protected readonly said = computed(() => {
     const c = [...this.chosen()];
@@ -232,6 +235,7 @@ export class ComputerPage {
     addEventListener('focus', back);
     inject(DestroyRef).onDestroy(() => removeEventListener('focus', back));
     effect(() => {
+      this.copying.done();
       if (this.shell.now() === this.page) untracked(back);
     });
     effect(() => {
@@ -284,14 +288,35 @@ export class ComputerPage {
     return [
       { label: 'Open', note: 'Enter', icon: 'open', run: () => this.enter(t) },
       ...this.does().map((d, k): MenuItem => ({ label: d.word, icon: d.icon, line: !k, run: () => d.run() })),
+      ...(this.copying.can() ? [{ label: 'Copy', note: 'Ctrl C', icon: 'copy', line: true, run: () => this.hold() } as MenuItem, { label: 'Put here what was copied', note: 'Ctrl V', icon: 'into', run: this.copying.held() ? () => this.put() : null } as MenuItem] : []),
       { label: 'Look again', note: 'F5', icon: 'refresh', line: true, run: () => this.again.update((n) => n + 1) },
     ];
   }
   protected other(e: KeyboardEvent): void {
     if (e.key === 'Backspace') this.up(this.ways().length - 2);
   }
+  private from(): { readonly from: At; readonly names: readonly string[] } {
+    return { from: this.at().now()!, names: [...this.chosen()].map((t) => nameOf(t.path)) };
+  }
+  private async copyTo(): Promise<void> {
+    const w = this.from();
+    const to = await chooseFile(this.shell, { title: `Copy ${w.names.length === 1 ? w.names[0] : plural(w.names.length, 'thing')} to`, want: 'folder', button: 'Copy here' });
+    if (to) await this.copying.start(this.use().id, { ...w, to, called: this.called(to) });
+  }
+  private readonly called = (at: At): string => nameOf(at.path) || this.pc.nameOf(at.folder);
+  private hold(): void {
+    this.copying.hold(this.from());
+  }
+  private async put(): Promise<void> {
+    const at = this.at().now();
+    const h = this.copying.held();
+    if (at && h) await this.copying.start(this.use().id, { ...h, to: at, called: this.called(at) });
+  }
   protected key(e: KeyboardEvent): void {
-    if (e.altKey && e.key === 'ArrowLeft') this.at().back();
+    const k = (e.ctrlKey || e.metaKey) && !e.shiftKey && this.copying.can() && (e.target as HTMLElement).getAttribute('role') === 'grid' ? e.key.toLowerCase() : '';
+    if (k === 'c' && this.chosen().size) this.hold();
+    else if (k === 'v' && this.copying.held()) void this.put();
+    else if (e.altKey && e.key === 'ArrowLeft') this.at().back();
     else if (e.altKey && e.key === 'ArrowUp' && this.at().now()) this.up(this.ways().length - 2);
     else if (e.key === 'F5') this.again.update((n) => n + 1);
     else return;

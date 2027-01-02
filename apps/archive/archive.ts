@@ -12,6 +12,7 @@ import { ask, askText } from '../../packages/common/ui/ask';
 import { chooseFile, chooseFiles } from '../../packages/common/ui/files';
 import type { MenuItem } from '../../packages/common/ui/menu';
 import { VcolError } from '../../packages/common/wire/connection';
+import { Copying } from '../../packages/common/pc/copy';
 import { Link, Place, aboveOf, nameOf, under } from '../../packages/common/wire/link';
 import { openVersions, VersionsPlace } from '../../packages/common/ver/place';
 import { Keeper, Viewed, Way } from '../../packages/common/view/viewed';
@@ -55,7 +56,9 @@ export class ArchiveUse extends Use {
     super(injector);
     this.link = injector.get(Link);
     this.shell = injector.get(Shell);
+    this.copying = injector.get(Copying);
   }
+  private readonly copying: Copying;
 
   override readonly panes = computed(() => [this.archive() ? 'Folders' : 'Archives']);
   override readonly title = computed(() => this.archive()?.name ?? 'Archives');
@@ -308,9 +311,20 @@ export class ArchiveUse extends Use {
   }
   override readonly own = (name: string): boolean => ['packed', 'vcol'].includes(kindOf(name));
   override handles(of: readonly Picked[]): readonly Handle[] {
+    const a = this.archive();
     const t = this.takes();
-    if (of.length === 1 && of[0]!.folder) return [{ word: 'Pack into an archive ..', icon: 'pack', run: () => this.pack(of[0]!.at) }];
-    return t && of.length && of.every((x) => x.file) ? [{ word: t.word, icon: 'pack', run: () => t.run(of.map((x) => x.at)) }] : [];
+    const from = of[0]?.at;
+    return [
+      ...(of.length === 1 && of[0]!.folder ? [{ word: 'Pack into an archive ..', icon: 'pack' as const, run: () => this.pack(from!) }] : []),
+      // folders, too, once the service can look at them before
+      ...(a && from && this.change() && this.copying.can()
+        ? [{ word: `Copy into ${a.name} ..`, icon: 'pack' as const, run: () => this.copyIn({ folder: from.folder, path: aboveOf(from.path) }, of.map((x) => nameOf(x.at.path))) }]
+        : t && of.length && of.every((x) => x.file) ? [{ word: t.word, icon: 'pack' as const, run: () => t.run(of.map((x) => x.at)) }] : []),
+    ];
+  }
+  private async copyIn(from: Place, names: readonly string[]): Promise<void> {
+    const a = this.archive()!;
+    if (await this.copying.start(this.id, { from, names, to: a.place, inside: this.folder(), called: this.folder() || a.name })) await this.again();
   }
   override takes() {
     const a = this.archive();

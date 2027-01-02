@@ -1,5 +1,5 @@
 /* the frame of every app: 48 top bar, 52 commands, the middle, 28 state */
-.app { display: grid; grid-template-rows: 48px 52px minmax(0, 1fr) auto 28px; height: 100%; }
+.app { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 48px 52px minmax(0, 1fr) auto 28px; height: 100%; }
 .app.beside { grid-template-columns: 60px minmax(0, 1fr); }
 .app.beside > * { grid-column: 2; }
 .app.beside > .uses { grid-row: 1 / -1; grid-column: 1; }

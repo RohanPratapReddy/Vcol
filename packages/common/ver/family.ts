@@ -1,7 +1,7 @@
 import { computed, signal } from '@angular/core';
-import { byName, sum } from '../data';
+import { byName, ending, sum } from '../data';
 import { CODE, VcolError } from '../wire/connection';
-import { Link, Place, UseOptions, nameOf } from '../wire/link';
+import { Link, Place, UseOptions, aboveOf, nameOf } from '../wire/link';
 
 /** What the file is used as. It decides the words and which sheets there are. 'file': any that Vcol did not make. */
 export type Sort = 'dataset' | 'database' | 'archive' | 'fs' | 'file';
@@ -188,6 +188,8 @@ export class Family {
   readonly broken = signal('');
   /** It seems to have had this name before: its versions still lie there. */
   readonly was = signal('');
+  /** Files of the same folder that are gone, but whose versions lie there. Asked for only when this one has none. */
+  readonly strays = signal<readonly string[]>([]);
   readonly count = computed(() => this.list().length);
   readonly newest = computed(() => this.list()[0] ?? null);
   readonly main = computed(() => this.trials().find((t) => t.prime === null)?.name ?? 'main');
@@ -249,6 +251,7 @@ export class Family {
       const lost = has ? null : await this.ask<{ lost: number; was?: string }>({ do: 'lost' });
       this.was.set(lost?.was ?? '');
       this.lost.set(!!lost && lost.lost > 0 && !lost.was);
+      this.strays.set(has || !this.one || lost?.was ? [] : await this.astray());
       this.has.set(has);
     } catch (e) {
       if (e instanceof VcolError && e.code === CODE.NOTFOUND) this.has() && this.one ? (gone = true) : this.has.set(false);
@@ -258,6 +261,14 @@ export class Family {
       this.broken.set(broken);
       this.lists.delete(String(NOW));
     }
+  }
+  private async astray(): Promise<readonly string[]> {
+    const at = { folder: this.place.folder, path: aboveOf(this.place.path) };
+    const names = await this.link.use<{ readonly entries: readonly { readonly name: string }[] }>('pc', at, { do: 'list', most: 5000, hidden: true }).then((r) => r.entries.map((e) => e.name), () => this.link.list(at.folder, at.path, 'every').then((l) => l.map((e) => nameOf(e.path)), () => []));
+    const all = new Set(names);
+    const end = ending(this.name);
+    // one with the same ending is the likely one
+    return names.filter((n) => n.endsWith('.kept') && !all.has(n.slice(0, -5))).map((n) => n.slice(0, -5)).sort((a, b) => Number(ending(b) === end) - Number(ending(a) === end) || a.localeCompare(b));
   }
   find(version: number): Version | undefined {
     return this.list().find((v) => v.version === version);

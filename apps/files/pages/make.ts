@@ -1,10 +1,11 @@
 import { Component, computed, effect, inject, input, signal } from '@angular/core';
 import { Page } from '../../../packages/common/frame/use';
 import { Shell } from '../../../packages/common/frame/shell';
+import { Copying } from '../../../packages/common/pc/copy';
 import { askText } from '../../../packages/common/ui/ask';
 import { chooseFile } from '../../../packages/common/ui/files';
 import { Choice, RowOf, Rows } from '../../../packages/common/ui/parts';
-import type { Place } from '../../../packages/common/wire/link';
+import { Place, aboveOf, nameOf } from '../../../packages/common/wire/link';
 import type { ExplorerUse } from '../explorer';
 import type { PermMode } from '../model';
 
@@ -28,13 +29,17 @@ export class MakeFs {
   /** This page itself: another one can be in front when the work is done. */
   private readonly thisPage = inject(Page);
   private readonly shell = inject(Shell);
+  private readonly copying = inject(Copying);
   readonly u = input.required<ExplorerUse>();
+  /** A folder of this computer that goes into it at once. */
+  readonly from = input<Place | null>(null);
   protected readonly at = signal<Place | null>(null);
   protected readonly user = signal('');
   protected readonly mode = signal<PermMode>('linux');
   protected readonly keep = signal(20);
   protected readonly busy = signal(false);
   protected readonly rows = computed<readonly RowOf[]>(() => [
+    ...(this.from() ? [{ icon: 'folder' as const, name: 'From', value: [this.shell.folderName(this.from()!.folder), ...this.from()!.path.split('/')].join(' / '), note: 'copied into it; the folder itself stays' }] : []),
     { icon: 'drive', name: 'File', value: this.at() ? [this.shell.folderName(this.at()!.folder), ...this.at()!.path.split('/')].join(' / ') : 'choose where ..', now: true, run: () => this.where() },
     { icon: 'person', name: 'First user', value: this.user() || 'give a name ..', note: 'owns everything at the beginning', run: () => this.name() },
   ]);
@@ -42,7 +47,7 @@ export class MakeFs {
     effect(() => this.u().status.set('Nothing is written yet'));
   }
   private async where(): Promise<void> {
-    const p = await chooseFile(this.shell, { title: 'New file system', want: 'new', first: 'files.vcol', end: '.vcol', button: 'Take this' });
+    const p = await chooseFile(this.shell, { title: 'New file system', want: 'new', first: this.from() ? `${nameOf(this.from()!.path)}.vcol` : 'files.vcol', end: '.vcol', button: 'Take this' });
     if (p) this.at.set(p);
   }
   private async name(): Promise<void> {
@@ -58,7 +63,11 @@ export class MakeFs {
     this.busy.set(false);
     if (!ok) return;
     this.close();
-    await this.shell.try(() => this.u().openFile(at));
+    const from = this.from();
+    const u = this.u();
+    const copying = this.copying;
+    if (!(await this.shell.try(() => u.openFile(at))) || !from) return;
+    if (await copying.start(u.id, { from: { folder: from.folder, path: aboveOf(from.path) }, names: [nameOf(from.path)], to: at, inside: '/', called: nameOf(at.path) })) await u.again();
   }
   protected close(): void {
     void this.shell.close(this.thisPage, true);

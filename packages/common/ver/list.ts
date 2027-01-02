@@ -43,6 +43,13 @@ and the newest of them has the same content.</p>
         <span class="ring"><v-icon name="keepit" /></span>
         <h1>{{ f.name }} has no {{ f.word }}s yet</h1>
         <p>{{ good() }}</p>
+        @if (f.strays().length) {
+          <div class="wide note" [style]="'margin: 0 0 20px; text-align: left'"><b>Did it have another name before?</b><span>{{ f.strays().length === 1 ? 'This file is' : 'These files are' }} not in the folder any more, but {{ f.strays().length === 1 ? 'its' : 'their' }} versions are. Take them along only when it is the same file.</span>
+            @for (w of f.strays().slice(0, 5); track w) {
+              <div class="line gap"><span class="cut" [style]="'flex: 1'" [title]="w">{{ w }}</span><button type="button" class="btn" [disabled]="busy()" (click)="follow(w)">Yes, this one</button></div>
+            }
+          </div>
+        }
         <div class="wide" [style]="'margin-top: 0'">
           <label><b>Name of the first {{ f.word }}</b><input #n class="field gap" [style]="'width: 100%'" value="Begin" (keydown.enter)="begin(n.value)" /></label>
           <h2 [style]="'margin: 28px 0 10px'">What it needs</h2>
@@ -197,9 +204,9 @@ export class List {
     await this.f().begin(name.trim() || 'Begin');
     this.busy.set(false);
   }
-  protected async follow(): Promise<void> {
+  protected async follow(was?: string): Promise<void> {
     this.busy.set(true);
-    await this.f().follow();
+    await this.f().follow(was);
     this.busy.set(false);
   }
   protected async rebuild(): Promise<void> {

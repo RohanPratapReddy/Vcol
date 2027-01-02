@@ -45,7 +45,7 @@ export class Overview {
     { title: 'Newest version', grow: 2, text: (k) => k.note.split('\n')[0]! },
     { title: 'Kept on', width: 150, look: 'mut', text: (k) => moment(k.time), order: (a, b) => a.time - b.time },
     { title: 'Versions', width: 90, right: true, look: 'num', text: (k) => count(k.versions), order: (a, b) => a.versions - b.versions },
-    { title: 'Since then', width: 130, text: (k) => (!k.changes ? 'nothing' : k.sort === 'file' ? 'changed' : plural(k.changes, k.sort === 'archive' || k.sort === 'fs' ? 'file' : 'change')) },
+    { title: 'Since then', width: 150, look: (k) => (k.gone || k.damaged ? 'amb' : ''), text: (k) => (k.gone ? 'not there any more' : k.damaged ? 'damaged' : !k.changes ? 'nothing' : k.sort === 'file' ? 'changed' : plural(k.changes, k.sort === 'archive' || k.sort === 'fs' ? 'file' : 'change')) },
     { title: 'Room', width: 100, right: true, look: 'num', text: (k) => size(k.bytes), order: (a, b) => a.bytes - b.bytes },
   ];
   protected readonly good = [

@@ -146,3 +146,15 @@ article[data-theme='light'] { color-scheme: light; background: var(--surf); colo
   .top, .tools, .left, .tabs, .right, .below, .state, .uses, .foot, .toast, .unprinted { display: none !important; }
   .app, .middle, .work, .page, .page-in, .page-in > *, .body { display: block !important; height: auto; overflow: visible; }
 }
+/* two folders beside each other */
+.sides-body { display: flex; flex-direction: column; padding-bottom: 0; container-type: inline-size; }
+.sides { display: grid; flex: 1; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; min-height: 0; }
+.side { min-width: 0; padding-top: 8px; border-top: 2px solid transparent; }
+.side.on { border-top-color: var(--blu); }
+.side.aimed { outline: 2px dashed var(--blu); outline-offset: 2px; }
+.sides-turn { display: none; margin-bottom: 8px; }
+@container (max-width: 840px) {
+  .sides-turn { display: block; }
+  .sides { grid-template-columns: minmax(0, 1fr); }
+  .side:not(.on) { display: none; }
+}

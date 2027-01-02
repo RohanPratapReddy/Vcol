@@ -1,4 +1,4 @@
-import { Component, ElementRef, afterNextRender, inject, input, output } from '@angular/core';
+import { Component, DestroyRef, ElementRef, afterNextRender, inject, input, output } from '@angular/core';
 
 /** A window over the page. The browser keeps the focus in it. Buttons stand in an element with the attribute `foot`. */
 @Component({
@@ -24,5 +24,10 @@ export class Win {
       d.showModal();
       d.querySelector<HTMLElement>('[autofocus]')?.focus();
     });
+    // afterwards the keys go on where they were before
+    const was = document.activeElement;
+    inject(DestroyRef).onDestroy(() => queueMicrotask(() => {
+      if (was instanceof HTMLElement && was.isConnected && (!document.activeElement || document.activeElement === document.body)) was.focus();
+    }));
   }
 }

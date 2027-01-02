@@ -6,6 +6,7 @@ import type { PatternHit } from '../../packages/common/find/patterns';
 import { Note, NoteText, Notes, textOf, titlesOf } from '../../packages/common/notes/notes';
 import { NoteWindow } from '../../packages/common/notes/part';
 import { Computer } from '../../packages/common/pc/computer';
+import { Copying } from '../../packages/common/pc/copy';
 import { Shell } from '../../packages/common/frame/shell';
 import { Found, Handle, LeftGroup, LeftRow, Mode, Page, Picked, Side, Tool, Use } from '../../packages/common/frame/use';
 import { ask, askText } from '../../packages/common/ui/ask';
@@ -27,6 +28,7 @@ import { NewPerson, People, PersonSide } from './pages/people';
 import { PutInto } from './pages/put-into';
 import { NewRule, Rights, RightsSide, RuleSide, Why } from './pages/rights';
 import { SearchFs } from './pages/search';
+import { Sides, Stand, TwoSides } from './pages/sides';
 import { StartFs } from './pages/start';
 import { Tenants, TenantSide } from './pages/tenants';
 import { NewFolder } from './pages/windows';
@@ -68,11 +70,14 @@ export class ExplorerUse extends Use {
   private readonly unfolded = signal<ReadonlySet<string>>(new Set());
   private readonly change = signal(false);
   readonly changes = this.change.asReadonly();
+  readonly sides = new Sides();
+  private readonly copying: Copying;
 
   constructor(injector: Injector) {
     super(injector);
     this.link = injector.get(Link);
     this.shell = injector.get(Shell);
+    this.copying = injector.get(Copying);
   }
   override readonly panes = computed(() => [this.fs() ? 'Places' : 'File systems']);
   override readonly title = computed(() => this.fs()?.name ?? 'File systems');
@@ -119,10 +124,11 @@ export class ExplorerUse extends Use {
   override readonly tools = computed<readonly (Tool | '|')[]>(() => {
     const open: Tool = { icon: 'open', word: 'Open a file system', run: () => this.choose() };
     const key = this.shell.now()?.key ?? '';
-    if (!this.fs()) return [open, '|', { icon: 'drive', word: 'New file system', on: key === 'make', run: () => this.make() }];
+    const two: readonly (Tool | '|')[] = this.copying.can() ? [{ icon: 'comp', word: 'Two sides', on: key === 'sides', run: () => this.showSides() }, '|'] : [];
+    if (!this.fs()) return [open, '|', ...two, { icon: 'drive', word: 'New file system', on: key === 'make', run: () => this.make() }];
     const w = this.change();
     return [
-      open, '|',
+      open, '|', ...two,
       { icon: 'folderin', word: 'New folder', run: w ? () => this.newFolder() : null },
       { icon: 'pack', word: 'Put files in', on: key.startsWith('put'), run: w ? () => this.putIn() : null },
       { icon: 'unpack', word: 'Save outside', run: this.picked().length ? () => this.saveOut(this.picked()) : null },
@@ -326,8 +332,9 @@ export class ExplorerUse extends Use {
   connect(): void {
     this.page('connect', 'Use as a folder', Connect);
   }
-  make(): void {
-    this.shell.open(new Page(this, 'make', 'New file system', MakeFs, { u: this }));
+  /** `from`: a folder of this computer that goes into it at once. */
+  make(from: Place | null = null): void {
+    this.shell.open(new Page(this, from ? `make:${from.folder}:${from.path}` : 'make', 'New file system', MakeFs, { u: this, from }));
   }
   rights(path: string): void {
     this.page(`rights:${path}`, 'Rights', Rights, { path });
@@ -459,8 +466,45 @@ export class ExplorerUse extends Use {
   }
   override readonly own = (name: string): boolean => kindOf(name) === 'vcol';
   override handles(of: readonly Picked[]): readonly Handle[] {
+    const fs = this.fs();
+    const from = of[0]?.at;
     const t = this.takes();
-    return t && of.length && of.every((x) => x.file) ? [{ word: t.word, icon: 'folderin', run: () => t.run(of.map((x) => x.at)) }] : [];
+    if (!from || !this.copying.can()) return t && of.length && of.every((x) => x.file) ? [{ word: t.word, icon: 'folderin', run: () => t.run(of.map((x) => x.at)) }] : [];
+    return [
+      ...(fs ? [{ word: `Copy into ${fs.name} ..`, icon: 'folderin' as const, run: () => this.copyBetween({ pc: { folder: from.folder, path: aboveOf(from.path) } }, of.map((x) => x.at.path), { fs: this.folder() }, outside(this.folder()) || fs.name) }] : []),
+      ...(of.length === 1 && of[0]!.folder ? [{ word: 'Make a file system from it ..', icon: 'drive' as const, run: () => this.make(from) }] : []),
+    ];
+  }
+  // ---- two sides
+  showSides(): void {
+    const at = this.sides.at;
+    if (this.fs() && !at[1]() && !at[0]()) at[1].set({ fs: this.folder() });
+    if (!at[0]()) {
+      const s = this.injector.get(Computer).spots().find((x) => x.state === 'here');
+      if (s) at[0].set({ pc: { folder: s.no, path: '' } });
+    }
+    this.shell.open(new Page(this, 'sides', 'Two sides', TwoSides, { u: this }));
+  }
+  /** A file that was opened on one side: a file system stays there, everything else gets a page. */
+  async openSide(no: 0 | 1, at: Place): Promise<void> {
+    if (!at.path.endsWith('.vcol') || !(await this.link.use<boolean>('fs', at, { do: 'is' }).catch(() => false))) return this.injector.get(Computer).open(this, at);
+    if ((await this.shell.try(() => this.openFile(at))) === undefined) return;
+    if (this.place() !== at) return; // the one that was open stays
+    this.sides.at[no].set({ fs: '/' });
+    if (this.sides.at[1 - no]!()) this.showSides();
+  }
+  async mayChange(): Promise<boolean> {
+    if (this.change()) return true;
+    const k = await ask(this.shell, `Change ${this.fs()!.name}?`, ['So far it is open in "Look". After this, what you copy into it is in the file at once.'], [['Cancel'], ['Change', true]]);
+    if (k === 1) this.change.set(true);
+    return k === 1;
+  }
+  async copyBetween(from: Stand, paths: readonly string[], to: Stand, called: string): Promise<void> {
+    if ('fs' in to && !(await this.mayChange())) return;
+    const file = this.fs()?.place;
+    const source = 'fs' in from ? { from: file!, out: true, names: paths } : { from: from.pc, names: paths.map(nameOf) };
+    if (!(await this.copying.start(this.id, 'fs' in to ? { ...source, to: file!, inside: to.fs, called } : { ...source, to: to.pc, called }))) return;
+    if ('fs' in to) await this.again();
   }
   override takes() {
     const fs = this.fs();

@@ -111,6 +111,10 @@ export class VersionUse extends Use {
     const all = await this.link.use<{ files: readonly (Place & { readonly versions: number; readonly what: string })[] }>('places', { folder: 0, path: '' }, { do: 'files' }).then((r) => r.files, () => null);
     if (all) for (const f of all) if (f.versions || (f.what === 'other' && f.path.endsWith('.vcol'))) found.push({ folder: f.folder, path: f.path });
     if (!all) for (let f = 0; f < this.link.folders().length; f++) for (const e of (await this.shell.try(() => this.link.list(f, ''))) ?? []) if (!e.folder && e.path.endsWith('.vcol')) found.push({ folder: f, path: e.path });
+    // and what the service remembers: files in other folders, and those that are gone
+    const more = await this.link.use<{ files: readonly (Place & { readonly away?: boolean })[] }>('versions', { folder: 0, path: '' }, { do: 'known' }).then((r) => r.files, () => []);
+    const there = new Set(found.map(keyOf));
+    for (const f of more) if (!f.away && !there.has(keyOf(f))) found.push({ folder: f.folder, path: f.path });
     const out: Known[] = [];
     // a few at once: each is a file that has to be opened
     for (let k = 0; k < found.length; k += 8) for (const b of await Promise.all(found.slice(k, k + 8).map((place) => this.brief(place).then((x) => (x?.versions ? { ...x, place, name: nameOf(place.path) } : null))))) if (b) out.push(b);
