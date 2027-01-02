@@ -1,11 +1,16 @@
-/* pc.c: the command vcol pc: the drives of this computer (utils/pc/pc.h). cmd/cmd.c includes it behind settings.c. It looks and changes nothing */
+/* pc.c: the command vcol pc: the drives of this computer (utils/pc/pc.h). cmd/cmd.c includes it behind settings.c. Only copy changes something */
 static const char c_pc_help[] =
     "Vcol asks the system and reads no drive by itself: every drive works that this computer can open.\n\n"
     "  vcol pc drives                      drives and known folders, with file system, size and what is free\n"
     "  vcol pc ls Documents                what is in a folder; -a: hidden names too, -l: everything about each\n"
     "  vcol pc ls --sort size ~/data       the largest first (name, size, time)\n"
     "  vcol pc info report.pdf             everything the system knows about it\n"
-    "  vcol pc size ~/data --deep          how much is in a folder, and in each folder directly below it\n\n"
+    "  vcol pc size ~/data --deep          how much is in a folder, and in each folder directly below it\n"
+    "  vcol pc copy ~/papers /mnt/stick     copies a folder; each file is read again and compared\n"
+    "  vcol pc copy --plan ~/papers E:/     only says what would happen, and writes nothing\n"
+    "  vcol pc copy a.pdf b.pdf office.vcol --inside /papers      into an archive or a file system\n"
+    "  vcol pc copy --from office.vcol /papers ~/back             and out of it\n\n"
+    "What is there already stays as it is: --there both (a number is added), replace, or newer says otherwise.\n"
     "Links are named and not followed. size does not go into another drive that begins inside of a folder.";
 
 /* one answer of vcol_pc, read. x: the object. free(*q) and wj_free */
@@ -46,10 +51,32 @@ static int c_pc_ls(const CArgs *a, const char *path) {
     for (size_t k = 0; k < n; k++) { free(l[k].name); free(l[k].kind); free(l[k].may); free(l[k].link); }
     free(l); free(next); return rc;
 }
+static int c_pc_copy(const CArgs *a) {
+    const char *there = c_opt(a, "there"), *in = c_opt(a, "inside"), *from = c_opt(a, "from"); const int plan = c_has(a, "plan"); WJBuf q = {NULL, 0, 0}, b = {NULL, 0, 0}; WJDoc j; int64_t x = -1; char s[40]; if (a->n < 3) return c_usage("pc copy WHAT... WHERE");
+    c_put(&q, plan ? "{\"do\":\"plan\",\"names\":[" : "{\"do\":\"copy\",\"names\":["); for (uint32_t k = 1; k + 1 < a->n; k++) { if (k > 1) c_put(&q, ","); wj_quote((const uint8_t *)a->pos[k], strlen(a->pos[k]), 0, &q); }
+    c_put(&q, "],\"to\":"); wj_quote((const uint8_t *)a->pos[a->n - 1], strlen(a->pos[a->n - 1]), 0, &q);
+    const char *const key[] = {"there", "inside", "from"}, *const v[] = {there, in, from}; for (int k = 0; k < 3; k++) if (v[k]) { c_put(&q, ",\""); c_put(&q, key[k]); c_put(&q, "\":"); wj_quote((const uint8_t *)v[k], strlen(v[k]), 0, &q); }
+    c_put(&q, c_has(a, "no-compare") ? ",\"compare\":false}" : "}"); int rc = c_pc_ask(&q, &b, &j, &x);
+    if (!rc) {
+        if (c_form(a) == CP_JSON) { fwrite(b.p, 1, (size_t)b.n, c_file ? c_file : stdout); fputc('\n', c_file ? c_file : stdout); }
+        else {
+            FILE *o = c_file ? c_file : stdout; c_size((uint64_t)c_pc_int(&j, x, "bytes"), s); const long long files = (long long)c_pc_int(&j, x, "files"), left = (long long)c_pc_int(&j, x, "left");
+            if (plan) { fprintf(o, "%lld files and %lld folders, %s", files, (long long)c_pc_int(&j, x, "folders"), s); c_size((uint64_t)c_pc_int(&j, x, "room"), s); fprintf(o, "; %s are free\n", s); } else fprintf(o, "%lld files copied, %s; %lld compared\n", files, s, (long long)c_pc_int(&j, x, "compared"));
+            if (left) fprintf(o, "%lld stay as they are\n", left);
+            static const char *const list[] = {"cannot", "notes"}, *const say[] = {"why", "error"}, *const more[] = {"cannot_more", "notes_more"};
+            for (int z = 0; z < 2; z++) { const int64_t l = c_member(&j, x, list[z]); uint64_t at = (uint64_t)l + 1; for (uint64_t k = 0; l >= 0 && k < j.node[l].n; k++, at = wj_next(&j, at)) { char *p = c_member_text(&j, (int64_t)at, z ? "path" : "name"), *w = c_member_text(&j, (int64_t)at, say[z]); fprintf(o, "  not copied: %s: %s\n", p ? p : "", w ? w : ""); free(p); free(w); } if (c_pc_int(&j, x, more[z])) fprintf(o, "  and %lld more\n", (long long)c_pc_int(&j, x, more[z])); }
+            if (plan) { const int64_t l = c_member(&j, x, "lost"); uint64_t at = (uint64_t)l + 1; for (uint64_t k = 0; l >= 0 && k < j.node[l].n; k++, at = wj_next(&j, at)) { const WJNode *w = &j.node[at]; if (w->t == WJ_STR) { WJBuf t = {NULL, 0, 0}; wj_dump(&j, at, 0, &t); fprintf(o, "  does not go along: %.*s\n", (int)t.n - 2, (const char *)t.p + 1); free(t.p); } } }
+        }
+        const int64_t l = c_member(&j, x, "notes"); if (l >= 0 && j.node[l].n) rc = CX_FAIL;
+    }
+    wj_free(&j); free(q.p); free(b.p); return rc;
+}
 static int c_pc(CArgs *a) {
     const char *what = a->pos[0], *path = a->n > 1 ? a->pos[1] : "."; WJBuf q = {NULL, 0, 0}, b = {NULL, 0, 0}; WJDoc j; int64_t x = -1; COut o; char s[40]; int rc; const int size = !strcmp(what, "size"), drives = !strcmp(what, "drives"), deep = size && c_has(a, "deep");
+    if (!strcmp(what, "copy")) return c_pc_copy(a);
+    if (a->n > 2) return c_usage("one PATH at a time");
     if (!strcmp(what, "ls")) return c_pc_ls(a, path);
-    if (!size && !drives && strcmp(what, "info")) return c_usage("pc drives, ls, info or size");
+    if (!size && !drives && strcmp(what, "info")) return c_usage("pc drives, ls, info, size or copy");
     if (drives ? a->n > 1 : !size && a->n < 2) return c_usage(drives ? "pc drives" : "pc info PATH");
     c_put(&q, "{\"do\":"); wj_quote((const uint8_t *)what, strlen(what), 0, &q); if (!drives) { c_put(&q, ",\"path\":"); wj_quote((const uint8_t *)path, strlen(path), 0, &q); } if (deep) c_put(&q, ",\"deep\":true"); c_put(&q, "}");
     if (!(rc = c_pc_ask(&q, &b, &j, &x))) {

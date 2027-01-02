@@ -1,4 +1,5 @@
 /* desk.c: the service of the app inside a program (utils/app/desk.h), without the desktop program: pages, folders, the order of the answers, the file of users, the end */
+#include "../backend/fs/fs.h"
 #include "../backend/vcol.h"
 #include "../backend/db/db.h"
 #include "../backend/utils/app/desk.h"
@@ -75,12 +76,13 @@ static void pages(void) {
     free(g.all.p); free(h.all.p);
 }
 /* ---- the drives of this computer (utils/pc, app/use/pc.c). The home folder is one of this test */
-static uint64_t last_id = 1000; static int answers;
+static uint64_t last_id = 1000, into; static int answers; static const char *in_it;
 static const char *use(VdkDesk *d, Page *g, uint32_t kind, const char *of, uint64_t folder, const char *path, const char *say_) {      /* what came for it */
-    static char got[400000]; WJBuf b = {0}; const uint64_t from = g->all.n; if (kind == 36) { text(&b, 1, of); flag(&b, 2, folder); text(&b, 3, path); text(&b, 4, say_); } else { flag(&b, 1, folder); text(&b, 2, path); if (say_) flag(&b, 3, 1); }
+    static char got[400000]; WJBuf b = {0}; const uint64_t from = g->all.n; if (kind == 36) { text(&b, 1, of); flag(&b, 2, folder); text(&b, 3, path); text(&b, 4, say_); if (in_it) { flag(&b, 5, into); text(&b, 6, in_it); } } else { flag(&b, 1, folder); text(&b, 2, path); if (say_) flag(&b, 3, 1); }
     *got = 0; if (ask(d, ++last_id, kind, &b) || !wait_for(g, ++answers)) return "nothing came";
     pthread_mutex_lock(&g->mu); uint64_t n = 0; for (uint64_t k = from; k < g->all.n && n < sizeof got - 1; k++) got[n++] = g->all.p[k] ? (char)g->all.p[k] : ' '; got[n] = 0; pthread_mutex_unlock(&g->mu); return got;
 }
+static const char *go(VdkDesk *d, Page *g, uint64_t folder, const char *path, uint64_t to, const char *as, const char *say_) { into = to; in_it = as; const char *t = use(d, g, 36, "pc", folder, path, say_); in_it = NULL; return t; }
 static int has(const char *t, const char *what) { const int yes = strstr(t, what) != NULL; if (!yes) printf("  '%s' is not in: %.700s\n", what, t); return yes; }
 static void put(const char *name, const char *bytes) { char p[900]; snprintf(p, sizeof p, "%s/home/%s", dir, name); FILE *f = v9_fopen(p, "wb"); OK(f && fwrite(bytes, 1, strlen(bytes), f) == strlen(bytes), "%s", name); if (f) fclose(f); }
 static void drives(void) {
@@ -111,7 +113,22 @@ static void drives(void) {
     t = use(d, &g, 36, "pc", 901, "", "{\"do\":\"may\",\"change\":1}"); OK(has(t, "true or false"), "not with a number"); t = use(d, &g, 36, "pc", 901, "", "{\"do\":\"may\",\"change\":true}"); OK(has(t, "{\"change\":true}"), "switched");
     t = use(d, &g, 4, NULL, 901, "new.vcol", "create"); OK(!strstr(t, "only looks") && !vu_exists("x"), "now it is made"); snprintf(q, sizeof q, "%s/home/new.vcol", dir); OK(vu_exists(q) > 0, "it is there");
     { const char *at = strstr(dir, "/"); char own[800]; snprintf(own, sizeof own, "%s/conf/mine.vcol", at && dir[0] == '/' ? dir + 1 : "x"); if (dir[0] == '/') { t = use(d, &g, 4, NULL, 910, own, "create"); OK(has(t, "of Vcol itself"), "never in Vcol's own folders"); } }
-    OK(!vdk_page(d, say, &h, e, sizeof e) && !ask(d, 1, 2, NULL) && wait_for(&h, 1), "another page"); answers = 1; t = use(d, &h, 36, "pc", 901, "", "{\"do\":\"may\"}"); OK(has(t, "{\"change\":false}"), "begins with looking again");
+    /* copying: from one folder of the computer to another, and into a file system that lies there */
+    char z[900], y[900]; snprintf(z, sizeof z, "%s/home/out2", dir); OK(!vu_mkdirs(z, e, sizeof e), "a folder"); Vfs *v = NULL; snprintf(y, sizeof y, "%s/home/fs.vcol", dir); OK(!vfs_make(y, VFS_LINUX, 0, e, sizeof e), "a file system");
+    t = go(d, &g, 901, "", 901, "out2", "{\"do\":\"plan\",\"names\":[\"b.txt\",\"in\"]}"); OK(has(t, "\"files\":2,\"folders\":1,\"bytes\":17"), "a plan"); snprintf(z, sizeof z, "%s/home/out2/b.txt", dir); OK(vu_exists(z) != 1, "nothing was written");
+    t = go(d, &g, 901, "", 901, "out2", "{\"do\":\"copy\",\"names\":[\"b.txt\",\"in\"]}"); OK(has(t, "{\"files\":2,\"bytes\":17,\"compared\":2,\"left\":0,\"notes\":[]"), "copied"); OK(vu_exists(z) == 1, "it is there");
+    t = go(d, &g, 901, "", 901, "out2", "{\"do\":\"copy\",\"names\":[\"b.txt\"],\"there\":\"leave\",\"each\":{\"b.txt\":\"both\"}}"); OK(has(t, "{\"files\":1,"), "one by its name"); snprintf(z, sizeof z, "%s/home/out2/b (2).txt", dir); OK(vu_exists(z) == 1, "with a number");
+    t = go(d, &g, 901, "", 901, "fs.vcol", "{\"do\":\"copy\",\"names\":[\"in\"],\"inside\":\"/papers\"}"); OK(has(t, "{\"files\":1,\"bytes\":5,\"compared\":1"), "into a file system");
+    t = go(d, &g, 901, "fs.vcol", 901, "out2", "{\"do\":\"copy\",\"names\":[\"/papers/in/deep.txt\"],\"out\":true}"); OK(has(t, "{\"files\":1,\"bytes\":5"), "and out of it");
+    OK(!vfs_open(y, NULL, &v, e, sizeof e) && !vfs_close(v, e, sizeof e), "it is whole: %s", e);
+    { static const char *const no[] = {"..", "a/b", "", "../x", "pipe/", "/etc/passwd"}; for (size_t k = 0; k < sizeof no / sizeof *no; k++) { snprintf(z, sizeof z, "{\"do\":\"copy\",\"names\":[\"%s\"]}", no[k]); t = go(d, &g, 901, "", 901, "out2", z); OK(!strstr(t, "\"files\""), "'%s' is refused: %s", no[k], t); } }
+    t = go(d, &g, 901, "", 901, "away", "{\"do\":\"copy\",\"names\":[\"b.txt\"]}"); OK(!strstr(t, "\"files\""), "not through a link: %s", t);
+    if (dir[0] == '/') { snprintf(z, sizeof z, "%s/conf", dir + 1); t = go(d, &g, 901, "", 910, z, "{\"do\":\"copy\",\"names\":[\"b.txt\"]}"); OK(has(t, "of Vcol itself"), "never into Vcol's own folders"); }
+    t = use(d, &g, 36, "versions", 901, "b.txt", "{\"do\":\"init\"}"); OK(!strstr(t, "wrong"), "versions begin"); snprintf(z, sizeof z, "%s/home/b.txt", dir); v9_unlink(z);
+    t = use(d, &g, 36, "versions", 0, "", "{\"do\":\"known\"}"); OK(has(t, "{\"folder\":901,\"path\":\"b.txt\",\"gone\":true}"), "a file that is gone is still known");
+    OK(!vdk_page(d, say, &h, e, sizeof e) && !ask(d, 1, 2, NULL) && wait_for(&h, 1), "another page"); answers = 1;
+    t = go(d, &h, 901, "", 901, "out2", "{\"do\":\"plan\",\"names\":[\"A.txt\"]}"); OK(has(t, "\"files\":1"), "looking is enough for a plan"); t = go(d, &h, 901, "", 901, "out2", "{\"do\":\"copy\",\"names\":[\"A.txt\"]}"); OK(has(t, "only looks"), "and not for a copy"); t = go(d, &h, 901, "", 901, "fs.vcol", "{\"do\":\"copy\",\"names\":[\"A.txt\"],\"inside\":\"/\"}"); OK(has(t, "only looks"), "also not into a file there");
+    t = use(d, &h, 36, "pc", 901, "", "{\"do\":\"may\"}"); OK(has(t, "{\"change\":false}"), "begins with looking again");
     vdk_close(d); free(g.all.p); free(h.all.p);
 #endif
 }

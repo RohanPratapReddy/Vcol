@@ -8,6 +8,12 @@ static void pcx_entry(int fd, const char *name, const struct stat *st, PcEntry *
 }
 static ssize_t pcx_attrs(int fd, char *b, size_t n) { return flistxattr(fd, b, n, 0); }
 static ssize_t pcx_attr(int fd, const char *name) { return fgetxattr(fd, name, NULL, 0, 0, 0); }
+static ssize_t pcx_attr_read(int fd, const char *name, void *p, size_t n) { return fgetxattr(fd, name, p, n, 0, 0); }
+static int pcx_attr_write(int fd, const char *name, const void *p, size_t n) { return fsetxattr(fd, name, p, n, 0, 0); }
+static int pcx_rename(int fd, const char *from, const char *to) { return renameatx_np(fd, from, fd, to, RENAME_EXCL); }
+static int pcs_clone(int from, int to) { (void)from; (void)to; errno = ENOTSUP; return -1; }      /* fclonefileat makes a file of its own, with the attributes and rights of the first: the pieces do */
+static void pcx_hurry(int fd) { (void)fd; }
+static void pcx_forget(int fd) { (void)fcntl(fd, F_NOCACHE, 1); }
 static void pcs_drives(void) {                                        /* nothing in a known folder is read: macOS would ask the person for it before they went there */
     static const char *const usual[] = {NULL, "Documents", "Downloads", "Desktop", "Pictures", "Music", "Movies"}; char *home = pcx_home();
     if (home) { pcx_known(0, home); for (int k = 1; k < 7; k++) { char *p = vu_path(home, usual[k]); pcx_known(k, p); free(p); } }

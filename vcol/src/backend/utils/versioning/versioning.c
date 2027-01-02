@@ -529,7 +529,8 @@ static int vvr_path_go(Vvr *v, const char *name, char **path, int *temporary, ch
 static int vvr_whole(const char *path, char *err, size_t errlen) {
     return vfs_beside(path) ? vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a file system with data files beside it (%s.data) cannot have versions as files yet: they would not hold what lies there. It keeps versions of its files itself: vcol fs FILE keep N", path, path) : VU_OK;
 }
-int vvr_init(const char *path, const VvrInit *o, Vvr **out, char *err, size_t errlen) {
+
+static int vvr_init_go(const char *path, const VvrInit *o, Vvr **out, char *err, size_t errlen) {
     { const int no = path ? ro_is(path, err, errlen) : 0; if (no) return no; }
     VU_ERR;
     static const VvrInit none = {.ecc = UINT32_MAX};
@@ -612,6 +613,7 @@ out:
     free(t.p); free(name1); free(p1); free(v.dir); free(v.stem); free(v.sub); free(lku);
     return rc;
 }
+int vvr_init(const char *path, const VvrInit *o, Vvr **out, char *err, size_t errlen) { const int rc = vvr_init_go(path, o, out, err, errlen); if (!rc) vvr_remember(path); return rc; }
 
 /* ================================================================ what a complete version file cannot say */
 

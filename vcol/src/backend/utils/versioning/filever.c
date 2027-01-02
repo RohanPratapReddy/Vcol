@@ -358,12 +358,13 @@ static int vvf_back(Vvr *v, uint64_t version, int lose, char *err, size_t errlen
     free(path); free(real); free(tmp);
     return rc;
 }
+#define VVF_LOOK (16u << 20)
 static int vvf_changed(Vvr *v, V9Stat *st, int *changed, char *err, size_t errlen) {
     char *path = vvf_work_path(v);
     VvfNow now;
     int rc = v9_stat(path, st) || !V9_ISREG(st->st_mode) ? vvf_lost(v, err, errlen) : VU_OK;
     *changed = 0;
-    if (!rc && !vvf_untouched(v, st)) {
+    if (!rc && ((uint64_t)st->st_size <= VVF_LOOK || !vvf_untouched(v, st))) {      /* a time can be set back, or be the same twice: small files are always read */
         if ((uint64_t)st->st_size != vvf_newest(v)->size) *changed = 1;
         else if ((rc = vvf_now(path, &now, err, errlen)) == VU_E_BUSY) { rc = VU_OK; *changed = 1; err[0] = 0; }      /* it is being written */
         else if (!rc) *changed = memcmp(now.sha, vvf_newest(v)->hash, 32) != 0;
@@ -669,8 +670,65 @@ static char *vvf_was(const char *path) {
     free(name); free(dir);
     return found;
 }
+/* ================================================================ which files have versions
+ * A list in Vcol's state folder (versions.list, one whole name a line), so that a file is found again after it was deleted or renamed. It is a help and no duty: without it nothing is lost, and no error comes of it */
+#define VVK_MOST (8ull << 20)
+static char *vvk_path(int make) { char *d = NULL, e[300], *p; if (vos_dir(VOS_STATE, make, &d, e, sizeof e)) return NULL; p = vvr_cat(d, "/versions.list", ""); free(d); return p; }
+static char *vvk_whole(const char *path) {
+#ifdef _WIN32
+    char *w = (char *)malloc(4 * MAX_PATH + 8); if (w && !v9_realpath(path, w)) { free(w); w = NULL; }
+    for (char *s = w; s && *s; s++) if (*s == '\\') *s = '/';
+#else
+    char *w = v9_realpath(path, NULL);
+#endif
+    if (w && strpbrk(w, "\n\r")) { free(w); w = NULL; }
+    return w;
+}
+static int vvk_has(const char *list, uint64_t n, const char *w) { const size_t m = strlen(w); for (const char *p = list, *e = list + n; p < e;) { const char *z = (const char *)memchr(p, '\n', (size_t)(e - p)); const size_t k = (size_t)((z ? z : e) - p); if (k == m && !memcmp(p, w, m)) return 1; p += k + 1; } return 0; }
+void vvr_remember(const char *path) {
+    char *w = vvk_whole(path), *l = w ? vvk_path(1) : NULL, e[300], *b = NULL; W5Lock k; uint64_t n = 0; V9Stat st; const int was = vt_code;
+    if (l && !lock_name(l, &k, e, sizeof e)) {
+        if (!v9_stat(l, &st)) b = (char *)vd_slurp(l, VVK_MOST, &n, e, sizeof e);
+        if ((b || v9_stat(l, &st)) && !vvk_has(b, n, w)) { const int fd = v9_open(l, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_BINARY, 0600); if (fd >= 0) { char *line = vvr_cat(w, "\n", ""); (void)v9_write(fd, line, strlen(line)); free(line); v9_close_fd(fd); } }
+        w5box_unlock(&k); free(b);
+    }
+    vt_code = was; free(l); free(w);
+}
+static int vvk_far(const char *path) {                               /* may it be on a drive that is not plugged in? */
+#ifdef _WIN32
+    V9Stat st; if (path[0] == '/' && path[1] == '/') return 1;
+    char d[4] = {path[0], ':', '/', 0}; return v9_stat(d, &st) != 0;
+#else
+    static const char *const at[] = {"/media/", "/run/media/", "/mnt/", "/Volumes/"}; for (size_t k = 0; k < sizeof at / sizeof *at; k++) if (!strncmp(path, at[k], strlen(at[k]))) return 1;
+    return 0;
+#endif
+}
+/* each: a whole name; gone: only its versions are there; away: its folder is not there now. What has no versions any more leaves the list */
+static void vvr_known(void (*each)(void *who, const char *path, int gone, int away), void *who) {
+    char *l = vvk_path(0), e[300], *b = NULL; uint64_t n = 0; W5Lock k; V9Stat st; WJBuf keep = {NULL, 0, 0}; const int was = vt_code; int less = 0;
+    if (l && !v9_stat(l, &st) && !lock_name(l, &k, e, sizeof e)) { b = (char *)vd_slurp(l, VVK_MOST, &n, e, sizeof e); w5box_unlock(&k); }      /* slow drives are asked without the lock */
+    for (char *p = b; b && p < b + n;) {
+        char *z = (char *)memchr(p, '\n', (size_t)(b + n - p)); if (!z) break;
+        *z = 0; char *d = vu_dir_of(p); const int has = vvr_is(p) || vvr_kept(p), there = has || !v9_stat(d, &st), away = !there && vvk_far(p); free(d);
+        if (has || away) each(who, p, has && v9_stat(p, &st) != 0, away); else { less++; wjb_put(&keep, p, (uint64_t)(z - p)); wjb_put(&keep, "\n", 1); }      /* keep: those that go */
+        p = z + 1;
+    }
+    free(b); b = NULL;
+    if (less && !lock_name(l, &k, e, sizeof e)) {                     /* once more: somebody may have added one meanwhile */
+        WJBuf o = {NULL, 0, 0}; n = 0; b = (char *)vd_slurp(l, VVK_MOST, &n, e, sizeof e);
+        for (char *p = b; b && p < b + n;) { char *z = (char *)memchr(p, '\n', (size_t)(b + n - p)); if (!z) break; *z = 0; if (!vvk_has((const char *)keep.p, keep.n, p)) { wjb_put(&o, p, (uint64_t)(z - p)); wjb_put(&o, "\n", 1); } p = z + 1; }
+        if (b) {                                                      /* by hand: a stage would wait for the lock that is held here */
+            char *tmp = tmp_name(l, "new"); const int fd = !tmp ? -1 : v9_open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_BINARY, 0600); int bad = fd < 0 || (o.n && wall(fd, o.p, o.n, 0));
+            if (fd >= 0) { v9_close_fd(fd); if (bad || rename_held(tmp, l)) v9_unlink(tmp); }
+            free(tmp);
+        }
+        w5box_unlock(&k); free(b); free(o.p);
+    }
+    free(keep.p); free(l); vt_code = was;
+}
+
 /* the versions of `was` (a name in the same folder, or a path) belong to the file `path` from now on. Nothing in them changes: their folder gets the other name, in one step */
-int vvr_follow(const char *path, const char *was, char *err, size_t errlen) {
+static int vvf_follow(const char *path, const char *was, char *err, size_t errlen) {
     VU_ERR;
     if (!path || !*path || !was || !*was) return vu_fail(err, errlen, VU_E_ARG, "which file, and what was it called?");
     { const int no = ro_is(path, err, errlen); if (no) return no; }
@@ -686,3 +744,4 @@ int vvr_follow(const char *path, const char *was, char *err, size_t errlen) {
     return rc;
 }
 #endif
+int vvr_follow(const char *path, const char *was, char *err, size_t errlen) { const int rc = vvf_follow(path, was, err, errlen); if (!rc) vvr_remember(path); return rc; }

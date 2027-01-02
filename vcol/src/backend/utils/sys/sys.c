@@ -3,6 +3,9 @@
 typedef int sys_part_of_vcol_c;
 #else
 #include "sys.h"
+#ifdef _WIN32
+#include <winioctl.h>
+#endif
 #ifndef _WIN32
 #include <dirent.h>
 #include <poll.h>
@@ -284,13 +287,34 @@ int sys_alone(const char *path) {
 #endif
     return yes;
 }
+#ifdef _WIN32
+/* where a link or a junction leads, as it is written there. free(), or NULL */
+char *sys_link_of(const wchar_t *w) {
+    HANDLE h = CreateFileW(w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL, NULL); if (h == INVALID_HANDLE_VALUE) return NULL;
+    uint8_t *b = (uint8_t *)calloc(1, 16384 + 2); DWORD n = 0, tag; char *o = NULL; uint16_t v[4];
+    if (b && DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, b, 16384, &n, NULL) && n >= 16) {      /* tag 4, length 2, 2, then where the two names are */
+        memcpy(&tag, b, 4); memcpy(v, b + 8, 8); const size_t at = tag == IO_REPARSE_TAG_SYMLINK ? 20 : 16;
+        if (tag == 0xA000001Du && n > 12) { if ((o = (char *)malloc(n - 11))) { memcpy(o, b + 12, n - 12); o[n - 12] = 0; } }      /* of WSL: UTF-8 */
+        else if (tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT) {
+            const size_t k = v[3] ? 2 : 0, from = at + v[k], m = v[k + 1];      /* the name for people, else the other one */
+            if (from + m <= n) { wchar_t *t = (wchar_t *)calloc(1, m + 2); if (t) { memcpy(t, b + from, m); o = sys_narrow(wcsncmp(t, L"\\??\\", 4) ? t : t + 4); free(t); } }
+        }
+    }
+    CloseHandle(h); free(b); return o;
+}
+#endif
 int sys_is_link(const char *path) {
 #ifdef _WIN32
     wchar_t *w = sys_wide(path);
     if (!w) return 0;
-    DWORD a = GetFileAttributesW(w);
+    DWORD a = GetFileAttributesW(w), tag = 0;
+    if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT)) {      /* files in a cloud and packed ones have the mark too, and are no links: the kind tells */
+        FILE_ATTRIBUTE_TAG_INFO t; HANDLE h = CreateFileW(w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL, NULL);
+        tag = 0x20000000u;                                            /* not known: taken for a link */
+        if (h != INVALID_HANDLE_VALUE) { if (GetFileInformationByHandleEx(h, FileAttributeTagInfo, &t, sizeof t)) tag = t.ReparseTag; CloseHandle(h); }
+    }
     free(w);
-    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    return (tag & 0x20000000u) != 0;
 #else
     struct stat st;
     return !lstat(path, &st) && S_ISLNK(st.st_mode);

@@ -28,7 +28,7 @@ static int wu_brief(const WuAsk *q, const char *path, WJBuf *out) {
     if (vvr_is(path)) {
         WJBuf s = {NULL, 0, 0}; WJDoc d; wj_init(&d); if ((rc = vvr_open(path, &v, WU_ERR(q)))) return rc;
         uint64_t nv; const VvlVersion *x = vvl_versions(v->p, &nv), *last = NULL; for (uint64_t k = 0; k < nv; k++) if (!(x[k].flags & VVL_V_REMOVED)) { n++; last = &x[k]; bytes += vvl_files(v->p, NULL)[x[k].file].size; }
-        if (v->kind == VVR_FILE && (store = vvf_store_path(v)) && !v9_stat(store, &st)) bytes = (uint64_t)st.st_size + (v9_stat(path, &st) ? 0 : (uint64_t)st.st_size);      /* equal stretches stand in it once */
+        if (v->kind == VVR_FILE && (store = vvf_store_path(v)) && !v9_stat(store, &st)) bytes = (uint64_t)st.st_size;      /* what they take up, without the file itself: equal stretches stand in it once */
         free(store);
         if (last) { when = last->time; note = vu_dup(vvl_text(v->p, last->note_off), last->note_len); }
         if (broken) { sort = wu_sort_then(v); changes = !gone; } else if (!gone && !(rc = vvr_status(v, NULL, &s, &changed, WU_ERR(q))) && changed) {
@@ -341,7 +341,16 @@ static int wu_bring(const WuAsk *q, Vvr *v, uint64_t version, WJBuf *out) {     
     rc = wu_keep(q, v, "note"); v9_part_end(&tell); return rc;
 }
 
+/* every file that has versions, wherever it lies: as far as this page may see its place */
+typedef struct { const WuAsk *q; WJBuf *out; } WuKnown;
+static void wu_known_one(void *who, const char *path, int gone, int away) {
+    const WuKnown *l = (const WuKnown *)who; const WuAsk *q = l->q; const char *rel = ""; const int at = wap_inside(q->a, path, &rel); if (at < 0 || at == WAP_DROP || !*rel) return;
+    if (q->text && !rg_text_on(q->text, path, 0, NULL)) return;
+    char *r = at >= PC_FIRST && at <= PC_LAST ? pc_rel_out(rel) : vu_dup(rel, strlen(rel)); for (char *s = r; *s; s++) if (*s == '\\' && PC_WIN) *s = '/';
+    vu_s(l->out, l->out->p[l->out->n - 1] == '[' ? "{" : ",{"); wu_n(l->out, "folder", (uint64_t)at); wu_q(l->out, "path", r); if (gone) wu_b(l->out, "gone", 1); if (away) wu_b(l->out, "away", 1); vu_s(l->out, "}"); free(r);
+}
 static int wu_older(WuAsk *q, WJBuf *out) {
+    if (wu_is(q, "known")) { WuKnown l = {q, out}; vu_s(out, "{\"files\":["); vvr_known(wu_known_one, &l); vu_s(out, "]}"); return VU_OK; }
     static const char reads[] = " find tables status show log branches labels diff who conflicts verify stashes ", own[] = " is brief lost list inside columns cells rows groups count proof export ",
         changes[] = " init rebuild commit discard branch rename delete protect unprotect close reopen switch reset label unlabel keep merge rebase pick revert squash resolve finish stop stash unstash unstash_drop clean complete purge drop follow ", mine[] = " inside_undo inside_restore work bring bring_table bring_files bring_file ";
     char *path = NULL, *other = NULL, *db = NULL, *table = NULL; Vvr *v = NULL; const int lim = wu_is(q, "limits"), set = lim && (wu_has(q, "most_diffs") || wu_has(q, "most_percent")), read = wu_in(reads, q->what), change = wu_in(changes, q->what) || wu_in(mine, q->what) || set;
@@ -354,7 +363,7 @@ static int wu_older(WuAsk *q, WJBuf *out) {
     if (!rc && wu_is(q, "follow")) { char *was = wu_text(q, "was"); if (!was || strpbrk(was, "/\\")) rc = vu_fail(WU_ERR(q), VU_E_ARG, "what was it called, in this folder?"); free(was); }
     if (rc) {}
     else if (wu_is(q, "is")) vu_s(out, vvr_is(path) ? "true" : "false");
-    else if (wu_is(q, "brief")) rc = wu_brief(q, path, out);
+    else if (wu_is(q, "brief")) { if (!(rc = wu_brief(q, path, out)) && vvr_is(path)) vvr_remember(path); }      /* versions that are older than the list */
     else if (wu_is(q, "lost")) rc = wu_lost(path, out);
     else if (wu_is(q, "inside")) rc = wu_states(q, path, out);
     else if (wu_is(q, "inside_restore")) rc = wu_inside_back(q, path);

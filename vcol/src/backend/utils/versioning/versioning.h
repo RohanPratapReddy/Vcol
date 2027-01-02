@@ -84,6 +84,7 @@ int vvr_back(Vvr *v, uint64_t version, const char *database, const char *table, 
 /* only for files that are no Vcol files (VVR_FILE): */
 int vvr_drop(Vvr *v, uint64_t version, char *err, size_t errlen);     /* one old version goes. VU_E_CONFLICT: the newest. VU_E_PERM: it is marked (vvr_keep) or has a label */
 int vvr_follow(const char *path, const char *was, char *err, size_t errlen);      /* the file `was` has the name `path` now: its versions come along. was: in the same folder, or a path */
+void vvr_remember(const char *path);                                  /* this file has versions: it stands in the list of them in Vcol's state folder, where it is found after it was deleted or renamed */
 /* after vvr_back: the damaged file that stood there, which vvr_commit could not keep, has this name now, in the same folder; NULL: there was none */
 const char *vvr_aside(const Vvr *v);
 int vvr_discard(Vvr *v, const char *branch, const char *database, const char *table, char *err, size_t errlen);      /* the working file (or one table in it) as the newest version */

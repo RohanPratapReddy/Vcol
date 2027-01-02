@@ -22,26 +22,28 @@ static char *pc_name_out(const char *s) {
 }
 /* the same to be looked at: what is no Unicode becomes "?" */
 static char *pc_name_shown(const char *s) { char *o = vu_dup(s, strlen(s)); for (char *p = o; *p; p++) if ((uint8_t)*p > 127) *p = '?'; return o; }
-#ifdef _WIN32
 static int pc_device(const char *s, size_t n) {                       /* CON, NUL.txt, "com1 .x": devices of Windows, whatever folder they are named in */
     static const char *const w[] = {"con", "prn", "aux", "nul", "conin$", "conout$", "com", "lpt"}; size_t m = 0; while (m < n && s[m] != '.' && s[m] != ':') m++;
     while (m && s[m - 1] == ' ') m--;
     for (size_t k = 0; k < 8; k++) {
-        const size_t z = strlen(w[k]); if (m < z || _strnicmp(s, w[k], z)) continue;
+        const size_t z = strlen(w[k]); if (m < z || strncasecmp(s, w[k], z)) continue;
         if (k < 6 ? m == z : (m == z + 1 && isdigit((unsigned char)s[z])) || (m == z + 2 && (uint8_t)s[z] == 0xC2 && ((uint8_t)s[z + 1] == 0xB9 || (uint8_t)s[z + 1] == 0xB2 || (uint8_t)s[z + 1] == 0xB3))) return 1;
     }
     return 0;
 }
-#endif
+/* NULL: Windows can have this name, else why not. Its rules hold for its drives on other systems as well */
+static const char *pc_not_win(const char *s, size_t n) {
+    for (size_t k = 0; k < n; k++) if ((uint8_t)s[k] < 32 || strchr("\\:*?\"<>|", s[k])) return "a sign in it cannot be in a name on Windows";
+    if (n && (s[n - 1] == '.' || s[n - 1] == ' ')) return "Windows cannot open a name that ends with a dot or a blank";
+    return pc_device(s, n) ? "this is the name of a device of Windows" : NULL;
+}
 /* one part of a path from outside -> as the system has it, behind o; the bytes written, or 0 with why */
 static size_t pc_part(const char *s, size_t n, char *o, const char **why) {
     *why = "no name of a file"; if (!n || (n == 1 && *s == '.') || (n == 2 && s[0] == '.' && s[1] == '.')) return 0;
     for (size_t k = 0; k < n; k++) if (!s[k] || s[k] == '/') return 0;
 #ifdef _WIN32
     if (n > 765 || !vk()->utf8((const uint8_t *)s, n)) return 0;
-    for (size_t k = 0; k < n; k++) if ((uint8_t)s[k] < 32 || strchr("\\:*?\"<>|", s[k])) { *why = "a sign in it cannot be in a name on Windows"; return 0; }
-    if (s[n - 1] == '.' || s[n - 1] == ' ') { *why = "Windows cannot open a name that ends with a dot or a blank"; return 0; }
-    if (pc_device(s, n)) { *why = "this is the name of a device of Windows"; return 0; }
+    { const char *no = pc_not_win(s, n); if (no) { *why = no; return 0; } }
     memcpy(o, s, n); return n;
 #else
     if (n >= 3 && !memcmp(s, "\xEF\xBF\xBD", 3)) {
@@ -356,6 +358,8 @@ static int pc_ours(const char *path) {
     return yes;
 }
 
+#include "copy.c"
+
 /* ================================================================ 5. for programs, with whole names */
 
 /* whole: the folder itself is meant, and a link to it is followed; else the thing of that name */
@@ -382,14 +386,53 @@ typedef struct { char *name; uint64_t files, bytes; } PcTop;
 typedef struct { PcTop *t; size_t n, cap; } PcTops;
 static void pc_top_add(void *who, const char *name, uint64_t files, uint64_t bytes) { PcTops *l = (PcTops *)who; if (l->n == l->cap) l->t = (PcTop *)edit_xrealloc(l->t, (l->cap = l->cap ? 2 * l->cap : 64) * sizeof *l->t); l->t[l->n++] = (PcTop){pc_name_out(name), files, bytes}; }
 static int pc_top_cmp(const void *a, const void *b) { const PcTop *x = (const PcTop *)a, *y = (const PcTop *)b; return x->bytes != y->bytes ? x->bytes > y->bytes ? -1 : 1 : strcmp(x->name, y->name); }
+/* plan and copy: {"names":[whole names, or paths in `from`],"to":folder or a .vcol file,"inside":"/a","from":a .vcol file,"there","each","compare"} */
+static int pc_side(const char *file, int write, CpySide *s, char *err, size_t errlen) {
+    memset(s, 0, sizeof *s); s->file = file;
+    if (vac_is(file)) { VacOpen o; memset(&o, 0, sizeof o); o.flags = write ? VAC_WRITE : 0; s->kind = CPY_ARC; return vac_open(file, &o, &s->a, err, errlen); }
+    VfsOpt o; memset(&o, 0, sizeof o); o.read_only = !write; s->kind = CPY_FS; return vfs_open(file, &o, &s->v, err, errlen);
+}
+static void pc_side_end(CpySide *s, int *rc, char *err, size_t errlen) {
+    char e[400] = ""; const int no = s->a ? vac_close(s->a, e, sizeof e) : s->v ? vfs_close(s->v, e, sizeof e) : VU_OK; if (no && !*rc) *rc = vu_fail(err, errlen, no, "%s", e); free(s->base); s->a = NULL; s->v = NULL; s->base = NULL;
+}
+static char *pc_inside(int kind, const char *in) {                    /* "/a/b/" -> as it is said there */
+    while (*in == '/') in++;
+    size_t n = strlen(in); while (n && in[n - 1] == '/') n--; char *t = vu_dup(in, n), *o = kind == CPY_FS ? vu_join("/", t) : vu_dup(t, n); free(t); return o;
+}
+static int cpy_there(const char *s) { return !s || !strcmp(s, "leave") ? CPY_LEAVE : !strcmp(s, "both") ? CPY_BOTH : !strcmp(s, "replace") ? CPY_REPLACE : !strcmp(s, "newer") ? CPY_NEWER : -1; }
+static void pc_tells(void *ctx, uint64_t done, uint64_t total) { v9_part_to((V9Part *)ctx, total ? (uint64_t)((double)done / (double)total * 1000) : 0); }
+static int pc_moves(LpOpt *p, int plan, WJBuf *out, char *err, size_t errlen) {
+    const char *from = lp_text(p, "from"), *to = lp_text(p, "to"), *inside = lp_text(p, "inside"), *there = lp_text(p, "there"); const int64_t l = ov_get(&p->d, p->x, "names"), each = ov_get(&p->d, p->x, "each"), cmp = ov_get(&p->d, p->x, "compare"); int rc = p->rc;
+    CpySide a, b; memset(&a, 0, sizeof a); memset(&b, 0, sizeof b); CpyWant w; memset(&w, 0, sizeof w); w.d = &p->d; w.each = each; w.there = cpy_there(there); w.plan = plan; w.compare = !(cmp >= 0 && p->d.node[cmp].t == WJ_FALSE); w.stop = v9_work ? v9_work->stop : NULL;
+    if (rc) return rc;
+    if (!to || !*to || l < 0 || p->d.node[l].t != WJ_ARR || !p->d.node[l].n) return vu_fail(err, errlen, VU_E_ARG, "names and to are needed: what is copied, and where to");
+    if (w.there < 0) return vu_fail(err, errlen, VU_E_ARG, "there: leave, both, replace or newer");
+    V9Stat st; const int file = !v9_stat(to, &st) && V9_ISREG(st.st_mode); char *ra = NULL, *rb = NULL, **name = (char **)edit_xcalloc((p->d.node[l].n + 1ull) * sizeof *name); uint64_t n = 0, at = (uint64_t)l + 1;
+    if (from && file) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "one of the two sides has to be a folder of a drive"); else if (inside && !file) rc = vu_fail(err, errlen, VU_E_ARG, "%s: no archive and no file system, so there is no place inside of it", to);
+    for (uint64_t k = 0; k < p->d.node[l].n && !rc; k++, at = wj_next(&p->d, at)) {      /* whole names may lie in different folders: each is taken from its own, and that has to be the same */
+        char *s = vj_dup(&p->d, (int64_t)at), *r = NULL, *rel = NULL; if (!s) { rc = vu_fail(err, errlen, VU_E_ARG, "names: a list of texts"); break; }
+        if (from) { name[n++] = s; continue; }
+        if (!(rc = pc_split(s, 0, &r, &rel, err, errlen)) && !*rel) { char *up = strrchr(r, '/'); if (!up || !up[1]) rc = vu_fail(err, errlen, VU_E_ARG, "%s: a whole drive is not copied: name what is in it", s); else { free(rel); rel = pc_name_out(up + 1); *up = 0; } }
+        if (!rc && ra && strcmp(ra, r)) rc = vu_fail(err, errlen, VU_E_ARG, "%s: what is copied at once lies in one folder", s);
+        free(s); if (rc) { free(r); free(rel); break; }
+        if (ra) free(r); else ra = r;
+        name[n++] = rel;
+    }
+    if (!rc) { if (from) { if (!(rc = pc_side(from, 0, &a, err, errlen))) a.base = vu_dup("", 0); } else { a.kind = CPY_DRIVE; a.root = ra; a.base = vu_dup("", 0); } }
+    if (!rc) { if (file) { if (!(rc = pc_side(to, !plan, &b, err, errlen))) b.base = pc_inside(b.kind, inside ? inside : ""); } else if (!(rb = pcs_real(to))) rc = pc_no(errno, to, err, errlen); else { b.kind = CPY_DRIVE; b.root = rb; b.base = vu_dup("", 0); } }
+    V9Part part; v9_part_begin(&part, "copying", 1000); w.tell = pc_tells; w.ctx = &part; if (!rc) rc = cpy_go(&w, &a, &b, name, n, out, err, errlen); v9_part_end(&part);
+    pc_side_end(&a, &rc, err, errlen); pc_side_end(&b, &rc, err, errlen); for (uint64_t k = 0; k < n; k++) free(name[k]);
+    free(name); free(ra); free(rb); return rc;
+}
 int vcol_pc(const char *json, uint64_t n, WJBuf *out, char *err, size_t errlen) {
     if (!json || !out) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
-    LpOpt p; int rc = lp_open(&p, json, n, " do path hidden most next deep again ", err, errlen); if (rc) return rc;
+    LpOpt p; int rc = lp_open(&p, json, n, " do path hidden most next deep again names from to inside there each compare ", err, errlen); if (rc) return rc;
     const char *what = lp_text(&p, "do"), *path = lp_text(&p, "path"), *next = lp_text(&p, "next"); const int64_t h = ov_get(&p.d, p.x, "hidden"), d = ov_get(&p.d, p.x, "deep"), a = ov_get(&p.d, p.x, "again"); char *root = NULL, *rel = NULL; out->n = 0;
 #define PC_YES(v) ((v) >= 0 && p.d.node[v].t == WJ_TRUE)
-    if (p.rc) rc = p.rc; else if (!what) rc = vu_fail(err, errlen, VU_E_ARG, "do: drives, list, info or size");
+    if (p.rc) rc = p.rc; else if (!what) rc = vu_fail(err, errlen, VU_E_ARG, "do: drives, list, info, size, plan or copy");
+    else if (!strcmp(what, "plan") || !strcmp(what, "copy")) rc = pc_moves(&p, *what == 'p', out, err, errlen);
     else if (!strcmp(what, "drives")) pc_places(out, PC_YES(a), PC_SILENT_MS + 200, 1);
-    else if (strcmp(what, "list") && strcmp(what, "info") && strcmp(what, "size")) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: drives, list, info or size", what);
+    else if (strcmp(what, "list") && strcmp(what, "info") && strcmp(what, "size")) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: drives, list, info, size, plan or copy", what);
     else if (!path || !*path) rc = vu_fail(err, errlen, VU_E_ARG, "which path?");
     else if (!(rc = pc_split(path, *what != 'i', &root, &rel, err, errlen))) {
         if (*what == 'l') { PcWant w; memset(&w, 0, sizeof w); const int64_t m = vj_int(&p.d, p.x, "most", 1000); w.most = m > 0 ? (uint64_t)m : 1000; w.hidden = PC_YES(h); w.next = next; if (!(rc = pc_list(root, rel, &w, out, err, errlen))) vu_s(out, "}"); }

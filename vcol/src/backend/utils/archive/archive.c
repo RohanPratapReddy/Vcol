@@ -1394,7 +1394,7 @@ static int vap_stat(int fd, V9Stat *st, int64_t *ns) {
 #if defined(__APPLE__)
     *ns = (int64_t)st->st_mtimespec.tv_sec * 1000000000 + st->st_mtimespec.tv_nsec;
 #elif defined(_WIN32)
-    *ns = (int64_t)st->st_mtime * 1000000000;
+    *ns = st->st_mtime_ns;
 #else
     *ns = (int64_t)st->st_mtim.tv_sec * 1000000000 + st->st_mtim.tv_nsec;
 #endif
@@ -2288,7 +2288,7 @@ static int64_t vak_mtime(const V9Stat *st) {
 #if defined(__APPLE__)
     return (int64_t)st->st_mtimespec.tv_sec * 1000000000 + st->st_mtimespec.tv_nsec;
 #elif defined(_WIN32)
-    return (int64_t)st->st_mtime * 1000000000;
+    return st->st_mtime_ns;
 #else
     return (int64_t)st->st_mtim.tv_sec * 1000000000 + st->st_mtim.tv_nsec;
 #endif
@@ -2342,6 +2342,10 @@ static int vak_walk(VaoEnts *l, const char *disk, const char *path, uint64_t fla
         char t[4097];
         const ssize_t n = readlink(disk, t, sizeof t - 1);
         if (n > 0 && n < (ssize_t)sizeof t - 1) { t[n] = 0; e.target = vac_dup(t); }
+#else
+        { wchar_t *w = sys_wide(disk); char *t = w ? sys_link_of(w) : NULL; WIN32_FILE_ATTRIBUTE_DATA a;
+          if (w && GetFileAttributesExW(w, GetFileExInfoStandard, &a)) e.mtime = ((int64_t)((uint64_t)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime) - 116444736000000000ll) * 100;      /* its own time: above it was that of what it leads to */
+          free(w); for (char *s = t; s && *s; s++) if (*s == '\\') *s = '/'; if (t && *t) e.target = vac_dup(t); free(t); }
 #endif
         if (!e.target) { vac_note(r, path, VU_E_UNSUPPORTED, "the target of the link cannot be read"); free(e.disk); free(e.path); return VU_OK; }
     } else if (V9_ISDIR(st.st_mode)) e.kind = VAC_FOLDER;

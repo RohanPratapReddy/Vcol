@@ -561,6 +561,7 @@ static int vv_commit(Vv *a) {
     uint64_t x = VVR_NONE;
     int rc = vvr_commit(a->v, &o, &x, a->err, sizeof a->err);
     if (rc < 0) return VV_BAD(a, rc);
+    vvr_remember(a->pos[0]);
     if (rc == 1) { if (a->opt[VO_JSON]) vv_p(a, "{\"version\":null}\n"); else vv_note(a, "nothing to commit"); return 1; }
     WJBuf b = {NULL, 0, 0};
     if ((rc = vvr_show(a->v, x, &b, a->err, sizeof a->err))) { free(b.p); return VV_BAD(a, rc); }

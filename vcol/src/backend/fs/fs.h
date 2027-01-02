@@ -127,6 +127,7 @@ typedef struct {
     int kind;                                                         /* VFS_FOLDER: one that is there is fine; VFS_FILE: as vfs_put; VFS_LINK: p is its target; 0: only the letters of an entry */
     const char *path; const uint8_t *p; uint64_t n;
     int letters;                                                      /* the nine letters rwx of Linux for a new entry, 0 to 0777; -1: the usual ones. An entry with masks keeps those */
+    int64_t mtime;                                                    /* ns since 1970, 0: now. A folder that is there gets it too */
 } VfsItem;
 int vfs_many(Vfs *v, const VfsItem *item, uint32_t n, uint32_t *done, char *err, size_t errlen);
 int vfs_write(Vfs *v, const char *path, uint64_t at, const uint8_t *p, uint64_t n, char *err, size_t errlen);      /* the file must be there. Behind its end: zeros in between */

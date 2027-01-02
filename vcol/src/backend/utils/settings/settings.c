@@ -221,7 +221,7 @@ int vcol_settings_fresh(void) {
     vst_two(&dir, &own); char *f = vu_path(dir, "settings.json"); if (v9_stat(f, &st)) memset(&st, 0, sizeof st);
     free(f); free(dir); free(own);
 #if defined(_WIN32)
-    const long ns = 0, before = 0;
+    const int64_t ns = st.st_mtime_ns, before = was.st_mtime_ns;
 #elif defined(__APPLE__)
     const long ns = st.st_mtimespec.tv_nsec, before = was.st_mtimespec.tv_nsec;
 #else

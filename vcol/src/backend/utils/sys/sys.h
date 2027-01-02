@@ -30,6 +30,9 @@ int sys_mkdir(const char *path, int mode);                            /* mode: n
 /* 1: nobody on this computer has the file open or mapped, this program neither; it has one name. 0: somebody has. -1: the system does not say it for certain (Linux: only the owner of the
  * file is told; macOS: the owner, for a file that nobody else may open), or it has several names. Who opens it in the next instant is not seen */
 int sys_alone(const char *path);
+#ifdef _WIN32
+char *sys_link_of(const wchar_t *path);                                /* where it leads; free(), or NULL */
+#endif
 int sys_is_link(const char *path);                                    /* 1: a link, or a junction on Windows; 0 */
 /* the names in a folder, sorted, without . and ..; free every one and the list. -> number, or -1 */
 int64_t sys_names(const char *dir, char ***out);

@@ -72,6 +72,15 @@ kinds = {
     "Brief an Jörg 😀.odt": [docx("Grüße"), docx("Gruß")],
     "a.b.c": [b"\0" * 100000, b"\0" * 100001],
 }
+# the same size, and a time in the same second, or the very same time: the content decides
+for step in (1000000, 900000000, 0):
+    f = os.path.join(TOP, "Same %d.txt" % step)
+    put(f, b"Monday"); os.utime(f, ns=(10 ** 18 + 100000000, 10 ** 18 + 100000000))
+    good(f, "init"); check(ver(f, "status")[0] == 0, ("same size", step, "unchanged"))
+    put(f, b"Friday"); os.utime(f, ns=(10 ** 18 + 100000000 + step, 10 ** 18 + 100000000 + step))
+    check(ver(f, "status")[0] == 1, ("same size", step, "changed"))
+known = os.path.join(TOP, "state", "versions.list")
+check(os.path.exists(known) and sum(l.rstrip("\n").endswith("Same 0.txt") for l in open(known, encoding="utf-8")) == 1, "the list of files with versions")
 for name, states in kinds.items():
     f = os.path.join(here, name)
     put(f, states[0])

@@ -1,4 +1,6 @@
 /* pc_linux.c: part of pc_posix.c. Linux: openat2, statx, /proc/self/mountinfo, the folders of user-dirs.dirs */
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 static int pcx_below(int top, const char *rel) {
@@ -20,6 +22,19 @@ static void pcx_entry(int fd, const char *name, const struct stat *st, PcEntry *
 }
 static ssize_t pcx_attrs(int fd, char *b, size_t n) { return flistxattr(fd, b, n); }
 static ssize_t pcx_attr(int fd, const char *name) { return fgetxattr(fd, name, NULL, 0); }
+
+static ssize_t pcx_attr_read(int fd, const char *name, void *p, size_t n) { return fgetxattr(fd, name, p, n); }
+static int pcx_attr_write(int fd, const char *name, const void *p, size_t n) { return fsetxattr(fd, name, p, n, 0); }
+static int pcx_rename(int fd, const char *from, const char *to) {
+#ifdef SYS_renameat2
+    return (int)syscall(SYS_renameat2, fd, from, fd, to, 1);          /* RENAME_NOREPLACE */
+#else
+    (void)fd; (void)from; (void)to; errno = ENOSYS; return -1;
+#endif
+}
+static int pcs_clone(int from, int to) { return ioctl(to, FICLONE, from); }      /* Btrfs, XFS, bcachefs. Others say no */
+static void pcx_hurry(int fd) { (void)sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE); }
+static void pcx_forget(int fd) { (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); }
 
 static void pcx_plain(char *s) {                                      /* \040 in mountinfo is a blank */
     char *o = s; for (; *s; s++) if (*s == '\\' && s[1] >= '0' && s[1] <= '3' && s[2] && s[3]) { *o++ = (char)((s[1] - '0') * 64 + (s[2] - '0') * 8 + s[3] - '0'); s += 3; } else *o++ = *s;

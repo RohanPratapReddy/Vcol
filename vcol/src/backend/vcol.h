@@ -376,12 +376,12 @@ static inline int pthread_rwlock_unlock(pthread_rwlock_t *l) {
 /* ------------------------------------------------------------------ files */
 /* The C library says st_ino 0 for every file, and for st_dev the drive or, for an open file, the number of its handle. Who asks whether two names are one file needs what
  * the file system says: the volume and the index of the file */
-typedef struct { uint64_t st_ino, st_dev; int64_t st_size, st_mtime; unsigned st_mode; } V9Stat;
+typedef struct { uint64_t st_ino, st_dev; int64_t st_size, st_mtime, st_mtime_ns; unsigned st_mode; } V9Stat;      /* st_mtime: whole seconds; st_mtime_ns: all that the drive knows, since 1970 */
 static inline void v9_stat_from(HANDLE h, const struct _stat64 *s, V9Stat *st) {
     BY_HANDLE_FILE_INFORMATION i;
     memset(st, 0, sizeof *st);
-    st->st_size = s->st_size; st->st_mtime = s->st_mtime; st->st_mode = s->st_mode;
-    if (h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &i)) { st->st_ino = (uint64_t)i.nFileIndexHigh << 32 | i.nFileIndexLow; st->st_dev = i.dwVolumeSerialNumber; }
+    st->st_size = s->st_size; st->st_mtime = s->st_mtime; st->st_mtime_ns = (int64_t)s->st_mtime * 1000000000; st->st_mode = s->st_mode;
+    if (h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &i)) { st->st_ino = (uint64_t)i.nFileIndexHigh << 32 | i.nFileIndexLow; st->st_dev = i.dwVolumeSerialNumber; const int64_t t = (int64_t)((uint64_t)i.ftLastWriteTime.dwHighDateTime << 32 | i.ftLastWriteTime.dwLowDateTime); if (t) st->st_mtime_ns = (t - 116444736000000000ll) * 100; }
 }
 static inline int v9_fstat(int fd, V9Stat *st) {
     struct _stat64 s;

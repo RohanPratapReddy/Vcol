@@ -182,7 +182,7 @@ static const char *lgx_npm(Lgx *l, const char *which) {               /* npm is 
 
 static int64_t lgx_time(const V9Stat *s) {                          /* the time of the last change of anything, which no program can set as it likes */
 #ifdef _WIN32
-    return (int64_t)s->st_mtime * 1000000000;
+    return s->st_mtime_ns;
 #elif defined(__APPLE__)
     return (int64_t)s->st_ctimespec.tv_sec * 1000000000 + s->st_ctimespec.tv_nsec;
 #else

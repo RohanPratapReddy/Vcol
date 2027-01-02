@@ -58,7 +58,7 @@ static char *vu_dir_of(const char *path) {
 static int64_t vu_now_ms(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 static int64_t vu_mtime_ns(const V9Stat *s) {
 #if defined(_WIN32)
-    return (int64_t)s->st_mtime * 1000000000;
+    return s->st_mtime_ns;
 #elif defined(__APPLE__)
     return (int64_t)s->st_mtimespec.tv_sec * 1000000000 + s->st_mtimespec.tv_nsec;
 #else

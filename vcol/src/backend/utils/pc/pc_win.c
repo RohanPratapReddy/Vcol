@@ -70,17 +70,68 @@ static int pcs_read(const PcDir *d, int hidden, const volatile int *stop, PcName
     FindClose(h); errno = e; return e ? -1 : 0;
 }
 static char *pcs_link(const PcDir *d, const char *name) {             /* free(), or NULL */
-    wchar_t *w = pcw_at(d, name); HANDLE h = w ? pcw_look(w) : INVALID_HANDLE_VALUE; free(w); if (h == INVALID_HANDLE_VALUE) return NULL;
-    uint8_t *b = (uint8_t *)edit_xcalloc(16384 + 2); DWORD n = 0, tag; char *o = NULL; uint16_t v[4];
-    if (DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, b, 16384, &n, NULL) && n >= 16) {      /* tag 4, length 2, 2, then where the two names are */
-        memcpy(&tag, b, 4); memcpy(v, b + 8, 8); const size_t at = tag == IO_REPARSE_TAG_SYMLINK ? 20 : 16;
-        if (tag == 0xA000001Du && n > 12) o = vu_dup(b + 12, n - 12);      /* of WSL: UTF-8 */
-        else if (tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT) {
-            const size_t k = v[3] ? 2 : 0, from = at + v[k], m = v[k + 1];      /* the name for people, else the other one */
-            if (from + m <= n) { wchar_t *t = (wchar_t *)edit_xcalloc(m + 2); memcpy(t, b + from, m); o = sys_narrow(wcsncmp(t, L"\\??\\", 4) ? t : t + 4); free(t); }
-        }
-    }
-    CloseHandle(h); free(b); return o;
+    wchar_t *w = pcw_at(d, name); char *o = w ? sys_link_of(w) : NULL; free(w); return o;
+}
+/* ---- for copy.c. A file is an open number on every system, and lies in an open folder */
+#define PCW_ALL (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+static int pcs_still(int fd, uint64_t *size, int64_t *ns) {
+    BY_HANDLE_FILE_INFORMATION i; if (!GetFileInformationByHandle((HANDLE)_get_osfhandle(fd), &i)) return pcw_no();
+    *size = (uint64_t)i.nFileSizeHigh << 32 | i.nFileSizeLow; *ns = ((int64_t)((uint64_t)i.ftLastWriteTime.dwHighDateTime << 32 | i.ftLastWriteTime.dwLowDateTime) - 116444736000000000ll) * 100; return 0;
+}
+/* for reading: this very file. It is opened the usual way, since packed files and those in a cloud come right only so; that no link took its place meanwhile is seen by its number */
+static int pcs_take(const PcDir *d, const char *name, const PcEntry *was, int64_t *ns) {
+    PcEntry x; wchar_t *w = pcw_at(d, name); if (!w) return -1;
+    if (pcw_entry(w, &x)) { const int k = errno; free(w); errno = k; return -1; }
+    if (x.kind != PC_FILE) { free(w); errno = x.kind == PC_LINK ? ELOOP : EINVAL; return -1; }
+    HANDLE h = CreateFileW(w, GENERIC_READ, PCW_ALL, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL); BY_HANDLE_FILE_INFORMATION i; free(w); if (h == INVALID_HANDLE_VALUE) return pcw_no();
+    if (!GetFileInformationByHandle(h, &i)) { (void)pcw_no(); const int k = errno; CloseHandle(h); errno = k; return -1; }
+    const uint64_t ino = (uint64_t)i.nFileIndexHigh << 32 | i.nFileIndexLow; if ((x.ino && ino != x.ino) || (was->ino && ino != was->ino)) { CloseHandle(h); errno = EBUSY; return -1; }
+    const int fd = _open_osfhandle((intptr_t)h, _O_RDONLY | _O_BINARY); uint64_t size; if (fd < 0) { CloseHandle(h); errno = EMFILE; return -1; }
+    (void)pcs_still(fd, &size, ns); return fd;
+}
+static int pcs_new(const PcDir *d, const char *name) {
+    wchar_t *w = pcw_at(d, name); if (!w) return -1;
+    HANDLE h = CreateFileW(w, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL); free(w); if (h == INVALID_HANDLE_VALUE) return pcw_no();
+    const int fd = _open_osfhandle((intptr_t)h, _O_RDWR | _O_BINARY); if (fd < 0) { CloseHandle(h); errno = EMFILE; } return fd;
+}
+static int pcs_gone(const PcDir *d, const char *name) { wchar_t *w = pcw_at(d, name); if (!w) return -1; (void)SetFileAttributesW(w, FILE_ATTRIBUTE_NORMAL); const int ok = DeleteFileW(w) != 0; if (!ok) (void)pcw_no(); free(w); return ok ? 0 : -1; }
+static int pcs_folder(const PcDir *d, const char *name) { wchar_t *w = pcw_at(d, name); if (!w) return -1; const int ok = CreateDirectoryW(w, NULL) != 0; if (!ok) (void)pcw_no(); free(w); return ok ? 0 : -1; }
+static int pcs_link_new(const PcDir *d, const char *name, const char *target, int folder) {      /* only with the developer mode or as an administrator */
+    wchar_t *w = pcw_at(d, name), *t = NULL; const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, target, -1, NULL, 0); int ok = 0; if (!w) return -1;
+    if (n > 0) { t = (wchar_t *)edit_xmalloc((size_t)n * sizeof *t); MultiByteToWideChar(CP_UTF8, 0, target, -1, t, n); for (wchar_t *p = t; *p; p++) if (*p == L'/') *p = L'\\'; ok = CreateSymbolicLinkW(w, t, (folder ? 1u : 0u) | 2u) != 0; }
+    if (!ok) (void)pcw_no();
+    free(w); free(t); return ok ? 0 : -1;
+}
+static int pcs_twin(const PcDir *d, const char *name, const PcDir *to, const char *as) { wchar_t *a = pcw_at(d, name), *b = pcw_at(to, as); const int ok = a && b && CreateHardLinkW(b, a, NULL); if (a && b && !ok) (void)pcw_no(); free(a); free(b); return ok ? 0 : -1; }
+static int pcs_name(const PcDir *d, const char *from, const char *to, int over) {
+    wchar_t *a = pcw_at(d, from), *b = pcw_at(d, to); const int ok = a && b && MoveFileExW(a, b, MOVEFILE_WRITE_THROUGH | (over ? MOVEFILE_REPLACE_EXISTING : 0)); if (a && b && !ok) (void)pcw_no(); free(a); free(b); return ok ? 0 : -1;
+}
+static int pcs_letters(const PcEntry *e) { return e->mode & FILE_ATTRIBUTE_READONLY && e->kind == PC_FILE ? 0444 : -1; }
+static void pcw_seal(HANDLE h, int64_t ns, int locked) {
+    FILE_BASIC_INFO b; memset(&b, 0, sizeof b); b.LastWriteTime.QuadPart = ns / 100 + 116444736000000000ll; if (b.LastWriteTime.QuadPart <= 0) b.LastWriteTime.QuadPart = 0;
+    if (locked) b.FileAttributes = FILE_ATTRIBUTE_READONLY;
+    (void)SetFileInformationByHandle(h, FileBasicInfo, &b, sizeof b);
+}
+static void pcs_seal(int fd, int64_t ns, int letters, int folder) { pcw_seal((HANDLE)_get_osfhandle(fd), ns, !folder && letters >= 0 && !(letters & 0222)); }
+static void pcs_folder_seal(const PcDir *d, const char *name, int64_t ns, int letters) {
+    (void)letters; wchar_t *w = pcw_at(d, name); HANDLE h = w ? CreateFileW(w, FILE_WRITE_ATTRIBUTES, PCW_ALL, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL) : INVALID_HANDLE_VALUE; free(w);
+    if (h != INVALID_HANDLE_VALUE) { pcw_seal(h, ns, 0); CloseHandle(h); }
+}
+static void pcs_settle(const PcDir *d) { (void)d; }                   /* MOVEFILE_WRITE_THROUGH did it */
+static void pcs_hurry(int fd) { (void)fd; }
+static void pcs_unread(int fd) { (void)fd; }
+static int pcs_clone(int from, int to) { (void)from; (void)to; errno = ENOSYS; return -1; }
+static wchar_t *pcw_mark(const PcDir *d, const char *name) { wchar_t *w = pcw_at(d, name), *q; if (!w) return NULL; q = (wchar_t *)edit_xmalloc((wcslen(w) + 20) * sizeof *q); wcscpy(q, w); wcscat(q, L":Zone.Identifier"); free(w); return q; }
+/* of the second streams only the mark that a file came from the internet goes along; in Vcol it is user.Zone.Identifier */
+static void pcs_attrs(const PcDir *d, const char *name, int fd, void (*each)(void *who, const char *name, const uint8_t *p, size_t n), void *who) {
+    (void)fd; wchar_t *q = pcw_mark(d, name); uint8_t b[4096]; DWORD n = 0; HANDLE h = q ? CreateFileW(q, GENERIC_READ, PCW_ALL, NULL, OPEN_EXISTING, 0, NULL) : INVALID_HANDLE_VALUE; free(q); if (h == INVALID_HANDLE_VALUE) return;
+    if (ReadFile(h, b, sizeof b, &n, NULL) && n) each(who, "user.Zone.Identifier", b, n);
+    CloseHandle(h);
+}
+static int pcs_attr_put(const PcDir *d, const char *name, int fd, const char *as, const uint8_t *p, size_t n) {
+    (void)fd; if (strcmp(as, "user.Zone.Identifier")) { errno = ENOTSUP; return -1; }
+    wchar_t *q = pcw_mark(d, name); DWORD z = 0; HANDLE h = q ? CreateFileW(q, GENERIC_WRITE, PCW_ALL, NULL, CREATE_ALWAYS, 0, NULL) : INVALID_HANDLE_VALUE; free(q); if (h == INVALID_HANDLE_VALUE) return pcw_no();
+    const int ok = WriteFile(h, p, (DWORD)n, &z, NULL) && z == n; if (!ok) (void)pcw_no(); CloseHandle(h); return ok ? 0 : -1;
 }
 static char *pcs_real(const char *path) {                             /* with "/", drives as "C:". free(), or NULL */
     wchar_t *w = pcw_path(path), *o = NULL; HANDLE h = w ? CreateFileW(w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL, NULL) : INVALID_HANDLE_VALUE; free(w);

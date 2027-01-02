@@ -890,9 +890,9 @@ def drives(d):                           # in a browser: the folders of the serv
     assert [x["name"] for x in l][:2] == ["in", "a.txt"] and not {".hidden", "out"} & {x["name"] for x in l}, l
     assert Use(p, "pc", "a.txt")("info")["size"] == 5 and Use(p, "pc", "in")("size")["bytes"] == 3
     for f in 901, 910, 950, 999:
-        for of, ask in ("pc", {"do": "list"}), ("pc", {"do": "info"}), ("pc", {"do": "size"}), ("file", {"do": "facts"}), ("file", {"do": "below"}):
+        for of, ask in ("pc", {"do": "list"}), ("pc", {"do": "info"}), ("pc", {"do": "size"}), ("pc", {"do": "plan", "names": ["passwd"]}), ("pc", {"do": "copy", "names": ["passwd"]}), ("file", {"do": "facts"}), ("file", {"do": "below"}):
             try:
-                r = Use(p, of, "etc" if of == "file" else "", folder=f)(ask["do"])
+                r = Use(p, of, "etc" if of == "file" else "", folder=f)(**ask)
             except Exception as e:
                 assert "123" not in str(e)
             else:
@@ -1467,6 +1467,21 @@ def anyfile(d):                          # versions of files that are no Vcol fi
         v("commit", note="second")
         b = v("brief")
         assert b["versions"] == 2 and b["changes"] == 0 and b["note"] == "second" and b["bytes"] > len(c[1]), b
+        assert b["bytes"] == os.path.getsize(os.path.join(at(name) + ".kept", "store.vcol")), b
+        k = [x for x in Use(p, "versions", "")("known")["files"] if x["path"] == name]
+        assert k == [{"folder": 0, "path": name}], k
+        os.rename(at(name), at("aside"))
+        k = [x for x in Use(p, "versions", "")("known")["files"] if x["path"] == name]
+        assert k == [{"folder": 0, "path": name, "gone": True}], k
+        os.rename(at("aside"), at(name))
+        os.rename(at(name) + ".kept", at("aside"))
+        t = time.monotonic()
+        for _ in 1, 2:                    # without its versions it leaves the list, and comes back with them
+            assert not [x for x in Use(p, "versions", "")("known")["files"] if x["path"] == name]
+        assert time.monotonic() - t < 3
+        os.rename(at("aside"), at(name) + ".kept")
+        v("brief")
+        assert [x for x in Use(p, "versions", "")("known")["files"] if x["path"] == name]
         l = v("list")
         rows = l if isinstance(l, list) else l["versions"]
         assert [(x["version"], x["size"], x["sha256"]) for x in rows] == [(k + 1, len(c[k]), hashlib.sha256(c[k]).hexdigest()) for k in (1, 0)], l

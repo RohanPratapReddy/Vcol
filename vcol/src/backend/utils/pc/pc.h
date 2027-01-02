@@ -30,7 +30,9 @@ typedef struct {
     const volatile int *stop;
 } PcWant;
 /* the same for programs: {"do":"drives"|"list"|"info"|"size","path":"/home/anna", ..} with whole names, relative ones too. list: hidden, most, next (folders first, then by name); size: "deep": also each folder directly
- * in it, "in":[{"name","files","bytes"}], the largest first. Answers as for the pages (.dmp/design/this-computer.md, 10.2); drives also say "path". It looks and changes nothing. out: free(out->p). 0 or VU_E_ */
+ * in it, "in":[{"name","files","bytes"}], the largest first. Answers as for the pages (.dmp/design/this-computer.md, 10.2); drives also say "path". These look and change nothing.
+ * plan and copy (copy.c): {"do":"plan"|"copy","names":[whole names out of one folder],"to":a folder, or an archive or a file system of Vcol,"inside":"/papers","from":such a file: names are paths in it then,
+ * "there":"leave"|"both"|"replace"|"newer","each":{"name":"replace"},"compare":true}. plan writes nothing. out: free(out->p). 0 or VU_E_ */
 int vcol_pc(const char *json, uint64_t n, WJBuf *out, char *err, size_t errlen);
 typedef void (*PcTell)(void *ctx, uint64_t done, uint64_t total);
 #endif

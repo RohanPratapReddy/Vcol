@@ -274,7 +274,7 @@ static int vp_do(LpOpt *o, WJBuf *out, char *err, size_t errlen) {
             i.branch = lp_text(o, "branch"); i.author = lp_text(o, "author"); i.note = lp_text(o, "note");
             i.most_diffs = (uint32_t)lp_in(o, o->x, "most_diffs", 0, 1, 1000000); i.most_percent = (uint32_t)lp_in(o, o->x, "most_percent", 0, 1, 1000); i.ecc = (uint32_t)lp_in(o, o->x, "ecc", UINT32_MAX, 0, 80);
             if (!(rc = o->rc) && !(rc = vvr_init(path, &i, &v, err, errlen))) { vu_s(b, "{"); vp_num(b, "version", 1); vu_s(b, "}"); }
-        } else if (!(rc = vvr_open(path, &v, err, errlen))) rc = vp_with(o, op, v, b, err, errlen);
+        } else if (!(rc = vvr_open(path, &v, err, errlen))) { rc = vp_with(o, op, v, b, err, errlen); if (!rc && op->what == VP_COMMIT) vvr_remember(path); }
         if (v) vvr_close(v);
     }
     if (rc) b->n = was;                                              /* no half of a result */

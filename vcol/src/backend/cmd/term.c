@@ -172,7 +172,7 @@ static void c_plan(const CArgs *a) {
     static const struct { const char *name, *plan; } p[] = {{"import", "reading 40 packing 60"}, {"append", "reading 40 packing 60"}, {"paste", "reading 40 packing 60"}, {"pack", "reading 40 packing 60"}, {"merge", "reading 60 packing 40"},
         {"export", "working 100"}, {"verify", "checking 100"}, {"sum", "checking 100"}, {"backup", "copying 100"}, {"cp", "reading 40 packing 60 copying 100"}, {"fold", "packing 100"}, {"vacuum", "packing 60 copying 40"},
         {"set", "searching 40 packing 60"}, {"rm", "searching 40 packing 60"}, {"restore", "comparing 40 packing 60"}, {"cat", "searching 30 reading 70"}, {"head", "searching 30 reading 70"}, {"tail", "searching 30 reading 70"},
-        {"find", "searching 30 reading 70"}, {"grep", "searching 100"}, {"archive", "packing 100 working 100"}, {"partitions", "searching 40 reading 60 packing 100"}, {"dataset", "searching 40 reading 60 packing 100"}, {"fs", "copying 100"},
+        {"find", "searching 30 reading 70"}, {"grep", "searching 100"}, {"archive", "packing 100 working 100"}, {"partitions", "searching 40 reading 60 packing 100"}, {"dataset", "searching 40 reading 60 packing 100"}, {"fs", "copying 100"}, {"pc", "copying 100"},
         {"net", "copying 100 running 100"}, {"ver", "comparing 50 writing 50 copying 10"}, {"sql", "running 100"}, {"query", "running 100"}, {"doc", "running 100"}};
     for (size_t k = 0; k < sizeof p / sizeof *p; k++) if (!strcmp(p[k].name, a->cmd->name)) c_all.plan = p[k].plan;
     static const char *const joins[] = {"merge", "rebase", "pick", "revert", "finish"};

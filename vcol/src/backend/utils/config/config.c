@@ -647,7 +647,7 @@ static void vcf_st(const uint8_t id[16], const VcfEnt *e, const V9Stat *c, uint6
     uint64_t h = vcf_g(id) ^ vcf_g(id + 8) * 0x9E3779B97F4A7C15ull ^ (uint64_t)e->no * 0xD6E8FEB86659FD93ull; h ^= h >> 32; h *= 0xD6E8FEB86659FD93ull; h ^= h >> 29;
     *st = *c; st->st_ino = h | 1;
 #ifdef _WIN32
-    st->st_size = (int64_t)len; st->st_mtime = (int64_t)(e->ms / 1000);
+    st->st_size = (int64_t)len; st->st_mtime = (int64_t)(e->ms / 1000); st->st_mtime_ns = (int64_t)e->ms * 1000000;
 #else
     st->st_size = (off_t)len; st->st_nlink = 1;
 #ifdef __APPLE__
