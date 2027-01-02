@@ -27,7 +27,7 @@ enum { VCOL_ADDON_NOBODY = 1, VCOL_ADDON_NOT_ALLOWED, VCOL_ADDON_UNSUPPORTED, VC
 typedef struct {
     const char *folder, *launcher;              /* where the list and the copies lie; the program vcol */
     uint32_t asker;
-    void (*quiet)(void);                        /* a closed pipe must not end the program by a signal: called by each thread that writes */
+    void (*quiet)(int fd);                      /* a closed pipe must not end the program by a signal: called by each thread that writes, with the pipe (-1: unknown) */
     int (*ask)(const char *name, const char *operation);      /* for add-ons with ask=yes. 1: yes. NULL: nobody can be asked */
     void (*log)(const char *text);
     const char *settings;                       /* the folder of addon.json (utils/settings/settings.h); NULL: none, the registry alone counts */

@@ -39,7 +39,7 @@ pub struct VcolAddonSetup {
     pub folder: *const c_char,
     pub launcher: *const c_char,
     pub asker: u32,
-    pub quiet: Option<extern "C" fn()>,
+    pub quiet: Option<extern "C" fn(c_int)>,
     pub ask: Option<extern "C" fn(*const c_char, *const c_char) -> c_int>,
     pub log: Option<extern "C" fn(*const c_char)>,
     /// The folder of addon.json, or null.

@@ -269,7 +269,7 @@ def locks_there(h):
 def orphans_there(h):
     """Vcol is killed while an add-on hangs: the add-on ends too"""
     h.add()
-    h("addon", "set", "trespasser", "seconds=60", "--yes")
+    h("addon", "set", "trespasser", "seconds=150", "--yes")
     f = h.write("t.txt", "hang\n")
 
     def there():
@@ -281,10 +281,10 @@ def orphans_there(h):
         return [x for x in subprocess.run(c, capture_output=True, text=True).stdout.splitlines() if "orphans_there" in x and own in x and "trespasser" in x and "__addon" not in x and " run trespasser" not in x]
 
     p = subprocess.Popen([VCOL, "addon", "run", "trespasser", "tags.read", f], cwd=h.dir, env=h.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    until = time.time() + 20
+    until = time.time() + 90                                          # PowerShell may be slow to start
     while not there() and time.time() < until:
         time.sleep(0.1)
-    assert there(), "it never started"
+    assert there(), "it never started, or is not seen; vcol: %s" % p.poll()
     p.kill()
     p.wait()
     until = time.time() + 15

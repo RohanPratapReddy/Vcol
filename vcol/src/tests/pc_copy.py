@@ -231,6 +231,26 @@ try:
     check(vcol("cat", at("d2/shop.vcol")).stdout == vcol("cat", at("d/shop.vcol")).stdout, "the table")
     vcol("ver", at("d2/shop.vcol"), "verify")
 
+    # ---- commits that stand only in the log beside the file go along; a name that only looks like ours is a file as any other
+    os.makedirs(at("w-open")); os.makedirs(at("w-killed")); put("w/notes.lock", b"mine"); put("w/old.vcol.readers", b"mine too")
+    vcol("init", at("w/base.vcol")); vcol("sql", at("w/base.vcol"), "CREATE TABLE t (id INT)"); vcol("db", at("w/base.vcol"), "wal", "on")
+    with open(at("w.out"), "wb") as out:
+        p = subprocess.Popen([VCOL, "shell", at("w/base.vcol")], stdin=subprocess.PIPE, stdout=out, stderr=out)
+        p.stdin.write(b"".join(b"INSERT INTO t VALUES (%d);\n" % k for k in range(60))); p.stdin.flush()
+        until = time.time() + 30
+        while open(at("w.out"), "rb").read().count(b"1 row") < 60 and time.time() < until:
+            time.sleep(0.005)
+        r = copy(at("w"), at("w-open"))
+        check(r.get("files") == 3 and not r.get("notes"), "while it is open", r)
+        p.kill(); p.wait()
+    r = copy(at("w"), at("w-killed"))
+    check(r.get("files") == 3 and not r.get("notes"), "after its program was killed", r)
+    for d in ("w-open", "w-killed"):
+        d = at(d, "w")
+        check(sorted(os.listdir(d)) == ["base.vcol", "notes.lock", "old.vcol.readers"], "what came along", os.listdir(d))
+        n = vcol("sql", os.path.join(d, "base.vcol"), "SELECT count(*) AS n FROM t").stdout
+        check("60" in n.split(), "all commits are in the copy", n)
+
     # ---- many files, there and back
     for k in range(MANY):
         put("many/%02d/%d.txt" % (k % 50, k), (b"%d " % k) * random.randint(0, 700), T + k)

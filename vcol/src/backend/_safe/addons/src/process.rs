@@ -248,7 +248,10 @@ enum Outgoing { Message { kind: u8, head: Vec<u8>, body: Vec<u8> }, Raw(Vec<u8>)
 enum Event { Answer(Answer), End, Bad(Refusal) }
 
 fn writer(mut to: ChildStdin, from: Receiver<Outgoing>) {
-    registry::quiet();                                                // a closed pipe is an error here, and no signal that ends the whole program
+    #[cfg(unix)]
+    registry::quiet(std::os::fd::AsRawFd::as_raw_fd(&to));
+    #[cfg(not(unix))]
+    registry::quiet(-1);                                                // a closed pipe is an error here, and no signal that ends the whole program
     while let Ok(s) = from.recv() {
         let r = match s { Outgoing::Message { kind, head, body } => wire::send(&mut to, kind, &[&head, &body]), Outgoing::Raw(b) => to.write_all(&b) };
         if r.is_err() { return; }                                     // it has ended; the reader finds out why

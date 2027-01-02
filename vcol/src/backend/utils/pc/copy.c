@@ -460,8 +460,8 @@ static int cpy_base(Cpy *c, CpyItem *i) {
     char *from = pc_whole(c->from.root, i->src), *wal = vu_join(from, ".wal"), e[600] = ""; V9Stat st; const int live = !v9_stat(wal, &st) && st.st_size > 0; int did = 0; free(wal);
     if (live) {
         did = 1; char *in = cpy_join(c->to.base, i->to), *to = c->to.kind == CPY_DRIVE ? pc_whole(c->to.root, in) : NULL; free(in);
-        if (!to || i->there) cpy_note(c, i, "a program has it open and has changes that are not in the file yet: close it there first");
-        else if (vdb_backup_go(from, to, i->top, e, sizeof e)) cpy_note(c, i, e); else { i->act = CPY_DONE; i->whole = 1; c->done_files++; c->done_bytes += i->size; }
+        if (!to || i->there) cpy_note(c, i, "it has changes that are not in the file yet (.wal): close it in the program that has it open, or run vcol checkpoint, and copy it again");
+        else if (vdb_backup_go(from, to, i->top, e, sizeof e)) cpy_note(c, i, e); else { i->act = CPY_DONE; i->whole = 1; c->done_files++; c->done_bytes += v9_stat(to, &st) ? i->size : (uint64_t)st.st_size; }
         cpy_tell(c, i->size * (c->w->compare ? 2 : 1)); free(to);
     }
     free(from); return did;

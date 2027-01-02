@@ -28,7 +28,7 @@ pub struct Setup {
     pub launcher: Option<PathBuf>,
     pub asker: Asker,
     /// Keeps the signal for closed pipes away from the thread that calls it.
-    pub quiet: Option<extern "C" fn()>,
+    pub quiet: Option<extern "C" fn(std::ffi::c_int)>,
     /// Name, what for -> 1: yes. Only a program with a terminal has it.
     pub ask: Option<extern "C" fn(*const c_char, *const c_char) -> c_int>,
     pub log: Option<extern "C" fn(*const c_char)>,
@@ -44,7 +44,7 @@ pub fn launcher() -> Result<PathBuf> {
 }
 pub fn settings() -> Option<PathBuf> { setup().ok().and_then(|s| s.settings) }
 pub fn asker() -> Asker { setup().map_or(Asker::Program, |s| s.asker) }
-pub(crate) fn quiet() { if let Some(f) = lock(&SETUP).as_ref().and_then(|s| s.quiet) { f(); } }
+pub(crate) fn quiet(fd: std::ffi::c_int) { if let Some(f) = lock(&SETUP).as_ref().and_then(|s| s.quiet) { f(fd); } }
 pub(crate) fn note(t: &str) {
     let f = lock(&SETUP).as_ref().and_then(|s| s.log);
     if let (Some(f), Ok(t)) = (f, CString::new(t)) { f(t.as_ptr()); }

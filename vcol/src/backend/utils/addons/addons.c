@@ -16,7 +16,11 @@ void vcol_addons_program(uint32_t asker, const char *launcher, int (*ask)(const 
     pthread_mutex_unlock(&ad_mu);
 }
 /* for the threads that write into a pipe whose other end may be gone: there the error is enough */
-static void ad_quiet(void) {
+static void ad_quiet(int fd) {
+#ifdef F_SETNOSIGPIPE                                                 /* macOS sends the signal to the program and not to the thread: only the pipe itself can say that it is not wanted */
+    if (fd >= 0) fcntl(fd, F_SETNOSIGPIPE, 1);
+#endif
+    (void)fd;
 #ifndef _WIN32
     sigset_t s;
     sigemptyset(&s); sigaddset(&s, SIGPIPE);
