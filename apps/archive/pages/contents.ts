@@ -1,6 +1,7 @@
 import { Component, ElementRef, computed, effect, inject, input, resource, signal, untracked, viewChild } from '@angular/core';
 import { TYPES, count, day, ending, kindOf, plural, size, sum } from '../../../packages/common/data';
 import { Shell } from '../../../packages/common/frame/shell';
+import { CopyGoing } from '../../../packages/common/pc/copy-going';
 import { Icon } from '../../../packages/common/ui/icon';
 import { iconOf } from '../../../packages/common/ui/icon-of';
 import { NoteText, sameText, textOf } from '../../../packages/common/notes/notes';
@@ -46,7 +47,7 @@ export class Tile {
 
 @Component({
   selector: 'a-contents',
-  imports: [Path, Seg, List, Tile],
+  imports: [Path, Seg, List, Tile, CopyGoing],
   template: `
     @if (u().archive(); as a) {
       @if (a.boxed()) {
@@ -82,6 +83,7 @@ export class Tile {
           <p class="small" [style]="'padding-top: 10px'">{{ chosen().size ? 'Space shows the file, Enter opens it large. Shift and arrows choose several.' : 'Enter opens, Backspace goes up. Nothing is unpacked before you open a file, and then only what it needs.' }}</p>
         }
       </div>
+      <v-copy-going [style]="'display: block; flex: none; padding: 0 24px'" />
       <div class="foot">
         <span class="said">{{ foot() }}</span>
         @if (a.boxed()) {

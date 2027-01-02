@@ -1,6 +1,7 @@
 import { Component, ElementRef, computed, effect, inject, input, resource, signal, untracked, viewChild } from '@angular/core';
 import { TYPES, count, day, ending, kindOf, moment, plural, size, sum } from '../../../packages/common/data';
 import { Shell } from '../../../packages/common/frame/shell';
+import { CopyGoing } from '../../../packages/common/pc/copy-going';
 import { NoteText, sameText, textOf } from '../../../packages/common/notes/notes';
 import { NotePart } from '../../../packages/common/notes/part';
 import { askText } from '../../../packages/common/ui/ask';
@@ -49,7 +50,7 @@ export class FileTile {
 
 @Component({
   selector: 'x-files',
-  imports: [Path, Seg, List, FileTile, Icon],
+  imports: [Path, Seg, List, FileTile, Icon, CopyGoing],
   template: `
     @if (u().fs(); as fs) {
       <div class="view-head">
@@ -88,6 +89,7 @@ export class FileTile {
             }
           }
         </div>
+      <v-copy-going [style]="'display: block; flex: none; padding: 0 24px'" />
         <div class="foot"><span class="said">{{ foot() }}</span>
           @if (picked().length) {
             <button type="button" class="btn" (click)="u().saveOut(picked())">Save outside ..</button><button type="button" class="btn main" [disabled]="picked().length !== 1" (click)="u().show(picked()[0]!)">Open</button>

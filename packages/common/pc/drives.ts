@@ -136,10 +136,12 @@ export class Drives {
   }
 }
 
-/** What lies beside a file only because Vcol keeps its versions there: NAME.kept, and of NAME.vcol NAME.versions and NAME.ver.lku. */
+/** What lies beside a file only because of Vcol: its versions (NAME.kept, and of NAME.vcol NAME.versions and NAME.ver.lku), and what is there while NAME.vcol is open. */
 export function besideOf(names: readonly string[]): ReadonlySet<string> {
   const all = new Set(names);
   return new Set(names.filter((n) => {
+    const [, open] = /^(.+\.vcol)\.(?:readers|readers\.next|lock|lock\.next|rows|wal|wal\.new|commit|ckpt)$/.exec(n) ?? [];
+    if (open) return all.has(open);
     const [, of, end] = /^(.+)\.(kept|versions|ver\.lku)$/.exec(n) ?? [];
     return !!of && all.has(end === 'kept' ? of : `${of}.vcol`);
   }));

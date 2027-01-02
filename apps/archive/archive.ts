@@ -12,7 +12,7 @@ import { ask, askText } from '../../packages/common/ui/ask';
 import { chooseFile, chooseFiles } from '../../packages/common/ui/files';
 import type { MenuItem } from '../../packages/common/ui/menu';
 import { VcolError } from '../../packages/common/wire/connection';
-import { Copying } from '../../packages/common/pc/copy';
+import { Copying, onList } from '../../packages/common/pc/copy';
 import { Link, Place, aboveOf, nameOf, under } from '../../packages/common/wire/link';
 import { openVersions, VersionsPlace } from '../../packages/common/ver/place';
 import { Keeper, Viewed, Way } from '../../packages/common/view/viewed';
@@ -322,6 +322,21 @@ export class ArchiveUse extends Use {
         : t && of.length && of.every((x) => x.file) ? [{ word: t.word, icon: 'pack' as const, run: () => t.run(of.map((x) => x.at)) }] : []),
     ];
   }
+  /** Ctrl+V in the archive. */
+  async put(): Promise<void> {
+    const h = this.copying.held();
+    const a = this.archive();
+    if (!h || !a) return;
+    if (h.out) return this.shell.say('Both are files of Vcol: copying needs a folder of this computer on one side');
+    if (a.boxed()) return this.shell.say('It came from outside. Nothing can be put into it until you say that you trust the sender');
+    if (!this.change()) {
+      if (this.link.drives?.looks(a.place)) {
+        if ((await this.shell.try(() => this.link.drives!.ask(a.place))) !== true) return;
+      } else if ((await ask(this.shell, `Change ${a.name}?`, ['So far it is open in "Look". After this, what you copy into it is in the archive at once.'], [['Cancel'], ['Change', true]])) !== 1) return;
+      this.change.set(true);
+    }
+    if (await this.copying.start(this.id, { ...h, to: a.place, inside: this.folder(), called: this.folder() || a.name })) await this.again();
+  }
   private async copyIn(from: Place, names: readonly string[]): Promise<void> {
     const a = this.archive()!;
     if (await this.copying.start(this.id, { from, names, to: a.place, inside: this.folder(), called: this.folder() || a.name })) await this.again();
@@ -471,6 +486,8 @@ export class ArchiveUse extends Use {
     const ctrl = e.ctrlKey || e.metaKey;
     if (ctrl && e.key === 'o') void this.choose();
     else if (e.key === 'F5' && this.archive()) void this.again();
+    else if (ctrl && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c' && this.copying.can() && this.shell.now()?.key === 'contents' && !this.archive()?.boxed() && this.picked().length && onList(e)) this.copying.hold({ from: this.archive()!.place, out: true, names: this.picked().map((i) => i.path), ...(this.picked().every((i) => !i.folder) ? { files: this.picked().length } : {}) });
+    else if (ctrl && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'v' && this.shell.now()?.key === 'contents' && this.copying.held() && onList(e)) void this.put();
     else if (ctrl && e.shiftKey && e.key.toLowerCase() === 'f' && this.archive()) this.search('inside');
     else return false;
     return true;

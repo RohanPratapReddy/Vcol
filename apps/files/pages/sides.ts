@@ -4,24 +4,32 @@ import { Shell } from '../../../packages/common/frame/shell';
 import { Page } from '../../../packages/common/frame/use';
 import { Computer, thingIcon } from '../../../packages/common/pc/computer';
 import { Copying } from '../../../packages/common/pc/copy';
+import { CopyGoing } from '../../../packages/common/pc/copy-going';
 import { At, besideOf } from '../../../packages/common/pc/drives';
 import { iconOf } from '../../../packages/common/ui/icon-of';
 import type { IconName } from '../../../packages/common/ui/icons';
 import { Col, List } from '../../../packages/common/ui/list';
 import type { MenuItem } from '../../../packages/common/ui/menu';
 import { Path, Pick, Seg } from '../../../packages/common/ui/parts';
-import { aboveOf, nameOf } from '../../../packages/common/wire/link';
+import { aboveOf } from '../../../packages/common/wire/link';
+import type { Archive } from '../../archive/model';
 import type { ExplorerUse } from '../explorer';
 import { whoMay } from '../model';
 
-/** Where a side is: in the open file system, or in a folder of this computer. */
-export type Stand = { readonly fs: string } | { readonly pc: At };
+/** Where a side is: in the open file system, in an archive, or in a folder of this computer. */
+export type Stand = { readonly fs: string } | { readonly arc: Archive; readonly path: string } | { readonly pc: At };
+const pathIn = (a: Stand): string => ('fs' in a ? a.fs : 'arc' in a ? a.path : a.pc.path);
+/** Another folder of the same place. */
+const gone = (a: Stand, path: string): Stand => ('fs' in a ? { fs: path.startsWith('/') ? path : `/${path}` } : 'arc' in a ? { arc: a.arc, path } : { pc: { folder: a.pc.folder, path } });
+const inVcol = (a: Stand): boolean => !('pc' in a);
 /** Both sides, kept by the use: opening another file system closes its pages. */
 export class Sides {
   readonly at = [signal<Stand | null>(null), signal<Stand | null>(null)] as const;
   readonly on = signal<0 | 1>(0);
   /** Rows of this page are being drawn with the mouse. */
   drawn = false;
+  /** Archives that may be written since somebody said so. */
+  readonly free = new Set<Archive>();
 }
 interface Row {
   readonly name: string;
@@ -48,7 +56,7 @@ const first = (a: Row, b: Row): number => Number(b.folder) - Number(a.folder);
     @if (problem(); as p) {
       <div class="note" role="alert"><b>This folder cannot be shown</b><span>{{ p }}</span></div>
     } @else {
-      <v-list [style]="'flex: 1; min-height: 0'" [name]="word() + ', ' + ways().join(' / ')" [rows]="rows()" [cols]="cols()" [icon]="icon" [many]="true" [drags]="true" [(chosen)]="chosen" [none]="!at() ? 'Choose a place above.' : busy() ? 'Looking ..' : 'This folder is empty.'" (opened)="enter($event)" (dragged)="dragged.emit($event)" (menu)="menu.emit($event)" (keyed)="key($event)" />
+      <v-list [style]="'flex: 1; min-height: 0'" [name]="word() + ', ' + ways().join(' / ')" [rows]="rows()" [cols]="cols()" [icon]="icon" [many]="true" [drags]="true" [(chosen)]="chosen" [none]="!at() ? 'Choose a place above.' : busy() ? 'Looking ..' : copying.now().length ? 'Nothing is here yet.' : 'This folder is empty.'" (opened)="enter($event)" (dragged)="dragged.emit($event)" (menu)="menu.emit($event)" (keyed)="key($event)" />
     }
     <p class="small" [style]="'margin: 8px 0'" role="status">{{ said() }}</p>
   `,
@@ -56,7 +64,7 @@ const first = (a: Row, b: Row): number => Number(b.folder) - Number(a.folder);
 export class OneSide {
   private readonly shell = inject(Shell);
   private readonly pc = inject(Computer);
-  private readonly copying = inject(Copying);
+  protected readonly copying = inject(Copying);
   readonly u = input.required<ExplorerUse>();
   readonly word = input.required<string>();
   readonly no = input.required<0 | 1>();
@@ -71,19 +79,24 @@ export class OneSide {
   private readonly list = viewChild<List<Row>>(List);
   readonly at = computed(() => this.u().sides.at[this.no()]());
   protected readonly icon = (r: Row): IconName => r.icon;
-  /** -1: the open file system. */
+  /** -1: the open file system; -3: the archive that was opened here. */
+  private readonly arc = computed(() => {
+    const a = this.at();
+    return a && 'arc' in a ? a.arc : null;
+  });
   protected readonly places = computed(() => [
     ...(this.at() ? [] : [[-2, 'choose ..'] as const]),
     ...(this.u().fs() ? [[-1, this.u().fs()!.name] as const] : []),
+    ...(this.arc() ? [[-3, this.arc()!.name] as const] : []),
     ...this.pc.spots().filter((s) => s.state === 'here').map((s) => [s.no, s.name] as const),
   ]);
   protected readonly place = computed(() => {
     const a = this.at();
-    return !a ? -2 : 'fs' in a ? -1 : a.pc.folder;
+    return !a ? -2 : 'fs' in a ? -1 : 'arc' in a ? -3 : a.pc.folder;
   });
   private readonly parts = computed(() => {
     const a = this.at();
-    return (!a ? '' : 'fs' in a ? a.fs : a.pc.path).split('/').filter(Boolean);
+    return (a ? pathIn(a) : '').split('/').filter(Boolean);
   });
   protected readonly ways = computed(() => (this.at() ? [this.places().find((p) => p[0] === this.place())?.[1] ?? '', ...this.parts()] : []));
   readonly called = computed(() => this.ways().at(-1) ?? '');
@@ -135,6 +148,9 @@ export class OneSide {
         if (stop.aborted) return;
         if (no) return this.problem.set(no);
         put((fs.folders().get(a.fs) ?? []).map((i) => ({ name: i.name, path: i.path, folder: i.kind === 'folder', file: i.kind === 'file', size: i.size, mtime: i.mtime_ms, icon: i.kind === 'folder' ? 'folder' : i.kind === 'link' ? 'link' : iconOf(i.name), may: whoMay(i) })));
+      } else if ('arc' in a) {
+        if (same) await a.arc.load();
+        put((a.arc.folders().get(a.path) ?? []).map((i) => ({ name: i.name, path: i.path, folder: i.folder, file: !i.folder, size: i.size, mtime: i.mtime, icon: i.folder ? 'folder' : iconOf(i.name), may: '' })));
       } else
         await this.pc.list(a.pc, false, stop, (all, more) => {
           const no = besideOf(all.map((t) => t.name));
@@ -150,17 +166,18 @@ export class OneSide {
     this.u().sides.at[this.no()].set(at);
   }
   protected go(no: number): void {
-    if (no !== -2) this.set(no === -1 ? { fs: '/' } : { pc: { folder: no, path: '' } });
+    if (no !== -2) this.set(no === -1 ? { fs: '/' } : no === -3 ? { arc: this.arc()!, path: '' } : { pc: { folder: no, path: '' } });
   }
   protected up(k: number): void {
     const a = this.at();
     if (!a) return;
     const p = this.parts().slice(0, k).join('/');
-    this.set('fs' in a ? { fs: `/${p}` } : { pc: { folder: a.pc.folder, path: p } });
+    this.set(gone(a, p));
   }
   enter(r: Row): void {
     const a = this.at()!;
-    if (r.folder) this.set('fs' in a ? { fs: r.path } : { pc: { folder: a.pc.folder, path: r.path } });
+    if (r.folder) this.set(gone(a, r.path));
+    else if ('arc' in a) this.shell.say(`${r.name} is packed. Copy it to the other side, or look at it in the archive`, 'Open the archive', () => void this.pc.open(this.u(), a.arc.place));
     else if ('fs' in a) {
       const i = this.u().fs()!.folders().get(a.fs)?.find((x) => x.path === r.path);
       if (i) void this.u().show(i);
@@ -191,7 +208,7 @@ export class OneSide {
 /** Two folders beside each other, and copying between them. */
 @Component({
   selector: 'x-two-sides',
-  imports: [OneSide, Seg],
+  imports: [OneSide, Seg, CopyGoing],
   host: { class: 'sheet', '[style.height.%]': '100', '(keydown)': 'key($event)', '(dragend)': 'u().sides.drawn = false' },
   template: `
     <div class="body sides-body">
@@ -202,6 +219,7 @@ export class OneSide {
         }
       </div>
     </div>
+    <v-copy-going [style]="'display: block; flex: none; padding: 0 24px'" />
     <div class="foot">
       <span class="said">{{ why() }}</span>
       <button type="button" class="btn main" [disabled]="!!why() || !from()?.chosen()?.size" (click)="copy()">{{ u().sides.on() ? '← Copy to the left side' : 'Copy to the right side →' }}</button>
@@ -221,7 +239,7 @@ export class TwoSides {
     const s = this.u().sides;
     const [a, b] = [s.at[s.on()](), s.at[1 - s.on()]!()];
     if (!a || !b) return 'Choose a place for both sides';
-    if ('fs' in a && 'fs' in b) return 'Both sides are the same file system: copying needs a folder of this computer on one of them';
+    if (inVcol(a) && inVcol(b)) return 'Both sides are files of Vcol: copying needs a folder of this computer on one of them';
     if ('pc' in a && 'pc' in b && a.pc.folder === b.pc.folder && a.pc.path === b.pc.path) return 'Both sides show the same folder';
     return '';
   });
@@ -242,7 +260,7 @@ export class TwoSides {
     const rows = [...f.chosen()];
     if (this.why()) return this.shell.say(this.why());
     if (!rows.length) return this.shell.say('Choose what to copy first');
-    await this.u().copyBetween(f.at()!, rows.map((r) => r.path), t.at()!, t.called());
+    await this.u().copyBetween(f.at()!, rows.map((r) => r.path), t.at()!, t.called(), rows.every((r) => r.file) ? rows.length : undefined);
   }
   protected menu(no: 0 | 1, e: { readonly event: MouseEvent; readonly row: Row }): void {
     this.u().sides.on.set(no);
@@ -251,7 +269,7 @@ export class TwoSides {
     const other = this.u().sides.at[1 - no]!;
     const items: MenuItem[] = [
       { label: 'Open', note: 'Enter', icon: 'open', run: () => this.all()[no]!.enter(r) },
-      { label: 'Open on the other side', icon: 'comp', run: r.folder ? () => other.set('fs' in a ? { fs: r.path } : { pc: { folder: a.pc.folder, path: r.path } }) : null },
+      { label: 'Open on the other side', icon: 'comp', run: r.folder ? () => other.set(gone(a, r.path)) : null },
       { label: 'Copy to the other side', note: 'F5', icon: 'copy', line: true, run: this.why() ? null : () => this.copy() },
     ];
     this.shell.menu(e.event, items);
@@ -261,16 +279,15 @@ export class TwoSides {
     const a = f.at();
     const paths = [...f.chosen()].map((r) => r.path);
     if (!a || !paths.length) return;
-    this.copying.hold('fs' in a ? { from: this.u().fs()!.place, out: true, names: paths } : { from: a.pc, names: paths.map(nameOf) });
+    const files = [...f.chosen()].every((r) => r.file) ? paths.length : undefined;
+    this.copying.hold(this.u().source(a, paths, files));
   }
   private async put(): Promise<void> {
     const h = this.copying.held();
     const f = this.from()!;
     const at = f.at();
     if (!h || !at) return;
-    if ('fs' in at && h.out) return this.shell.say('Both are files of Vcol: copying needs a folder of this computer on one side');
-    if ('fs' in at && !(await this.u().mayChange())) return;
-    await this.copying.start(this.u().id, 'fs' in at ? { ...h, to: this.u().fs()!.place, inside: at.fs, called: f.called() } : { ...h, to: at.pc, called: f.called() });
+    await this.u().copyTo(h, at, f.called());
   }
   protected key(e: KeyboardEvent): void {
     const list = (e.target as HTMLElement).getAttribute('role') === 'grid';
@@ -278,7 +295,7 @@ export class TwoSides {
     if (e.key === 'F5') void this.copy();
     else if (e.altKey && e.key === 'ArrowUp') {
       const a = this.from()?.at();
-      if (a) this.u().sides.at[this.u().sides.on()].set('fs' in a ? { fs: aboveOf(a.fs) || '/' } : { pc: { folder: a.pc.folder, path: aboveOf(a.pc.path) } });
+      if (a) this.u().sides.at[this.u().sides.on()].set(gone(a, aboveOf(pathIn(a))));
     }
     // Shift+Tab still leaves the lists, so that nobody is caught in them
     else if (list && e.key === 'Tab' && !e.shiftKey) this.to()?.focus();

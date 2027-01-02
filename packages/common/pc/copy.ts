@@ -18,6 +18,8 @@ export interface Wanted {
   readonly inside?: string;
   /** How the target is called in sentences. */
   readonly called: string;
+  /** How many files were chosen, when nothing else was: more that come along are their versions. */
+  readonly files?: number;
   /** Nothing can be there yet: nobody is asked. */
   readonly fresh?: boolean;
 }
@@ -43,6 +45,17 @@ export interface Copied {
 /** True of every copy, so nobody is told because of it alone. */
 const ALWAYS = 'who owns them';
 
+/** What was taken, and where from. */
+export type Held = Omit<Wanted, 'to' | 'inside' | 'called'>;
+/** One copy on its way. */
+export interface Going {
+  readonly word: string;
+  readonly to: Place;
+  readonly done: number;
+  readonly total: number;
+  readonly stop: () => void;
+}
+
 /** Copying between this computer and files of Vcol: how it is done is said beforehand, then it is a job, and its end says what was not copied. Nothing is looked for in advance: see rights-check.md. */
 @Injectable({ providedIn: 'root' })
 export class Copying {
@@ -51,14 +64,16 @@ export class Copying {
   private readonly pc = inject(Computer);
   readonly can = computed(() => this.pc.knows('copy'));
   /** What was taken with Ctrl+C. */
-  readonly held = signal<Omit<Wanted, 'to' | 'inside' | 'called'> | null>(null);
+  readonly held = signal<Held | null>(null);
+  /** What is being copied now, for the pages where it began and where it goes to. */
+  readonly now = signal<readonly Going[]>([]);
   /** Grows with every copy, so that lists look again. */
   readonly done = signal(0);
 
-  hold(w: Omit<Wanted, 'to' | 'inside' | 'called'>): void {
+  hold(w: Held): void {
     if (!w.names.length) return;
     this.held.set(w);
-    this.shell.say(`${plural(w.names.length, 'thing')} ready to be copied. Ctrl+V puts ${w.names.length === 1 ? 'it' : 'them'} where you are then`);
+    this.shell.say(`${plural(w.names.length, 'thing')} ready to be copied. Open a folder and press Ctrl+V there`);
   }
   async start(use: string, w: Wanted): Promise<boolean> {
     const what = w.names.length === 1 ? nameOf(w.names[0]!) : plural(w.names.length, 'thing');
@@ -69,13 +84,29 @@ export class Copying {
       a = await this.shell.window<Rule>(RuleWindow, { what, called: w.called, drive: !w.out });
       if (!a) return false;
     }
-    const r = await this.shell.try(() => this.shell.job(use, `Copy ${what} to ${w.called}`, (stop, on) => this.link.use<Copied>('pc', w.from, { do: 'copy', ...ask, ...a }, { to: w.to, stop, on: (p) => on(p.done, p.total) })));
+    const word = `Copy ${what} to ${w.called}`;
+    const c = new AbortController();
+    let mine: Going = { word, to: w.to, done: 0, total: 0, stop: () => c.abort() };
+    const put = (g: Going | null): void => {
+      const was = mine;
+      if (g) mine = g;
+      this.now.update((all) => (g ? (all.includes(was) ? all.map((x) => (x === was ? g : x)) : [...all, g]) : all.filter((x) => x !== was)));
+    };
+    put(mine);
+    const r = await this.shell.try(() => this.shell.job(use, word, (stop, on) => {
+      stop.addEventListener('abort', () => c.abort());
+      return this.link.use<Copied>('pc', w.from, { do: 'copy', ...ask, ...a }, { to: w.to, stop: c.signal, on: (p) => (on(p.done, p.total), put({ ...mine, done: p.done, total: p.total })) });
+    }));
+    put(null);
     // what was finished before a stop or an error is there, too
     this.done.update((n) => n + 1);
     if (!r) return false;
     const not = r.notes.length + (r.notes_more ?? 0);
     const as = r.left === 1 ? 'it was' : 'they were';
-    const good = r.files ? `${plural(r.files, 'file')} copied to ${w.called}${r.compared === r.files ? ' and compared' : ', not compared'}${r.left ? `, ${count(r.left)} left as ${as}` : ''}` : r.left ? `Nothing copied: ${count(r.left)} left as ${as}` : `Nothing copied to ${w.called}`;
+    // a file that has versions brings them along
+    const kept = !not && !r.left && !!w.files && r.files > w.files;
+    const which = kept ? `${w.files === 1 ? what : plural(w.files!, 'file')} and ${w.files === 1 ? 'its' : 'their'} versions` : plural(r.files, 'file');
+    const good = r.files ? `${which} copied to ${w.called}${r.compared === r.files ? ' and compared' : ', not compared'}${r.left ? `, ${count(r.left)} left as ${as}` : ''}` : r.left ? `Nothing copied: ${count(r.left)} left as ${as}` : `Nothing copied to ${w.called}`;
     const lost = (r.lost ?? []).filter((l) => !l.startsWith(ALWAYS));
     const all = async (): Promise<unknown> => {
       const { CopiedWindow } = await import('./plan');
@@ -88,3 +119,6 @@ export class Copying {
     return true;
   }
 }
+
+/** The keys belong to the list of files, not to a field beside it. */
+export const onList = (e: KeyboardEvent): boolean => ['grid', 'listbox', 'option'].includes((e.target as HTMLElement).getAttribute('role') ?? '');

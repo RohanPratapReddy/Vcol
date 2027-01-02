@@ -6,7 +6,8 @@ import type { PatternHit } from '../../packages/common/find/patterns';
 import { Note, NoteText, Notes, textOf, titlesOf } from '../../packages/common/notes/notes';
 import { NoteWindow } from '../../packages/common/notes/part';
 import { Computer } from '../../packages/common/pc/computer';
-import { Copying } from '../../packages/common/pc/copy';
+import { Copying, Held, onList } from '../../packages/common/pc/copy';
+import { Archive } from '../archive/model';
 import { Shell } from '../../packages/common/frame/shell';
 import { Found, Handle, LeftGroup, LeftRow, Mode, Page, Picked, Side, Tool, Use } from '../../packages/common/frame/use';
 import { ask, askText } from '../../packages/common/ui/ask';
@@ -487,7 +488,17 @@ export class ExplorerUse extends Use {
   }
   /** A file that was opened on one side: a file system stays there, everything else gets a page. */
   async openSide(no: 0 | 1, at: Place): Promise<void> {
-    if (!at.path.endsWith('.vcol') || !(await this.link.use<boolean>('fs', at, { do: 'is' }).catch(() => false))) return this.injector.get(Computer).open(this, at);
+    const is = (use: 'archive' | 'fs'): Promise<boolean> => this.link.use<boolean>(use, at, { do: 'is' }).catch(() => false);
+    const open = (): Promise<unknown> => this.injector.get(Computer).open(this, at);
+    if (!at.path.endsWith('.vcol')) return void (await open());
+    if (await is('archive')) {
+      // one of a stranger is only opened in a closed room, and that is on the pages of the archive
+      const from = await this.link.use<{ foreign?: boolean }>('file', at, { do: 'from' }).catch(() => null);
+      const arc = new Archive(this.link, at);
+      if (from?.foreign || !(await arc.load().then(() => true, () => false))) return void (await open());
+      return this.sides.at[no].set({ arc, path: '' });
+    }
+    if (!(await is('fs'))) return void (await open());
     if ((await this.shell.try(() => this.openFile(at))) === undefined) return;
     if (this.place() !== at) return; // the one that was open stays
     this.sides.at[no].set({ fs: '/' });
@@ -495,16 +506,38 @@ export class ExplorerUse extends Use {
   }
   async mayChange(): Promise<boolean> {
     if (this.change()) return true;
+    const at = this.fs()!.place;
+    if (this.link.drives?.looks(at)) {
+      // one question is enough: that of the drive
+      const yes = (await this.shell.try(() => this.link.drives!.ask(at))) === true;
+      if (yes) this.change.set(true);
+      return yes;
+    }
     const k = await ask(this.shell, `Change ${this.fs()!.name}?`, ['So far it is open in "Look". After this, what you copy into it is in the file at once.'], [['Cancel'], ['Change', true]]);
     if (k === 1) this.change.set(true);
     return k === 1;
   }
-  async copyBetween(from: Stand, paths: readonly string[], to: Stand, called: string): Promise<void> {
+  source(a: Stand, paths: readonly string[], files?: number): Held {
+    const more = files === undefined ? {} : { files };
+    return 'pc' in a ? { from: a.pc, names: paths.map(nameOf), ...more } : { from: 'fs' in a ? this.fs()!.place : a.arc.place, out: true, names: paths, ...more };
+  }
+  async copyBetween(from: Stand, paths: readonly string[], to: Stand, called: string, files?: number): Promise<void> {
+    await this.copyTo(this.source(from, paths, files), to, called);
+  }
+  async copyTo(h: Held, to: Stand, called: string): Promise<void> {
+    if (!('pc' in to) && h.out) return this.shell.say('Both are files of Vcol: copying needs a folder of this computer on one side');
     if ('fs' in to && !(await this.mayChange())) return;
-    const file = this.fs()?.place;
-    const source = 'fs' in from ? { from: file!, out: true, names: paths } : { from: from.pc, names: paths.map(nameOf) };
-    if (!(await this.copying.start(this.id, 'fs' in to ? { ...source, to: file!, inside: to.fs, called } : { ...source, to: to.pc, called }))) return;
-    if ('fs' in to) await this.again();
+    if ('arc' in to && !this.sides.free.has(to.arc) && !this.link.drives?.looks(to.arc.place)) {
+      if ((await ask(this.shell, `Change ${to.arc.name}?`, ['After this, what you copy into it is in the archive at once.'], [['Cancel'], ['Change', true]])) !== 1) return;
+      this.sides.free.add(to.arc);
+    }
+    const into = 'pc' in to ? { to: to.pc } : 'fs' in to ? { to: this.fs()!.place, inside: to.fs } : { to: to.arc.place, inside: to.path };
+    if ((await this.copying.start(this.id, { ...h, ...into, called })) && 'fs' in to) await this.again();
+  }
+  /** Ctrl+V in the file system. */
+  async put(): Promise<void> {
+    const h = this.copying.held();
+    if (h) await this.copyTo(h, { fs: this.folder() }, outside(this.folder()) || this.fs()!.name);
   }
   override takes() {
     const fs = this.fs();
@@ -573,6 +606,8 @@ export class ExplorerUse extends Use {
     const ctrl = e.ctrlKey || e.metaKey;
     if (ctrl && e.key === 'o') void this.choose();
     else if (e.key === 'F5' && this.fs()) void this.again();
+    else if (ctrl && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c' && this.copying.can() && this.shell.now()?.key === 'files' && this.picked().length && onList(e)) this.copying.hold(this.source({ fs: this.folder() }, this.picked().map((i) => i.path), this.picked().every((i) => i.kind === 'file') ? this.picked().length : undefined));
+    else if (ctrl && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'v' && this.shell.now()?.key === 'files' && this.copying.held() && onList(e)) void this.put();
     else if (ctrl && e.shiftKey && e.key.toLowerCase() === 'f' && this.fs()) this.page('search', 'Search', SearchFs);
     else return false;
     return true;

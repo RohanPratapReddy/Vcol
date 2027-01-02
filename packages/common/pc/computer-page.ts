@@ -10,6 +10,7 @@ import { chooseFile } from '../ui/files';
 import { Link, Place, nameOf } from '../wire/link';
 import { Computer, thingIcon } from './computer';
 import { Copying } from './copy';
+import { CopyGoing } from './copy-going';
 import { At, Thing, besideOf } from './drives';
 import { ComputerPlaces } from './places';
 
@@ -61,7 +62,7 @@ const first = (a: Thing, b: Thing): number => Number(b.kind === 'folder') - Numb
 /** Folders and files of this computer, in every app. */
 @Component({
   selector: 'v-computer-page',
-  imports: [List, Kv, LendSide, Path, Tick, ComputerPlaces],
+  imports: [List, Kv, LendSide, Path, Tick, ComputerPlaces, CopyGoing],
   host: { class: 'sheet', '[style.height.%]': '100', '(keydown)': 'key($event)' },
   template: `
     @if (!at().now()) {
@@ -93,6 +94,7 @@ const first = (a: Thing, b: Thing): number => Number(b.kind === 'folder') - Numb
           <v-list [style]="'flex: 1; min-height: 0'" name="Files and folders" [rows]="shown()" [cols]="cols" [icon]="icon" [iconLook]="look" [many]="true" [(chosen)]="chosen" [none]="busy() ? 'Looking ..' : text() || mine() ? 'Nothing here fits.' : 'This folder is empty.'" (opened)="enter($event)" (menu)="shell.menu($event.event, menu($event.row))" (keyed)="other($event)" />
         }
       </div>
+      <v-copy-going [style]="'display: block; flex: none; padding: 0 24px'" />
       <div class="foot">
         <span class="said">{{ said() }}</span>
         @for (d of does(); track d.word) {
@@ -295,8 +297,9 @@ export class ComputerPage {
   protected other(e: KeyboardEvent): void {
     if (e.key === 'Backspace') this.up(this.ways().length - 2);
   }
-  private from(): { readonly from: At; readonly names: readonly string[] } {
-    return { from: this.at().now()!, names: [...this.chosen()].map((t) => nameOf(t.path)) };
+  private from(): { readonly from: At; readonly names: readonly string[]; readonly files?: number } {
+    const all = [...this.chosen()];
+    return { from: this.at().now()!, names: all.map((t) => nameOf(t.path)), ...(all.every((t) => t.kind === 'file') ? { files: all.length } : {}) };
   }
   private async copyTo(): Promise<void> {
     const w = this.from();

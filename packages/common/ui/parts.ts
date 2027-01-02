@@ -1,4 +1,4 @@
-import { Component, booleanAttribute, computed, input, model, output } from '@angular/core';
+import { Component, ElementRef, afterRenderEffect, booleanAttribute, computed, input, model, output, viewChild } from '@angular/core';
 import { Icon } from './icon';
 import type { IconName } from './icons';
 
@@ -33,7 +33,7 @@ export class Seg<T> {
   imports: [Icon],
   host: { class: 'pick' },
   template: `
-    <select class="field" [attr.aria-label]="name()" [disabled]="off()" (change)="take($event)">
+    <select #s class="field" [attr.aria-label]="name()" [disabled]="off()" (change)="take($event)">
       @for (o of of(); track $index) {
         <option [value]="$index" [selected]="o[0] === value()">{{ o[1] }}</option>
       }
@@ -46,6 +46,14 @@ export class Pick<T> {
   readonly of = input.required<readonly (readonly [T, string])[]>();
   readonly value = model.required<T>();
   readonly off = input(false, { transform: booleanAttribute });
+  private readonly box = viewChild.required<ElementRef<HTMLSelectElement>>('s');
+  constructor() {
+    // when the list itself becomes another one, the browser keeps the row, not the value
+    afterRenderEffect(() => {
+      const k = this.of().findIndex((o) => o[0] === this.value());
+      this.box().nativeElement.selectedIndex = k;
+    });
+  }
   protected take(e: Event): void {
     const o = this.of()[Number((e.target as HTMLSelectElement).value)];
     if (o) this.value.set(o[0]);
