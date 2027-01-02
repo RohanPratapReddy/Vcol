@@ -243,6 +243,7 @@ static int c_archive(CArgs *a) {
         default: return c_usage("--untrusted is for list, find, grep, cat, unpack, info and test: an archive from somebody else is read, not changed");
         }
     }
+    V9Stat was, now; int cleaned = 0; memset(&was, 0, sizeof was); (void)v9_stat(c_path(file), &was);
     Vac *v = c_arc_open(a, file, sub[k].write, &rc);
     if (!v) return rc;
     switch (k) {
@@ -296,13 +297,18 @@ static int c_archive(CArgs *a) {
     }
     case TEST: rc = c_arc_test(v, file); break;
     default: {
-        VacCleaned c;
-        if ((r = vac_clean(v, &c, err, sizeof err))) rc = c_say(r, "%s", err);
-        else c_note("%llu bytes are gone. The file gets shorter with vcol vacuum %s", (unsigned long long)c.bytes_gone, file);
+        if ((r = vac_clean(v, NULL, err, sizeof err))) rc = c_say(r, "%s", err);
+        else cleaned = 1;
     }
     }
     c_stoppable = 0;
-    return c_arc_close(v, rc);
+    rc = c_arc_close(v, rc);
+    if (cleaned && !rc && !v9_stat(c_path(file), &now)) {             /* closing it makes a small one shorter */
+        char s[40], t[40]; c_size((uint64_t)was.st_size, s); c_size((uint64_t)now.st_size, t);
+        if (now.st_size < was.st_size) c_note("%s takes %s, before %s", file, t, s);
+        else c_note("%s takes %s. What is not used any more is given back by vcol vacuum %s; vcol archive %s repack packs all of it anew", file, t, file, file);
+    }
+    return rc;
 }
 /* for ls and verify, when the file is an archive */
 static int c_arc_ls(const CArgs *a, const char *file) {

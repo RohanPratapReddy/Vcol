@@ -376,7 +376,7 @@ struct Vac {
     uint64_t *lost, nlost;                                            /* groups of ix that are not there any more */
     char **mv; uint64_t nmv, capmv;                                   /* from, to, from, to ..: names that this transaction changes. What is said about them goes along when it is done (notes.c) */
     char *said;                                                       /* the texts of vac_stat */
-    int old, wrote;                                                   /* old: bytes that nothing needs may be in the file */
+    int old, wrote, cleaned;                                          /* old: bytes that nothing needs may be in the file; cleaned: vac_clean was called */
     pthread_t idle; pthread_mutex_t mu; pthread_cond_t cv; int running, stop, waits; double due;      /* the thread of part 5 */
 };
 static const uint8_t *vao_bytes(const Vac *a, uint64_t group);        /* packed bytes that are not in the file yet, NULL */
@@ -2698,6 +2698,7 @@ int vac_clean(Vac *a, VacCleaned *out, char *err, size_t errlen) {
     memset(out, 0, sizeof *out);
     int rc = vac_may(a, err, errlen), more = 1;
     if (rc) return rc;
+    a->cleaned = 1;
     if (a->in) return vu_fail(err, errlen, VU_E_ARG, "a transaction is open");
     for (int tries = 0; more; ) {
         if ((rc = vac_hold(a, 1, err, errlen)) < 0) return rc;
@@ -2797,6 +2798,26 @@ int vac_open(const char *file, const VacOpen *o, Vac **out, char *err, size_t er
     *out = a;
     return VU_OK;
 }
+#define VAK_SMALL (1u << 20)
+/* a small archive is not left with more room that nothing uses than a third of what it needs: each change writes the index anew, and for a few files that is more than they are. Copying so little takes
+ * milliseconds. Whoever works with it at this moment is not waited for: the next one who closes it does it */
+static void vac_shorter(const char *file) {                           /* nobody here has it open: closing it writes too */
+    Vdb *d = NULL; VdbOpt o; V9Stat st; WJBuf b = {0}; char e[300];
+    if (v9_stat(file, &st) || (uint64_t)st.st_size > VAK_SMALL) return;
+    memset(&o, 0, sizeof o); o.wait_ms = 1; o.idle_ms = UINT32_MAX;
+    int rc = vdb_open(file, &o, &d, e, sizeof e);
+    VReg *r = rc ? NULL : vr_look(file, e, sizeof e); char *join[8]; uint32_t n = 0;      /* each change is a piece of about 2 KB in six tables */
+    for (uint32_t k = 0; r && k < r->ndb; k++) if (!vr_db_in(r, &r->db[k], e, sizeof e)) for (uint32_t t = 0; t < r->db[k].nt && n < 8; t++) { VrTab *x = &r->db[k].t[t]; if (x->nseg >= 4 && !vr_head(r, x, e, sizeof e) && x->name && strcmp(x->name, "data")) join[n++] = vac_dup(x->name); }
+    vr_free(r);
+    for (uint32_t k = 0; k < n; k++) { if (!rc) rc = vdb_fold(d, join[k], NULL, e, sizeof e); free(join[k]); }
+    if (!rc && !(rc = vdb_state(d, &b, e, sizeof e))) {
+        wjb_put(&b, "", 1);
+        const char *w = strstr((const char *)b.p, "\"dead\":"); const uint64_t dead = w ? strtoull(w + 7, NULL, 10) : 0;
+        if (dead >= 8192 && (n || dead > (uint64_t)st.st_size / 4)) rc = vdb_vacuum(d, NULL, e, sizeof e);
+    }
+    free(b.p); if (rc) VCOL_LOG_INFO(VCOL_SUB_DB, "%s: not made shorter: %s", file, e);
+    if (d) (void)vdb_close(d, e, sizeof e);
+}
 int vac_close(Vac *a, char *err, size_t errlen) {
     VU_ERR;
     if (!a) return VU_OK;
@@ -2810,6 +2831,7 @@ int vac_close(Vac *a, char *err, size_t errlen) {
     }
     if (a->old && a->o.idle_ms != UINT32_MAX) { char e[300]; if (vac_clean(a, NULL, e, sizeof e)) vcol_log_emit(VCOL_LVL_WARN, VCOL_SUB_DB, __FILE__, __LINE__, __func__, "%s: removed bytes are still in the archive: %s", a->file, e); }
     const int rc = vdb_close(a->d, err, errlen);
+    if (!rc && (a->wrote || a->cleaned) && (a->o.flags & VAC_WRITE) && a->o.idle_ms != UINT32_MAX) { const int code = vt_code; vac_shorter(a->file); vt_code = code; }
     for (uint64_t k = 0; k < a->nraw; k++) free(a->raw[k].p);
     pthread_mutex_destroy(&a->mu); pthread_cond_destroy(&a->cv);
     vac_newest(a);
@@ -2955,7 +2977,6 @@ static void vak_unlink(const char *tmp) {
     static const char *const ends[] = {"", ".lock", ".readers", ".readers.next", ".wal", ".wal.new", ".commit"};
     for (size_t k = 0; k < sizeof ends / sizeof *ends; k++) { char *p = lock_path(tmp, ends[k]); sys_unlink(p); free(p); }
 }
-#define VAK_SMALL (1u << 20)
 /* tmp: a new file, removed again when it fails */
 static int vak_make(const char *tmp, const char *dir, Vac *src, const VacPack *o, VacReport *report, char *err, size_t errlen) {
     VacOpen how;

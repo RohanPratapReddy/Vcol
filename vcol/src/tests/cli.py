@@ -1377,6 +1377,34 @@ def work(v):
     assert may["calculate"] >= 2 and may["wait"] >= 4 and may["bytes"] >= 16 << 20, may
 
 
+def archive_small(v):
+    """many small changes do not leave a small archive many times as large, and nothing is lost when several programs make them at once"""
+    os.makedirs(v.path("d"))
+    for k in range(200):
+        with open(v.path("d/f%d.txt" % k), "w") as f:
+            f.write("".join("%d\n" % n for n in range(k, k + 150)))
+    v("archive", "a.vcol", "pack", "d")
+    first = os.path.getsize(v.path("a.vcol"))
+    data = {}
+    for k in range(24):
+        data["n%d" % k] = hashlib.sha512(b"%d" % k).digest() * 2 + os.urandom(400)
+        with open(v.path("n%d" % k), "wb") as f:
+            f.write(data["n%d" % k])
+    for k in range(12):
+        v("archive", "a.vcol", "put", "n%d" % k)
+    size = os.path.getsize(v.path("a.vcol"))
+    assert size < 4 * first + 60000, (first, size)
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda k: v("archive", "a.vcol", "put", "n%d" % k), range(12, 24)))
+    v("archive", "a.vcol", "test")
+    v("archive", "a.vcol", "unpack", "out")
+    for n, b in data.items():
+        with open(v.path("out/" + n), "rb") as f:
+            assert f.read() == b, n
+    assert len(os.listdir(v.path("out"))) == 224
+    assert not [n for n in os.listdir(v.path(".")) if n.startswith("a.vcol") and n not in ("a.vcol", "a.vcol.lock", "a.vcol.readers")], os.listdir(v.path("."))
+
+
 def archive(v):
     """a folder as one file"""
     src = v.path("docs")
@@ -2265,7 +2293,7 @@ def main():
     os.environ["VCOL_CONFIG_DIR"] = os.path.join(base, "conf")  # what is approved here is no business of this account
     os.mkdir(os.environ["VCOL_CONFIG_DIR"], 0o700)
     only = os.environ.get("ONLY", "").split()
-    tests = [t for t in (usage, look, change, database, queries, autosave, unfinished, history, beside, pages, config, packages, nested, texts, alone, convert, spreadsheet, looks, packed, several, options, documents, machines, replicas, trees_graphs, safety, rescue, together, work, archive, branches, viewers, version_bytes, search, app_of, parted_versions, data_files, permissions, network, network_users, sealed, users, terminal, kept_triggers, many_files, how_far, tui_starts) if not only or t.__name__ in only]
+    tests = [t for t in (usage, look, change, database, queries, autosave, unfinished, history, beside, pages, config, packages, nested, texts, alone, convert, spreadsheet, looks, packed, several, options, documents, machines, replicas, trees_graphs, safety, rescue, together, work, archive, archive_small, branches, viewers, version_bytes, search, app_of, parted_versions, data_files, permissions, network, network_users, sealed, users, terminal, kept_triggers, many_files, how_far, tui_starts) if not only or t.__name__ in only]
     assert not set(only) - {t.__name__ for t in tests}, "there is no test %s" % (set(only) - {t.__name__ for t in tests})
     bad = 0
 

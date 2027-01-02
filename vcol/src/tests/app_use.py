@@ -84,8 +84,8 @@ def archives(d):
     os.makedirs(at("out"))
     r = a("unpack", to="out/all")
     assert open(at("out", "all", "img", "b.bin"), "rb").read() == want["img/b.bin"], r
-    a("remove", names=["img/b.bin"])
     size = os.path.getsize(at("t.vcol"))
+    a("remove", names=["img/b.bin"])
     a("clean")
     assert os.path.getsize(at("t.vcol")) < size - 200000, (size, os.path.getsize(at("t.vcol")))
     assert a("read", name="again.txt", bytes_=True) == want["a.txt"]

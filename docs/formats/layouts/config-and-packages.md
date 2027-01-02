@@ -117,7 +117,7 @@ After a power cut there is the old or the new state, never a mixture. A commit c
 
     header 320 | list | files, each at a multiple of 4096, Config.vcol first | repair bytes
 
-Header as [Header](header.md#header): 51 = 1 (complete), **53 = 5**; 88 size; 96 number of files; 112, 144 digests of header and list; 176 SHA-256 of `02` and the digests of all files; 208 places of the repair bytes; 256 random id; 272 place of the list (320) and its size; the rest zero. List as [List: entries of 96 bytes, then the names](#list-entries-of-96-bytes-then-the-names), with these differences: names may have folders (`sales.versions/2.vcol`), every file has its digest, room = length, no two names are equal even when capitals do not count. Bytes that belong to nothing are zero.
+Header as [Header](header.md#header): 51 = 1 (complete), **53 = 5**; 88 size; 96 number of files; 112, 144 digests of header and list; 176 SHA-256 of `02` and the digests of all files; 208 places of the repair bytes; 256 random id; 272 place of the list (320) and its size; the rest zero. List as [in `Config.vcol`](#list-entries-of-160-bytes-then-the-names), with these differences: entries have 96 bytes, the first 96 of those there, and end before the uid; names may have folders (`sales.versions/2.vcol`), every file has its digest, room = length, no two names are equal even when capitals do not count. Bytes that belong to nothing are zero.
 
 Repair bytes: 5 percent, `--repair PCT` for another number, 0 for none.
 

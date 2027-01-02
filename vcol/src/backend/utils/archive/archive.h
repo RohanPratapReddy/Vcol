@@ -229,7 +229,8 @@ typedef struct { uint64_t groups_gone, groups_new, bytes_gone; } VacCleaned;
  * zeros (SPEC 20.6). Commits after each VAC_CLEAN_RUN raw bytes, so a crash loses little. Readers and other writers do not wait: when one came first, it begins that run again.
  * THE ORDER: tables cannot be dropped inside a transaction (db/db.h). So the new index is committed first, then the tables of the old groups are dropped. A crash in between leaves
  * groups that nothing names: the next run finds and drops them.
- * The file does not become shorter: vdb_vacuum does that, as for every database file, and copies the groups packed */
+ * The file does not become shorter: vdb_vacuum does that, as for every database file, and copies the groups packed. vac_close calls it for an archive up to 1 MiB that was changed or cleaned, when more
+ * than a quarter of it is not used any more and nobody else works with it */
 int vac_clean(Vac *a, VacCleaned *out, char *err, size_t errlen);     /* out may be NULL */
 /* packs the whole archive anew, as vac_create would, beside itself; compares every file; then takes its place. Needs the space of the new one. No handle of the caller may be open on it.
  * into: as another file, and this one stays; NULL: in its place */
