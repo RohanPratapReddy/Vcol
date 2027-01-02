@@ -74,7 +74,8 @@ export class Copying {
     this.done.update((n) => n + 1);
     if (!r) return false;
     const not = r.notes.length + (r.notes_more ?? 0);
-    const good = `${plural(r.files, 'file')} copied to ${w.called}${r.files && r.compared === r.files ? ' and compared' : ', not compared'}${r.left ? `, ${count(r.left)} left as ${r.left === 1 ? 'it was' : 'they were'}` : ''}`;
+    const as = r.left === 1 ? 'it was' : 'they were';
+    const good = r.files ? `${plural(r.files, 'file')} copied to ${w.called}${r.compared === r.files ? ' and compared' : ', not compared'}${r.left ? `, ${count(r.left)} left as ${as}` : ''}` : r.left ? `Nothing copied: ${count(r.left)} left as ${as}` : `Nothing copied to ${w.called}`;
     const lost = (r.lost ?? []).filter((l) => !l.startsWith(ALWAYS));
     const all = async (): Promise<unknown> => {
       const { CopiedWindow } = await import('./plan');
@@ -82,7 +83,7 @@ export class Copying {
     };
     if (not) await all();
     else if (!r.files && !r.left) this.shell.say(`Copied to ${w.called}`);
-    else if (r.left || lost.length) this.shell.say(r.files ? good : `Nothing copied: ${count(r.left)} left as ${r.left === 1 ? 'it was' : 'they were'}`, 'More', () => void all());
+    else if (r.left || lost.length) this.shell.say(good, 'More', () => void all());
     else this.shell.say(good);
     return true;
   }

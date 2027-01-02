@@ -19,7 +19,7 @@ const BOX = 'max-height: 190px; overflow: auto';
   imports: [Win, Choice, Tick],
   template: `
     <v-win [title]="'Copy ' + what() + ' to ' + called() + '?'" [width]="600" (closed)="shell.shut()">
-      <h3>Files whose name is there already</h3>
+      <h3 [style]="'margin: 0 0 10px'">Files whose name is there already</h3>
       <v-choice name="Files whose name is there already" [of]="ways" [(value)]="way" />
       <p class="small gap">Folders with the same name are joined.</p>
       <div class="gap"><v-tick [(value)]="compare" note="Takes about as long again.">read every copy again and compare it</v-tick></div>
@@ -53,7 +53,7 @@ export class RuleWindow {
   selector: 'v-copied',
   imports: [Win],
   template: `
-    <v-win [title]="not() ? plural(not(), 'thing') + (not() === 1 ? ' was not copied' : ' were not copied') : 'Copied'" [width]="640" (closed)="shell.shut()">
+    <v-win [title]="not() ? plural(not(), 'thing') + (not() === 1 ? ' was not copied' : ' were not copied') : r().files ? 'Copied' : 'Nothing was copied'" [width]="640" (closed)="shell.shut()">
       <p>{{ good() }}</p>
       @if (not()) {
         <div class="gap" [style]="box">
@@ -66,7 +66,7 @@ export class RuleWindow {
         </div>
       }
       @if (r().left_names?.length) {
-        <h3 class="gap">Left as they were</h3>
+        <h3 [style]="'margin: 20px 0 8px'">Left as they were</h3>
         <div [style]="box">
           @for (n of r().left_names; track $index) {
             <p class="lines">{{ n }}</p>
@@ -77,7 +77,7 @@ export class RuleWindow {
         </div>
       }
       @if (lost().length) {
-        <h3 class="gap">Not the same in the copy</h3>
+        <h3 [style]="'margin: 20px 0 8px'">Not the same in the copy</h3>
         @for (l of lost(); track l) {
           <p class="small">{{ l }}</p>
         }
