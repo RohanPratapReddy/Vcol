@@ -127,6 +127,7 @@ export class VersionUse extends Use {
     return this.link.use<Brief>('versions', at, { do: 'brief' }).catch(() => null);
   }
   show(at: Place, sort: Sort): VersionsPlace {
+    if (!this.open().has(keyOf(at))) this.shell.hush();
     let f = this.open().get(keyOf(at));
     if (!f) {
       f = new VersionsPlace(this, sort, at);

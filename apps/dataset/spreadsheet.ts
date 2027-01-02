@@ -183,6 +183,7 @@ export class DatasetUse extends Use {
   async openFile(at: Place): Promise<boolean> {
     if (!at.path.endsWith('.vcol') || !(await this.link.use<boolean>('pages', at, { do: 'is' }))) return false;
     if (this.d() && !(await this.shut())) return true;
+    this.shell.hush();
     const d = new Dataset(this.link, at);
     await d.load();
     this.d.set(d);

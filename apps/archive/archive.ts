@@ -177,6 +177,7 @@ export class ArchiveUse extends Use {
   async openFile(at: Place, strange = false): Promise<boolean> {
     if (!at.path.endsWith('.vcol') || !(await this.link.use<boolean>('archive', at, { do: 'is' }))) return false;
     if (this.archive() && !(await this.shut())) return true;
+    this.shell.hush();
     const a = new Archive(this.link, at);
     a.boxed.set(strange || (await this.foreign(at)));
     try {

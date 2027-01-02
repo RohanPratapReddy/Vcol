@@ -98,9 +98,9 @@ export class Care {
     const a = this.u().archive()!;
     if ((await ask(this.shell, `Pack ${a.name} anew?`, ['A second file is written first and takes its place only after the test.', 'So for a while both need room on the disk.'], [['Cancel'], ['Pack anew', true]])) !== 1) return;
     const before = a.info()!.size;
-    if (!(await this.shell.try(() => this.shell.job('archive', `Pack ${a.name} anew`, (stop, on) => a.ask({ do: 'repack' }, { stop, on: (p) => on(p.done, p.total) }))))) return;
+    if (!(await this.shell.try(() => this.shell.job('archive', `Pack ${a.name} anew`, (stop, on) => a.ask({ do: 'repack' }, { stop, on: (p) => on(p.done, p.total) }).then(() => true))))) return; // the answer itself is empty
     await this.u().again();
-    this.shell.say(before > a.info()!.size ? `${size(before - a.info()!.size)} smaller` : 'It was as small as it can be');
+    this.shell.say(before > a.info()!.size ? `${size(before)} before, ${size(a.info()!.size)} now` : 'It was as small as it can be');
   }
   /** Damaged files come out of a second copy, but only when that one is whole. */
   private async mend(): Promise<void> {

@@ -248,6 +248,11 @@ export class Shell {
     this.toast.set({ text, word, run });
     this.timer = window.setTimeout(() => this.toast.set(null), 8000);
   }
+  /** Another file is opened: what was said about the one of before goes with it. */
+  hush(): void {
+    clearTimeout(this.timer);
+    this.toast.set(null);
+  }
   /** Something went wrong: said once, and kept in the list below. */
   fail(e: unknown): void {
     if (e instanceof VcolError && e.quiet) return;

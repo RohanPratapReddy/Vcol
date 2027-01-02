@@ -211,6 +211,7 @@ export class ExplorerUse extends Use {
   async openFile(at: Place): Promise<boolean> {
     if (!at.path.endsWith('.vcol') || !(await this.link.use<boolean>('fs', at, { do: 'is' }))) return false;
     if (this.fs() && !(await this.shut())) return true;
+    this.shell.hush();
     const fs = new FileSystem(this.link, at);
     const notes = this.injector.get(Drops).of(at) ? null : new Notes(this.shell, this.link, at, 'files');
     await Promise.all([fs.load(), notes?.load()]);
