@@ -227,7 +227,7 @@ export class TwoSides {
   });
   constructor() {
     effect(() => {
-      if (this.shell.now() === this.page) this.u().status.set('Copying leaves the files where they are. You are asked first when something is in the way');
+      if (this.shell.now() === this.page) this.u().status.set('Copying leaves the files where they are. You say first what happens to names that are there already');
     });
     inject(DestroyRef).onDestroy(() => (this.u().sides.drawn = false));
   }

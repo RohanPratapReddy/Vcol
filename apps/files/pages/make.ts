@@ -67,7 +67,7 @@ export class MakeFs {
     const u = this.u();
     const copying = this.copying;
     if (!(await this.shell.try(() => u.openFile(at))) || !from) return;
-    if (await copying.start(u.id, { from: { folder: from.folder, path: aboveOf(from.path) }, names: [nameOf(from.path)], to: at, inside: '/', called: nameOf(at.path) })) await u.again();
+    if (await copying.start(u.id, { from: { folder: from.folder, path: aboveOf(from.path) }, names: [nameOf(from.path)], to: at, inside: '/', called: nameOf(at.path), fresh: true })) await u.again();
   }
   protected close(): void {
     void this.shell.close(this.thisPage, true);
