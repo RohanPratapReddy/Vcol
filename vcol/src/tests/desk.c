@@ -115,9 +115,9 @@ static void drives(void) {
     { const char *at = strstr(dir, "/"); char own[800]; snprintf(own, sizeof own, "%s/conf/mine.vcol", at && dir[0] == '/' ? dir + 1 : "x"); if (dir[0] == '/') { t = use(d, &g, 4, NULL, 910, own, "create"); OK(has(t, "of Vcol itself"), "never in Vcol's own folders"); } }
     /* copying: from one folder of the computer to another, and into a file system that lies there */
     char z[900], y[900]; snprintf(z, sizeof z, "%s/home/out2", dir); OK(!vu_mkdirs(z, e, sizeof e), "a folder"); Vfs *v = NULL; snprintf(y, sizeof y, "%s/home/fs.vcol", dir); OK(!vfs_make(y, VFS_LINUX, 0, e, sizeof e), "a file system");
-    t = go(d, &g, 901, "", 901, "out2", "{\"do\":\"plan\",\"names\":[\"b.txt\",\"in\"]}"); OK(has(t, "\"files\":2,\"folders\":1,\"bytes\":17"), "a plan"); snprintf(z, sizeof z, "%s/home/out2/b.txt", dir); OK(vu_exists(z) != 1, "nothing was written");
+    t = go(d, &g, 901, "", 901, "out2", "{\"do\":\"plan\",\"names\":[\"b.txt\"]}"); OK(has(t, "no such question"), "there is no preview"); snprintf(z, sizeof z, "%s/home/out2/b.txt", dir);
     t = go(d, &g, 901, "", 901, "out2", "{\"do\":\"copy\",\"names\":[\"b.txt\",\"in\"]}"); OK(has(t, "{\"files\":2,\"bytes\":17,\"compared\":2,\"left\":0,\"notes\":[]"), "copied"); OK(vu_exists(z) == 1, "it is there");
-    t = go(d, &g, 901, "", 901, "out2", "{\"do\":\"copy\",\"names\":[\"b.txt\"],\"there\":\"leave\",\"each\":{\"b.txt\":\"both\"}}"); OK(has(t, "{\"files\":1,"), "one by its name"); snprintf(z, sizeof z, "%s/home/out2/b (2).txt", dir); OK(vu_exists(z) == 1, "with a number");
+    t = go(d, &g, 901, "", 901, "out2", "{\"do\":\"copy\",\"names\":[\"b.txt\"],\"there\":\"leave\"}"); OK(has(t, "\"left\":1,") && has(t, "\"left_names\":[\"b.txt\"]"), "what stays is named"); t = go(d, &g, 901, "", 901, "out2", "{\"do\":\"copy\",\"names\":[\"b.txt\"],\"there\":\"both\"}"); OK(has(t, "{\"files\":1,"), "both"); snprintf(z, sizeof z, "%s/home/out2/b (2).txt", dir); OK(vu_exists(z) == 1, "with a number");
     t = go(d, &g, 901, "", 901, "fs.vcol", "{\"do\":\"copy\",\"names\":[\"in\"],\"inside\":\"/papers\"}"); OK(has(t, "{\"files\":1,\"bytes\":5,\"compared\":1"), "into a file system");
     t = go(d, &g, 901, "fs.vcol", 901, "out2", "{\"do\":\"copy\",\"names\":[\"/papers/in/deep.txt\"],\"out\":true}"); OK(has(t, "{\"files\":1,\"bytes\":5"), "and out of it");
     OK(!vfs_open(y, NULL, &v, e, sizeof e) && !vfs_close(v, e, sizeof e), "it is whole: %s", e);
@@ -127,7 +127,7 @@ static void drives(void) {
     t = use(d, &g, 36, "versions", 901, "b.txt", "{\"do\":\"init\"}"); OK(!strstr(t, "wrong"), "versions begin"); snprintf(z, sizeof z, "%s/home/b.txt", dir); v9_unlink(z);
     t = use(d, &g, 36, "versions", 0, "", "{\"do\":\"known\"}"); OK(has(t, "{\"folder\":901,\"path\":\"b.txt\",\"gone\":true}"), "a file that is gone is still known");
     OK(!vdk_page(d, say, &h, e, sizeof e) && !ask(d, 1, 2, NULL) && wait_for(&h, 1), "another page"); answers = 1;
-    t = go(d, &h, 901, "", 901, "out2", "{\"do\":\"plan\",\"names\":[\"A.txt\"]}"); OK(has(t, "\"files\":1"), "looking is enough for a plan"); t = go(d, &h, 901, "", 901, "out2", "{\"do\":\"copy\",\"names\":[\"A.txt\"]}"); OK(has(t, "only looks"), "and not for a copy"); t = go(d, &h, 901, "", 901, "fs.vcol", "{\"do\":\"copy\",\"names\":[\"A.txt\"],\"inside\":\"/\"}"); OK(has(t, "only looks"), "also not into a file there");
+    t = go(d, &h, 901, "", 901, "out2", "{\"do\":\"copy\",\"names\":[\"A.txt\"]}"); OK(has(t, "only looks"), "looking is not enough for a copy"); t = go(d, &h, 901, "", 901, "fs.vcol", "{\"do\":\"copy\",\"names\":[\"A.txt\"],\"inside\":\"/\"}"); OK(has(t, "only looks"), "also not into a file there");
     t = use(d, &h, 36, "pc", 901, "", "{\"do\":\"may\"}"); OK(has(t, "{\"change\":false}"), "begins with looking again");
     vdk_close(d); free(g.all.p); free(h.all.p);
 #endif

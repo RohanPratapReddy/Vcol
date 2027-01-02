@@ -386,7 +386,7 @@ typedef struct { char *name; uint64_t files, bytes; } PcTop;
 typedef struct { PcTop *t; size_t n, cap; } PcTops;
 static void pc_top_add(void *who, const char *name, uint64_t files, uint64_t bytes) { PcTops *l = (PcTops *)who; if (l->n == l->cap) l->t = (PcTop *)edit_xrealloc(l->t, (l->cap = l->cap ? 2 * l->cap : 64) * sizeof *l->t); l->t[l->n++] = (PcTop){pc_name_out(name), files, bytes}; }
 static int pc_top_cmp(const void *a, const void *b) { const PcTop *x = (const PcTop *)a, *y = (const PcTop *)b; return x->bytes != y->bytes ? x->bytes > y->bytes ? -1 : 1 : strcmp(x->name, y->name); }
-/* plan and copy: {"names":[whole names, or paths in `from`],"to":folder or a .vcol file,"inside":"/a","from":a .vcol file,"there","each","compare"} */
+/* copy: {"names":[whole names, or paths in `from`],"to":folder or a .vcol file,"inside":"/a","from":a .vcol file,"there","compare","cloud"} */
 static int pc_side(const char *file, int write, CpySide *s, char *err, size_t errlen) {
     memset(s, 0, sizeof *s); s->file = file;
     if (vac_is(file)) { VacOpen o; memset(&o, 0, sizeof o); o.flags = write ? VAC_WRITE : 0; s->kind = CPY_ARC; return vac_open(file, &o, &s->a, err, errlen); }
@@ -401,9 +401,10 @@ static char *pc_inside(int kind, const char *in) {                    /* "/a/b/"
 }
 static int cpy_there(const char *s) { return !s || !strcmp(s, "leave") ? CPY_LEAVE : !strcmp(s, "both") ? CPY_BOTH : !strcmp(s, "replace") ? CPY_REPLACE : !strcmp(s, "newer") ? CPY_NEWER : -1; }
 static void pc_tells(void *ctx, uint64_t done, uint64_t total) { v9_part_to((V9Part *)ctx, total ? (uint64_t)((double)done / (double)total * 1000) : 0); }
-static int pc_moves(LpOpt *p, int plan, WJBuf *out, char *err, size_t errlen) {
-    const char *from = lp_text(p, "from"), *to = lp_text(p, "to"), *inside = lp_text(p, "inside"), *there = lp_text(p, "there"); const int64_t l = ov_get(&p->d, p->x, "names"), each = ov_get(&p->d, p->x, "each"), cmp = ov_get(&p->d, p->x, "compare"); int rc = p->rc;
-    CpySide a, b; memset(&a, 0, sizeof a); memset(&b, 0, sizeof b); CpyWant w; memset(&w, 0, sizeof w); w.d = &p->d; w.each = each; w.there = cpy_there(there); w.plan = plan; w.compare = !(cmp >= 0 && p->d.node[cmp].t == WJ_FALSE); w.stop = v9_work ? v9_work->stop : NULL;
+static int pc_moves(LpOpt *p, WJBuf *out, char *err, size_t errlen) {
+    const char *from = lp_text(p, "from"), *to = lp_text(p, "to"), *inside = lp_text(p, "inside"), *there = lp_text(p, "there"); const int64_t l = ov_get(&p->d, p->x, "names"), cmp = ov_get(&p->d, p->x, "compare"); int rc = p->rc;
+    CpySide a, b; memset(&a, 0, sizeof a); memset(&b, 0, sizeof b); CpyWant w; memset(&w, 0, sizeof w); w.there = cpy_there(there); w.compare = !(cmp >= 0 && p->d.node[cmp].t == WJ_FALSE); w.stop = v9_work ? v9_work->stop : NULL;
+    { const char *cloud = lp_text(p, "cloud"); w.no_cloud = cloud && !strcmp(cloud, "leave"); }
     if (rc) return rc;
     if (!to || !*to || l < 0 || p->d.node[l].t != WJ_ARR || !p->d.node[l].n) return vu_fail(err, errlen, VU_E_ARG, "names and to are needed: what is copied, and where to");
     if (w.there < 0) return vu_fail(err, errlen, VU_E_ARG, "there: leave, both, replace or newer");
@@ -419,20 +420,20 @@ static int pc_moves(LpOpt *p, int plan, WJBuf *out, char *err, size_t errlen) {
         name[n++] = rel;
     }
     if (!rc) { if (from) { if (!(rc = pc_side(from, 0, &a, err, errlen))) a.base = vu_dup("", 0); } else { a.kind = CPY_DRIVE; a.root = ra; a.base = vu_dup("", 0); } }
-    if (!rc) { if (file) { if (!(rc = pc_side(to, !plan, &b, err, errlen))) b.base = pc_inside(b.kind, inside ? inside : ""); } else if (!(rb = pcs_real(to))) rc = pc_no(errno, to, err, errlen); else { b.kind = CPY_DRIVE; b.root = rb; b.base = vu_dup("", 0); } }
+    if (!rc) { if (file) { if (!(rc = pc_side(to, 1, &b, err, errlen))) b.base = pc_inside(b.kind, inside ? inside : ""); } else if (!(rb = pcs_real(to))) rc = pc_no(errno, to, err, errlen); else { b.kind = CPY_DRIVE; b.root = rb; b.base = vu_dup("", 0); } }
     V9Part part; v9_part_begin(&part, "copying", 1000); w.tell = pc_tells; w.ctx = &part; if (!rc) rc = cpy_go(&w, &a, &b, name, n, out, err, errlen); v9_part_end(&part);
     pc_side_end(&a, &rc, err, errlen); pc_side_end(&b, &rc, err, errlen); for (uint64_t k = 0; k < n; k++) free(name[k]);
     free(name); free(ra); free(rb); return rc;
 }
 int vcol_pc(const char *json, uint64_t n, WJBuf *out, char *err, size_t errlen) {
     if (!json || !out) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
-    LpOpt p; int rc = lp_open(&p, json, n, " do path hidden most next deep again names from to inside there each compare ", err, errlen); if (rc) return rc;
+    LpOpt p; int rc = lp_open(&p, json, n, " do path hidden most next deep again names from to inside there compare cloud ", err, errlen); if (rc) return rc;
     const char *what = lp_text(&p, "do"), *path = lp_text(&p, "path"), *next = lp_text(&p, "next"); const int64_t h = ov_get(&p.d, p.x, "hidden"), d = ov_get(&p.d, p.x, "deep"), a = ov_get(&p.d, p.x, "again"); char *root = NULL, *rel = NULL; out->n = 0;
 #define PC_YES(v) ((v) >= 0 && p.d.node[v].t == WJ_TRUE)
-    if (p.rc) rc = p.rc; else if (!what) rc = vu_fail(err, errlen, VU_E_ARG, "do: drives, list, info, size, plan or copy");
-    else if (!strcmp(what, "plan") || !strcmp(what, "copy")) rc = pc_moves(&p, *what == 'p', out, err, errlen);
+    if (p.rc) rc = p.rc; else if (!what) rc = vu_fail(err, errlen, VU_E_ARG, "do: drives, list, info, size or copy");
+    else if (!strcmp(what, "copy")) rc = pc_moves(&p, out, err, errlen);
     else if (!strcmp(what, "drives")) pc_places(out, PC_YES(a), PC_SILENT_MS + 200, 1);
-    else if (strcmp(what, "list") && strcmp(what, "info") && strcmp(what, "size")) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: drives, list, info, size, plan or copy", what);
+    else if (strcmp(what, "list") && strcmp(what, "info") && strcmp(what, "size")) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: drives, list, info, size or copy", what);
     else if (!path || !*path) rc = vu_fail(err, errlen, VU_E_ARG, "which path?");
     else if (!(rc = pc_split(path, *what != 'i', &root, &rel, err, errlen))) {
         if (*what == 'l') { PcWant w; memset(&w, 0, sizeof w); const int64_t m = vj_int(&p.d, p.x, "most", 1000); w.most = m > 0 ? (uint64_t)m : 1000; w.hidden = PC_YES(h); w.next = next; if (!(rc = pc_list(root, rel, &w, out, err, errlen))) vu_s(out, "}"); }

@@ -890,7 +890,7 @@ def drives(d):                           # in a browser: the folders of the serv
     assert [x["name"] for x in l][:2] == ["in", "a.txt"] and not {".hidden", "out"} & {x["name"] for x in l}, l
     assert Use(p, "pc", "a.txt")("info")["size"] == 5 and Use(p, "pc", "in")("size")["bytes"] == 3
     for f in 901, 910, 950, 999:
-        for of, ask in ("pc", {"do": "list"}), ("pc", {"do": "info"}), ("pc", {"do": "size"}), ("pc", {"do": "plan", "names": ["passwd"]}), ("pc", {"do": "copy", "names": ["passwd"]}), ("file", {"do": "facts"}), ("file", {"do": "below"}):
+        for of, ask in ("pc", {"do": "list"}), ("pc", {"do": "info"}), ("pc", {"do": "size"}), ("pc", {"do": "copy", "names": ["passwd"]}), ("file", {"do": "facts"}), ("file", {"do": "below"}):
             try:
                 r = Use(p, of, "etc" if of == "file" else "", folder=f)(**ask)
             except Exception as e:

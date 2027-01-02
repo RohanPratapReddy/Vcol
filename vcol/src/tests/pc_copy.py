@@ -103,9 +103,6 @@ try:
 
     # ---- drive to drive
     os.makedirs(at("to"))
-    p = copy("--plan", at("src"), at("to"))
-    check(p["files"] == nfiles and p["there"] == [] and p["cannot"] == [] and p["room"] > 0, "plan", p)
-    check(os.listdir(at("to")) == [], "plan writes nothing")
     r = copy(at("src"), at("to"))
     check(r["files"] == nfiles and r["compared"] >= nfiles - (not WIN) and r["left"] == 0 and r["notes"] == [], "copy", r)
     same(at("src"), at("to/src"), "drive to drive")
@@ -120,8 +117,9 @@ try:
     put("to/src/a.txt", b"mine", T + 500)
     r = copy(at("src"), at("to"))
     check(r["files"] == 0 and r["left"] == nfiles + 3 * linked and open(at("to/src/a.txt"), "rb").read() == b"mine", "leave", r)
-    p = copy("--plan", at("src"), at("to"), "--there", "newer")
-    check(p["files"] == 0 and "src/a.txt" in p["there"], "newer: nothing is", p)
+    check("src/a.txt" in r["left_names"], "what stays is named", r)
+    r = copy(at("src"), at("to"), "--there", "newer")
+    check(r["files"] == 0 and "src/a.txt" in r["left_names"], "newer: nothing is", r)
     r = copy(at("src/a.txt"), at("to/src"), "--there", "both")
     check(open(at("to/src/a (2).txt"), "rb").read() == b"hello" and open(at("to/src/a.txt"), "rb").read() == b"mine", "both", r)
     r = copy(at("src/a.txt"), at("to/src"), "--there", "replace")
@@ -141,6 +139,10 @@ try:
     check(r["left"] == 1 and open(at("clash/src"), "rb").read() == b"a file", "a file where a folder goes", r)
     r = copy(at("src"), at("clash"), "--there", "replace", good=False)
     check(any("a file with this name" in x["error"] for x in r["notes"]) and os.path.isfile(at("clash/src")), "never a folder over a file", r)
+    r = copy(at("src"), at("clash"), "--there", "both", good=False)
+    check(any("a file with this name" in x["error"] for x in r["notes"]) and os.listdir(at("clash")) == ["src"], "no folder gets another name by itself", r)
+    put("self/in/x", b"1"); r = copy(at("self/in"), at("self"), "--there", "both")
+    check(os.listdir(at("self")) == ["in"], "nor one that is copied onto itself", r)
     os.utime(at("src"), (T + 99, T + 99))
 
     if not WIN:                                                       # what cannot be copied is named, and the rest comes
@@ -157,15 +159,13 @@ try:
     # ---- file system and archive, there and back
     vcol("fs", at("office.vcol"), "make")
     vcol("archive", at("box.vcol"), "pack", at("clash"))
+    os.makedirs(at("tiny")); put("tiny/x", b"thirty bytes of text, so to say"); vcol("archive", at("tiny.vcol"), "pack", at("tiny")); vcol("archive", at("tiny.vcol"), "test")
+    check(os.path.getsize(at("tiny.vcol")) < 20000, "a small archive is small", os.path.getsize(at("tiny.vcol")))
     for f in ("office.vcol", "box.vcol"):
-        p = copy("--plan", at("src"), at(f), "--inside", "/papers/2026")
-        check(p["files"] == nfiles and p["cannot"] == [], "plan " + f, p)
         r = copy(at("src"), at(f), "--inside", "/papers/2026")
         check(r["files"] == nfiles and r["compared"] >= nfiles - (not WIN) and r["notes"] == [], "into " + f, r)
         back = "back-" + f
         os.makedirs(at(back))
-        p = copy("--plan", "--from", at(f), "/papers/2026/src", at(back))
-        check(p["files"] == nfiles, "plan out of " + f, p)
         r = copy("--from", at(f), "/papers/2026/src", at(back))
         check(r["files"] == nfiles and r["notes"] == [], "out of " + f, r)
         same(at("src"), at(back, "src"), "there and back: " + f)

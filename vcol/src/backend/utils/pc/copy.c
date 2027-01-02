@@ -1,6 +1,8 @@
 /* copy.c: files and folders between drives, archives and Vcol file systems (design: .dmp/design/this-computer.md, 5). Part of pc.c.
  *
- * Five ways: drive to drive, drive to archive, drive to file system, and the two ways back. cpy_go looks at everything first (cpy_scan) and writes nothing meanwhile; with `plan` that is all it does.
+ * Five ways: drive to drive, drive to archive, drive to file system, and the two ways back. cpy_go lists everything first (cpy_scan), then writes.
+ * What happens to names that are there is one rule for all, given with the order. On purpose there is no preview of what would go wrong with a choice for it, and no folder gets another name by itself
+ * (US 7,774,322, claims 1, 11 and 13): what was not copied is said at the end.
  *
  * ON A DRIVE every file is written under a name of its own (.vcol.part-<16 hex digits>, which the next start of Vcol removes when this one is killed: utils/os/made.c), is flushed, read again and compared, and only then gets
  * its name, with a call that never replaces anything nobody spoke of. IN A FILE SYSTEM and IN AN ARCHIVE the same is true by their commits; a file of more than CPY_WHOLE bytes that goes into a file system in the place of
@@ -23,7 +25,7 @@
 enum { CPY_DRIVE, CPY_ARC, CPY_FS };
 enum { CPY_LEAVE, CPY_BOTH, CPY_REPLACE, CPY_NEWER };
 typedef struct { int kind; const char *root; char *base; Vac *a; Vfs *v; const char *file; } CpySide;      /* base: the folder below root (drive), "a/b" (archive, "" the top), "/a/b" (file system). file: of the archive or file system */
-typedef struct { const WJDoc *d; int64_t each; int there, compare, plan, no_cloud; PcTell tell; void *ctx; const volatile int *stop; } CpyWant;
+typedef struct { int there, compare, no_cloud; PcTell tell; void *ctx; const volatile int *stop; } CpyWant;
 enum { CPY_DO, CPY_LEFT, CPY_NO, CPY_DONE };
 typedef struct {
     char *src, *to; uint64_t size, dev, ino, tsize; int64_t ns; int letters; uint32_t up; uint8_t kind, act, there, cloud, holes, readable, top, whole, many, attrs;      /* up: the folder it is in, from 1. there: 1 the same kind is there, 2 something else. whole: copied with all that belongs to it. many: the file has more names */
@@ -35,7 +37,7 @@ typedef struct { CpyItem *i; char part[32]; int fd; uint64_t n; uint8_t sha[32];
 typedef struct {
     const CpyWant *w; CpySide from, to; CpyItem *it; uint64_t n, cap; char *err; size_t errlen;
     int win, fat, icase; char system[32]; uint64_t room; int room_known;      /* of the target */
-    uint64_t files, folders, bytes, links, cloud_files, cloud_bytes, left, compared, done_files, done_bytes, work, at, told; CpyWhys there, cannot, notes; uint32_t lost; CpySet names; struct { uint64_t dev, ino, at; } *twin; uint64_t ntwin, ctwin; uint64_t to_dev, to_ino; char *to_real;
+    uint64_t files, bytes, compared, done_files, done_bytes, work, at, told; CpyWhys left, cannot, notes; uint32_t lost; CpySet names; struct { uint64_t dev, ino, at; } *twin; uint64_t ntwin, ctwin; uint64_t to_dev, to_ino; char *to_real;
     PcDir dir; char *dir_of; int dir_ok; CpyLate late[CPY_LATE]; uint32_t nlate; uint64_t late_bytes; uint8_t *buf;                /* the folder of the drive that is written to */
 } Cpy;
 enum { CPY_L_RIGHTS = 1, CPY_L_ATTRS = 2, CPY_L_EFS = 4, CPY_L_OWNER = 8, CPY_L_ACL = 16, CPY_L_VERSIONS = 32, CPY_L_NAMES = 64 };
@@ -73,7 +75,7 @@ typedef struct { int kind; uint64_t size; int64_t ns; uint64_t dev, ino; } CpyTh
 static char *cpy_join(const char *base, const char *rel) { return !*base ? vu_dup(rel, strlen(rel)) : !strcmp(base, "/") ? vu_join("/", rel) : vu_path(base, rel); }
 static int cpy_dir(Cpy *c, const char *up) {                          /* the folder `up` below the base, open. errno */
     if (c->dir_ok && !strcmp(c->dir_of, up)) return 0;
-    if (c->dir_ok) { if (!c->w->plan) pcs_settle(&c->dir); pcs_shut(&c->dir); c->dir_ok = 0; }
+    if (c->dir_ok) { pcs_settle(&c->dir); pcs_shut(&c->dir); c->dir_ok = 0; }
     free(c->dir_of); c->dir_of = vu_dup(up, strlen(up)); char *p = *up ? cpy_join(c->to.base, up) : vu_dup(c->to.base, strlen(c->to.base)); const int rc = pcs_dir(c->to.root, p, &c->dir), e = errno; free(p); c->dir_ok = !rc; errno = e; return rc;
 }
 static int cpy_look(Cpy *c, const char *rel, CpyThere *t) {           /* -1: errno, or the message in c->err with errno 0 */
@@ -97,8 +99,8 @@ static const char *cpy_name_no(const Cpy *c, const char *s, size_t n) {      /* 
     if ((c->win || PC_MAC_NAMES) && !vk()->utf8((const uint8_t *)s, n)) return "this name is no Unicode, and the drive can have nothing else";
     return c->win ? pc_not_win(s, n) : NULL;
 }
-static char *cpy_number(Cpy *c, const char *rel, int folder) {        /* "a/b.txt" -> "a/b (2).txt", the first that is free. NULL with errno */
-    const char *s = strrchr(rel, '/'), *name = s ? s + 1 : rel, *dot = folder ? NULL : strrchr(name, '.'); const size_t n = strlen(rel), head = dot && dot > name ? (size_t)(dot - rel) : n; char *o = (char *)edit_xmalloc(n + 32);
+static char *cpy_number(Cpy *c, const char *rel) {                    /* of a file: "a/b.txt" -> "a/b (2).txt", the first that is free. NULL with errno */
+    const char *s = strrchr(rel, '/'), *name = s ? s + 1 : rel, *dot = strrchr(name, '.'); const size_t n = strlen(rel), head = dot && dot > name ? (size_t)(dot - rel) : n; char *o = (char *)edit_xmalloc(n + 32);
     for (uint32_t k = 2; k < 100000; k++) {
         CpyThere t; snprintf(o, n + 32, "%.*s (%u)%s", (int)head, rel, k, rel + head); if (cpy_in(&c->names, cpy_hash(c, o), 0)) continue;
         if (cpy_look(c, o, &t)) { free(o); return NULL; }
@@ -109,11 +111,6 @@ static char *cpy_number(Cpy *c, const char *rel, int folder) {        /* "a/b.tx
 
 /* ================================================================ looking at everything */
 
-static int cpy_each(const Cpy *c, const char *rel) {                  /* what is done when it is there already */
-    static const char *const w[] = {"leave", "both", "replace", "newer"}; if (c->w->each < 0) return c->w->there;
-    char *as = pc_rel_out(rel), *s = vj_dup(c->w->d, ov_get(c->w->d, c->w->each, as)); int how = c->w->there; for (int k = 0; s && k < 4; k++) if (!strcmp(s, w[k])) how = k;
-    free(as); free(s); return how;
-}
 /* one more thing: may it be there, is something there, what is done then. Takes src. -> its number from 1, when something can be put below it; 0: no; < 0: the end */
 static int64_t cpy_add(Cpy *c, char *src, const char *name, CpyItem x) {
     if (c->n >= CPY_MOST) { free(src); return vu_fail(CPY_ERR, VU_E_LIMIT, "more than %llu files at once: copy the folders in it one by one", VU_U(CPY_MOST)); }
@@ -125,20 +122,18 @@ static int64_t cpy_add(Cpy *c, char *src, const char *name, CpyItem x) {
     if (!no && c->to.kind == CPY_ARC) { char *p = cpy_join(c->to.base, x.to), e[200]; if (vac_path_ok(p, e, sizeof e)) no = "an archive cannot have this path"; free(p); }
     if (!no && !(up && !up->there && !up->whole) && cpy_look(c, x.to, &t)) { if (!errno) { free(x.src); free(x.to); return VU_E_OTHER; } cpy_says(errno, why, sizeof why); no = why; }
     if (!no && t.kind >= 0) {
-        x.there = t.kind == x.kind ? 1 : 2; x.tsize = t.size; const int how = cpy_each(c, x.to), self = c->from.kind == CPY_DRIVE && x.ino && t.ino == x.ino && t.dev == x.dev;
-        if (x.kind != PC_FOLDER || x.there == 2 || self) cpy_why(&c->there, x.to, NULL);
-        if (how == CPY_BOTH && (x.kind != PC_FOLDER || x.there == 2 || self)) { char *o = cpy_number(c, x.to, x.kind == PC_FOLDER); if (!o) { if (!errno) { free(x.src); free(x.to); return VU_E_OTHER; } cpy_says(errno, why, sizeof why); no = why; } else { free(x.to); x.to = o; x.there = 0; } }
+        x.there = t.kind == x.kind ? 1 : 2; x.tsize = t.size; const int how = c->w->there, self = c->from.kind == CPY_DRIVE && x.ino && t.ino == x.ino && t.dev == x.dev;
+        if (how == CPY_BOTH && x.kind != PC_FOLDER) { char *o = cpy_number(c, x.to); if (!o) { if (!errno) { free(x.src); free(x.to); return VU_E_OTHER; } cpy_says(errno, why, sizeof why); no = why; } else { free(x.to); x.to = o; x.there = 0; } }
         else if (self) x.act = CPY_LEFT;
         else if (x.there == 2) { if (how == CPY_LEAVE) x.act = CPY_LEFT; else no = t.kind == PC_FOLDER ? "a folder with this name is there" : x.kind == PC_FOLDER ? "a file with this name is there" : "a link with this name is there"; }
         else if (x.kind != PC_FOLDER && (how == CPY_LEAVE || (how == CPY_NEWER && x.ns <= t.ns + 2000000000ll))) x.act = CPY_LEFT;      /* FAT knows times of two seconds */
         else if (x.kind == PC_LINK) no = "a link with this name is there";
     }
-    if (!no && x.cloud && x.kind == PC_FILE && c->w->no_cloud && x.act == CPY_DO) { x.act = CPY_LEFT; c->cloud_files++; c->cloud_bytes += x.size; }
+    if (!no && x.cloud && x.kind == PC_FILE && c->w->no_cloud && x.act == CPY_DO) x.act = CPY_LEFT;
     if (!no && cpy_in(&c->names, cpy_hash(c, x.to), 1)) no = c->icase ? "its name differs only in capitals from that of another one, and the target does not tell them apart" : "another one of the chosen has the same name";
     if (no) { x.act = CPY_NO; cpy_why(&c->cannot, x.to, no); }
-    if (x.act == CPY_DO && x.kind != PC_FILE) { if (x.kind == PC_FOLDER) c->folders++; else c->links++; }
-    if (x.act == CPY_DO && x.kind == PC_FILE) { c->files++; c->bytes += x.size; if (x.cloud) { c->cloud_files++; c->cloud_bytes += x.size; } }
-    if (x.act == CPY_LEFT) c->left++;
+    if (x.act == CPY_DO && x.kind == PC_FILE) { c->files++; c->bytes += x.size; }
+    if (x.act == CPY_LEFT) cpy_why(&c->left, x.to, NULL);
     if (c->n == c->cap) c->it = (CpyItem *)edit_xrealloc(c->it, (size_t)(c->cap = c->cap ? 2 * c->cap : 256) * sizeof *c->it);
     c->it[c->n++] = x; if (c->w->tell && !(c->n & 1023)) c->w->tell(c->w->ctx, c->n, 0);
     return x.act == CPY_DO && x.kind == PC_FOLDER ? (int64_t)c->n : 0;
@@ -536,7 +531,7 @@ static int cpy_go(const CpyWant *w, const CpySide *from, const CpySide *to, char
         char e[300]; if (to->kind == CPY_ARC) { VacEntry x; rc = vac_path_ok(to->base, err, errlen); if (!rc && !vac_stat(to->a, to->base, &x, e, sizeof e) && x.kind != VAC_FOLDER) rc = vu_fail(err, errlen, VU_E_ARG, "%s is no folder", to->base); }
         else {
             VfsEntry x; const int no = vfs_stat(to->v, to->base, &x, e, sizeof e); if (!no && x.kind != VFS_FOLDER) rc = vu_fail(err, errlen, VU_E_ARG, "%s is no folder", to->base); else if (no && no != VU_E_NOTFOUND) rc = vu_fail(err, errlen, no, "%s", e);
-            if (no == VU_E_NOTFOUND && !w->plan) for (const char *s = strchr(to->base + 1, '/');; s = strchr(s + 1, '/')) { char *p = vu_dup(to->base, s ? (size_t)(s - to->base) : strlen(to->base)); VfsItem i; memset(&i, 0, sizeof i); i.kind = VFS_FOLDER; i.path = p; i.letters = -1; rc = vfs_many(to->v, &i, 1, NULL, err, errlen); free(p); if (rc || !s) break; }
+            if (no == VU_E_NOTFOUND) for (const char *s = strchr(to->base + 1, '/');; s = strchr(s + 1, '/')) { char *p = vu_dup(to->base, s ? (size_t)(s - to->base) : strlen(to->base)); VfsItem i; memset(&i, 0, sizeof i); i.kind = VFS_FOLDER; i.path = p; i.letters = -1; rc = vfs_many(to->v, &i, 1, NULL, err, errlen); free(p); if (rc || !s) break; }
         }
     }
     free(dir);
@@ -546,13 +541,12 @@ static int cpy_go(const CpyWant *w, const CpySide *from, const CpySide *to, char
         else { while (from->kind == CPY_ARC && *s == '/') s++; if (from->kind == CPY_FS && *s != '/') rc = vu_fail(err, errlen, VU_E_ARG, "a path in it begins with /"); else rc = cpy_scan_vcol(&c, s, 0, 0); }
     }
     if (to->kind == CPY_ARC) c.lost |= CPY_L_ATTRS;
-    if (!rc && !w->plan) rc = cpy_write(&c);
+    if (!rc) rc = cpy_write(&c);
     if (!rc) {
-        if (w->plan) { vu_f(out, "{\"files\":%llu,\"folders\":%llu,\"bytes\":%llu,\"links\":%llu,\"left\":%llu,\"room\":%llu,\"cloud\":{\"files\":%llu,\"bytes\":%llu}", VU_U(c.files), VU_U(c.folders), VU_U(c.bytes), VU_U(c.links), VU_U(c.left), VU_U(c.room), VU_U(c.cloud_files), VU_U(c.cloud_bytes)); cpy_list(out, "there", NULL, NULL, &c.there); cpy_list(out, "cannot", "name", "why", &c.cannot); }
-        else { vu_f(out, "{\"files\":%llu,\"bytes\":%llu,\"compared\":%llu,\"left\":%llu", VU_U(c.done_files), VU_U(c.done_bytes), VU_U(c.compared), VU_U(c.left)); CpyWhys all = {NULL, 0}; for (int z = 0; z < 2; z++) { const CpyWhys *l = z ? &c.notes : &c.cannot; for (uint64_t k = 0; k < l->n && k < CPY_TELL; k++) cpy_why(&all, l->l[k].name, l->l[k].why); if (l->n > CPY_TELL) all.n += l->n - CPY_TELL; } cpy_list(out, "notes", "path", "error", &all); cpy_why_free(&all); }
+        { vu_f(out, "{\"files\":%llu,\"bytes\":%llu,\"compared\":%llu,\"left\":%llu", VU_U(c.done_files), VU_U(c.done_bytes), VU_U(c.compared), VU_U(c.left.n)); CpyWhys all = {NULL, 0}; for (int z = 0; z < 2; z++) { const CpyWhys *l = z ? &c.notes : &c.cannot; for (uint64_t k = 0; k < l->n && k < CPY_TELL; k++) cpy_why(&all, l->l[k].name, l->l[k].why); if (l->n > CPY_TELL) all.n += l->n - CPY_TELL; } cpy_list(out, "notes", "path", "error", &all); cpy_why_free(&all); if (c.left.n) cpy_list(out, "left_names", NULL, NULL, &c.left); }
         vu_s(out, ",\"lost\":["); int some = 0; for (size_t k = 0; k < sizeof cpy_lost / sizeof *cpy_lost; k++) if (c.lost >> k & 1) { if (some++) vu_s(out, ","); vu_q(out, cpy_lost[k]); } vu_s(out, "]}");
     }
-    if (c.dir_ok) { if (!w->plan) pcs_settle(&c.dir); pcs_shut(&c.dir); }
+    if (c.dir_ok) { pcs_settle(&c.dir); pcs_shut(&c.dir); }
     for (uint64_t k = 0; k < c.n; k++) { free(c.it[k].src); free(c.it[k].to); }
-    free(c.it); free(c.dir_of); free(c.buf); free(c.names.h); free(c.twin); free(c.to_real); cpy_why_free(&c.there); cpy_why_free(&c.cannot); cpy_why_free(&c.notes); return rc;
+    free(c.it); free(c.dir_of); free(c.buf); free(c.names.h); free(c.twin); free(c.to_real); cpy_why_free(&c.left); cpy_why_free(&c.cannot); cpy_why_free(&c.notes); return rc;
 }

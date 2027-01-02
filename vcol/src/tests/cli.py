@@ -1490,7 +1490,7 @@ def viewers(v):
 def parted_versions(v):
     """a version that is stored as what changed, of an archive and of a database with a partitioned table, as a file of its own"""
     os.makedirs(v.path("one")), os.makedirs(v.path("two"))
-    v.write("one/a.log", "one\n")
+    v.write("one/a.log", os.urandom(60000))      # a very small archive would be stored whole: that takes less than its changes
     v.write("two/b.log", "two\n")
     v("archive", "b.vcol", "pack", "one")
     v("ver", "b.vcol", "init")

@@ -2955,6 +2955,7 @@ static void vak_unlink(const char *tmp) {
     static const char *const ends[] = {"", ".lock", ".readers", ".readers.next", ".wal", ".wal.new", ".commit"};
     for (size_t k = 0; k < sizeof ends / sizeof *ends; k++) { char *p = lock_path(tmp, ends[k]); sys_unlink(p); free(p); }
 }
+#define VAK_SMALL (1u << 20)
 /* tmp: a new file, removed again when it fails */
 static int vak_make(const char *tmp, const char *dir, Vac *src, const VacPack *o, VacReport *report, char *err, size_t errlen) {
     VacOpen how;
@@ -3015,8 +3016,16 @@ static int vak_make(const char *tmp, const char *dir, Vac *src, const VacPack *o
         op = NULL;
     }
     if (!rc && dropped) rc = vac_clean(a, NULL, err, errlen);         /* the pieces of a large file that changed while it was read */
+    VacInfo room;
+    const int spare = !rc && !vac_info(a, &room, NULL, 0) && room.size <= VAK_SMALL && room.dead > room.size / 8;
     if (a) { char e[200]; const int r = vac_close(a, e, sizeof e); if (!rc && r) rc = vu_fail(err, errlen, r, "%s", e); }
     if (in) vap_in_free(in, nin);
+    /* a small archive: what its making left behind, one old index for each step, can be more than all that is in it. So it is given back, before the proof */
+    if (!rc && spare) {
+        d = NULL; rc = vdb_open(tmp, &dopt, &d, err, errlen);
+        if (!rc) rc = vdb_vacuum(d, NULL, err, errlen);
+        if (d) { char e[200]; const int r = vdb_close(d, e, sizeof e); if (!rc && r) rc = vu_fail(err, errlen, r, "%s", e); }
+    }
     vao_free(op); vap_free(&j);
     /* the proof: from the file, as somebody else would read it */
     if (!rc) {
