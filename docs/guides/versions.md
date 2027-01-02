@@ -75,7 +75,7 @@ $ vcol ver letter.txt back 1
 as in version 1, and that is version 3 now
 ```
 
-Going back loses nothing: changes that were not kept yet become a version first. `export 2 new.txt` writes a version into another file, `compare 1 2` shows lines or pages, `drop 2` removes the content of a version.
+Going back loses nothing: changes that were not kept yet become a version first. `export 2 new.txt` writes a version into another file, `compare 1 2` shows the changed lines of a text and only says that it is different for everything else, `drop 2` removes the content of a version.
 
 After you have given the file another name, `vcol ver note.txt follow letter.txt` brings its versions along. There are no branches for such files.
 

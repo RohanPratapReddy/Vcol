@@ -82,11 +82,13 @@ static const char *use(VdkDesk *d, Page *g, uint32_t kind, const char *of, uint6
     *got = 0; if (ask(d, ++last_id, kind, &b) || !wait_for(g, ++answers)) return "nothing came";
     pthread_mutex_lock(&g->mu); uint64_t n = 0; for (uint64_t k = from; k < g->all.n && n < sizeof got - 1; k++) got[n++] = g->all.p[k] ? (char)g->all.p[k] : ' '; got[n] = 0; pthread_mutex_unlock(&g->mu); return got;
 }
+#if defined(_WIN32) || defined(__APPLE__)                            /* pipes and odd names; on macOS the window does not show drives yet */
+static void drives(void) {}
+#else
 static const char *go(VdkDesk *d, Page *g, uint64_t folder, const char *path, uint64_t to, const char *as, const char *say_) { into = to; in_it = as; const char *t = use(d, g, 36, "pc", folder, path, say_); in_it = NULL; return t; }
 static int has(const char *t, const char *what) { const int yes = strstr(t, what) != NULL; if (!yes) printf("  '%s' is not in: %.700s\n", what, t); return yes; }
 static void put(const char *name, const char *bytes) { char p[900]; snprintf(p, sizeof p, "%s/home/%s", dir, name); FILE *f = v9_fopen(p, "wb"); OK(f && fwrite(bytes, 1, strlen(bytes), f) == strlen(bytes), "%s", name); if (f) fclose(f); }
 static void drives(void) {
-#if !defined(_WIN32) && !defined(__APPLE__)
     VdkDesk *d = NULL; int locked = 9; static Page g, h; char p[900], q[1000]; const char *t; WJBuf b = {0}; page(&g); page(&h); answers = 0;
     make("home", "data.vcol"); snprintf(p, sizeof p, "%s/home/in", dir); OK(!vu_mkdirs(p, e, sizeof e), "a folder"); put(".hidden", "h"); put("b.txt", "twelve bytes"); put("A.txt", "x"); put("c:d .txt", "odd"); put("no\xff.txt", "bytes"); put("in/deep.txt", "12345");
     snprintf(q, sizeof q, "%s/home/away", dir); OK(!symlink("in", q), "a link"); snprintf(q, sizeof q, "%s/home/out", dir); OK(!symlink("/usr", q), "a link out"); snprintf(q, sizeof q, "%s/home/pipe", dir); OK(!mkfifo(q, 0600), "a pipe"); snprintf(q, sizeof q, "%s/home", dir); setenv("HOME", q, 1);
@@ -130,8 +132,8 @@ static void drives(void) {
     t = go(d, &h, 901, "", 901, "out2", "{\"do\":\"copy\",\"names\":[\"A.txt\"]}"); OK(has(t, "only looks"), "looking is not enough for a copy"); t = go(d, &h, 901, "", 901, "fs.vcol", "{\"do\":\"copy\",\"names\":[\"A.txt\"],\"inside\":\"/\"}"); OK(has(t, "only looks"), "also not into a file there");
     t = use(d, &h, 36, "pc", 901, "", "{\"do\":\"may\"}"); OK(has(t, "{\"change\":false}"), "begins with looking again");
     vdk_close(d); free(g.all.p); free(h.all.p);
-#endif
 }
+#endif
 static void users(void) {
     VslKey *k = NULL; VucStore *u = NULL; VdkDesk *d = NULL; int locked = 0; static Page g; WJBuf b = {0}; page(&g);
     OK(!vsl_key_password(&k, "the right password 1", e, sizeof e) && !vuc_open(&u, k, VUC_CREATE, e, sizeof e) && !vuc_close(u, e, sizeof e), "a file of users"); vsl_key_free(k);

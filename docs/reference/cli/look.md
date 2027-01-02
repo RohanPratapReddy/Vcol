@@ -646,7 +646,7 @@ vcol pc copy --from office.vcol /papers ~/back             and out of it
 ```
 
 What is there already stays as it is: --there both (a number is added), replace, or newer says otherwise.
-Links are named and not followed. size does not go into another drive that begins inside of a folder.
+Links are copied as links and not followed. size does not go into another drive that begins inside of a folder.
 
 | Option | Meaning |
 |---|---|

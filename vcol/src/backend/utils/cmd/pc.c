@@ -10,7 +10,7 @@ static const char c_pc_help[] =
     "  vcol pc copy a.pdf b.pdf office.vcol --inside /papers      into an archive or a file system\n"
     "  vcol pc copy --from office.vcol /papers ~/back             and out of it\n\n"
     "What is there already stays as it is: --there both (a number is added), replace, or newer says otherwise.\n"
-    "Links are named and not followed. size does not go into another drive that begins inside of a folder.";
+    "Links are copied as links and not followed. size does not go into another drive that begins inside of a folder.";
 
 /* one answer of vcol_pc, read. x: the object. free(*q) and wj_free */
 static int c_pc_ask(WJBuf *q, WJBuf *out, WJDoc *j, int64_t *x) {

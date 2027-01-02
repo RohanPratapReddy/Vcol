@@ -488,6 +488,7 @@ static int lock_would(void) { return errno == EWOULDBLOCK || errno == EAGAIN || 
 #define LINE_AT (1ull << 62)
 #if defined(_WIN32)
 static int line_lock(int fd, uint64_t at, uint64_t n, int how) {     /* 1: alone, 0: shared, -1: given back. Does not wait */
+    if (fd < 0 || fd >= 1 << 29) { errno = EBADF; return -1; }       /* a file inside of another one (vfile.c): Microsoft's runtime ends the program at once when it is asked for such a number */
     OVERLAPPED o = {0}; o.Offset = (DWORD)at; o.OffsetHigh = (DWORD)(at >> 32);
     HANDLE h = (HANDLE)_get_osfhandle(fd);
     const BOOL ok = how < 0 ? UnlockFileEx(h, 0, (DWORD)n, (DWORD)(n >> 32), &o) : LockFileEx(h, LOCKFILE_FAIL_IMMEDIATELY | (how ? LOCKFILE_EXCLUSIVE_LOCK : 0), 0, (DWORD)n, (DWORD)(n >> 32), &o);
