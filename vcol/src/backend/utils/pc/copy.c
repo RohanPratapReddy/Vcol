@@ -144,10 +144,8 @@ static int cpy_part(const char *s) { const size_t n = sizeof CPY_PART - 1; retur
 /* what is never copied from a drive, without a word: what we left there ourselves, and what belongs to a running program. NULL: copy it */
 static int cpy_mine(Cpy *c, const char *whole, const char *name) {    /* 1: leave it out in silence, 2: with a word */
     if (cpy_part(name)) return 1;
-    const size_t n = strlen(whole); const char *end = n > 5 ? whole + n - 5 : "";
-    if (!strcmp(end, ".lock") || (n > 4 && !strcmp(whole + n - 4, ".wal")) || !strcmp(end, ".repl")) {
-        char *of = vu_dup(whole, n - (end[1] == 'l' || end[1] == 'r' ? 5 : 4)); V9Stat st; const int ours = vvr_ends(of, ".vcol") && !v9_stat(of, &st); free(of); if (ours) return 1;
-    }
+    const size_t n = strlen(whole), m = pc_aside(whole), own = m ? m : vvr_ends(whole, ".vcol.repl") ? n - 5 : 0;
+    if (own) { char *of = vu_dup(whole, own); V9Stat st; const int ours = !v9_stat(of, &st); free(of); if (ours) return 1; }
     if (c->to.file && c->to_real) { const size_t m = strlen(c->to_real); if (!strncmp(whole, c->to_real, m) && (!whole[m] || !strcmp(whole + m, ".data"))) return 2; }
     return 0;
 }

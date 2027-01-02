@@ -218,8 +218,15 @@ static void pc_sort(const char *t, PcEntry *e, PcEntry *tmp, uint64_t n) {      
     memcpy(tmp, e, (size_t)m * sizeof *e); uint64_t i = 0, k = m, o = 0; while (i < m && k < n) e[o++] = pc_before(t, &e[k], &tmp[i]) < 0 ? e[k++] : tmp[i++];
     while (i < m) e[o++] = tmp[i++];
 }
+/* what stands beside a .vcol file only while it is open: how long its own name is, or 0 */
+static size_t pc_aside(const char *name) {
+    const size_t n = strlen(name);
+    for (size_t k = 0; k < sizeof tmp_ends / sizeof *tmp_ends; k++) { const size_t m = strlen(tmp_ends[k]); if (n > m + 5 && !strcmp(name + n - m, tmp_ends[k]) && !strncmp(name + n - m - 5, ".vcol", 5)) return n - m; }
+    return 0;
+}
 static int pc_names(const PcDir *d, int hidden, const volatile int *stop, PcNames *l) {
     memset(l, 0, sizeof *l); if (pcs_read(d, hidden, stop, l)) { const int e = errno; pc_names_free(l); errno = e; return -1; }
+    if (!hidden) { size_t z = 0; for (size_t k = 0; k < l->n; k++) if (l->e[k].kind != PC_FILE || !pc_aside(l->t + l->e[k].off)) l->e[z++] = l->e[k]; l->n = z; }
     PcEntry *tmp = (PcEntry *)edit_xmalloc((size_t)(l->n / 2 + 1) * sizeof *tmp); pc_sort(l->t, l->e, tmp, l->n); free(tmp); return 0;
 }
 /* lists whose rest somebody may still ask for. Who goes on takes one out and puts it back, so nobody waits; if it is not there, the folder is read again */
@@ -242,7 +249,7 @@ static const char *pc_kind(int k) { return k == PC_FILE ? "file" : k == PC_FOLDE
 static void pc_entry_json(const PcDir *d, const char *name, const PcEntry *e, WJBuf *out) {      /* without the last } */
     char *as = pc_name_out(name); vu_s(out, "{\"name\":"); vu_q(out, as); free(as);
     if (pc_odd(name, strlen(name))) { char *s = pc_name_shown(name); vu_s(out, ",\"shown\":"); vu_q(out, s); free(s); }
-    vu_f(out, ",\"kind\":\"%s\",\"size\":%llu,\"mtime_ms\":%lld,\"hidden\":%s,\"cloud\":%s,\"may\":\"%s\"", pc_kind(e->kind), VU_U(e->kind == PC_FILE ? e->size : 0), (long long)e->mtime, e->hidden ? "true" : "false", e->cloud ? "true" : "false",
+    vu_f(out, ",\"kind\":\"%s\",\"size\":%llu,\"mtime_ms\":%lld,\"hidden\":%s,\"cloud\":%s,\"may\":\"%s\"", pc_kind(e->kind), VU_U(e->kind == PC_FILE ? e->size : 0), (long long)e->mtime, e->hidden || pc_aside(name) ? "true" : "false", e->cloud ? "true" : "false",
          !(e->may & PC_MAY_READ) ? "" : e->may & PC_MAY_WRITE ? "rw" : "r");
     if (e->kind == PC_LINK) { char *t = pcs_link(d, name), *s = t ? pc_odd(t, strlen(t)) ? pc_name_shown(t) : vu_dup(t, strlen(t)) : vu_dup("", 0); vu_s(out, ",\"link\":"); vu_q(out, s); free(t); free(s); }
 }

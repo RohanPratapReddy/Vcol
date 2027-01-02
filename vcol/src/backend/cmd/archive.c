@@ -215,7 +215,10 @@ static int c_archive(CArgs *a) {
         c_stoppable = 0;
         c_arc_quiet(&last);
         if (r) rc = c_say(r, "%s", err);
-        else if (k == PACK) c_note("%llu files, %llu bytes -> %llu", (unsigned long long)q.files, (unsigned long long)q.bytes, (unsigned long long)q.packed);
+        else if (k == PACK) {                                         /* what was in it, and what the whole file takes */
+            V9Stat st; char from[40], to[40]; c_size(q.bytes, from); c_size(v9_stat(c_path(file), &st) ? q.packed : (uint64_t)st.st_size, to);
+            c_note("%llu %s, %s; %s takes %s", (unsigned long long)q.files, q.files == 1 ? "file" : "files", from, file, to);
+        }
         return c_arc_notes(&q, rc);
     }
     if (c_has(a, "untrusted")) {

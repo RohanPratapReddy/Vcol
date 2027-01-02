@@ -10,7 +10,7 @@ An archive is a whole folder as one small file that can be read, searched and ch
 
 ```text
 $ vcol archive docs.vcol pack docs
-2 files, 10 bytes -> 10
+2 files, 10 B; docs.vcol takes 19 KB
 ```
 
 Every file comes back byte for byte; that is tried before the archive gets its name. Similar files are packed together, and packed files such as `.zip`, `.docx` and `.png` are opened and packed better where that can be undone exactly. Owners and other attributes are kept with `--owners` and `--xattr`.

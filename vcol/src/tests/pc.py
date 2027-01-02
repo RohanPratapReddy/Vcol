@@ -54,6 +54,13 @@ try:
         want.insert(1, ".dot")                                        # a dot hides nothing there
     check(names == want, "names, folders first", (names, want))
     check(".dot" in [x["name"] for x in rows("ls", "-a", TOP)], "hidden ones")
+    for n in ("office.vcol", "office.vcol.readers", "office.vcol.lock", "my.readers"):
+        open(os.path.join(TOP, n), "wb").close()
+    got = [x["name"] for x in rows("ls", TOP)]
+    check("office.vcol" in got and "my.readers" in got and not [x for x in got if x.startswith("office.vcol.")], "what is there only while a file is open", got)
+    check("office.vcol.readers" in [x["name"] for x in rows("ls", "-a", TOP)], "-a names it")
+    for n in ("office.vcol", "office.vcol.readers", "office.vcol.lock", "my.readers"):
+        os.unlink(os.path.join(TOP, n))
     check(rows("ls", "--sort", "size", TOP)[0]["name"] == "b.txt", "the largest first")
     if linked:
         x = [x for x in rows("ls", "-l", TOP) if x["name"] == "way"][0]
