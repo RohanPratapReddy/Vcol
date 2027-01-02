@@ -129,7 +129,7 @@ static int c_arc_put(const CArgs *a, Vac *v, const char *from, const char *to) {
     r = vac_put(v, &p, 1, &k, &q, err, sizeof err);
     c_stoppable = 0;
     c_arc_quiet(&last);
-    if (r) rc = c_say(r, "%s", err); else c_note("%llu files, %llu bytes", (unsigned long long)q.files, (unsigned long long)q.bytes);
+    if (r) rc = c_say(r, "%s", err); else c_note("%llu %s, %llu bytes", (unsigned long long)q.files, q.files == 1 ? "file" : "files", (unsigned long long)q.bytes);
     rc = c_arc_notes(&q, rc);
     free(own); free(b.p);
     return rc;
@@ -154,7 +154,7 @@ static int c_arc_boxed(const CArgs *a, const char *file, VacBoxed *b) {
         c_stoppable = 0;
         c_arc_quiet(&last);
         if (!r && *x.by) c_note("sealed by %s", x.by);
-        if (!r && b->op == VAC_DO_GET) c_note("%llu files, %llu bytes", (unsigned long long)q.files, (unsigned long long)q.bytes);
+        if (!r && b->op == VAC_DO_GET) c_note("%llu %s, %llu bytes", (unsigned long long)q.files, q.files == 1 ? "file" : "files", (unsigned long long)q.bytes);
         rc = c_arc_notes(&q, CX_OK);
         if (r && (!rc || b->op != VAC_DO_TEST)) rc = c_say(r, "%s", err);
         else if (c_stop && !rc) rc = c_say(VU_E_OTHER, "%s", "stopped");
@@ -209,7 +209,7 @@ static int c_archive(CArgs *a) {
     if (c_has(a, "untrusted") && (k == PACK || k == REPACK)) return c_usage("--untrusted is for list, find, grep, cat, unpack, info and test: an archive from somebody else is read, not changed");
     if (k == PACK || k == REPACK) {
         VacPack p = c_arc_pack(a, &last);
-        if (k == REPACK && !x) c_note("%s is written anew beside itself and then replaced", file);
+        if (k == REPACK && !x && vu_exists(c_path(file)) > 0) c_note("%s is written anew beside itself and then replaced", file);
         c_stoppable = 1;
         r = k == PACK ? vac_create(c_path(x), c_path(file), &p, &q, err, sizeof err) : vac_repack(c_path(file), x ? c_path(x) : NULL, &p, err, sizeof err);
         c_stoppable = 0;
@@ -276,7 +276,7 @@ static int c_archive(CArgs *a) {
         c_stoppable = 1;
         r = vac_get(v, a->n > 3 ? a->pos + 3 : NULL, a->n > 3 ? a->n - 3 : 0, c_path(x), &o, &q, err, sizeof err);
         c_arc_quiet(&last);
-        if (r) rc = c_say(r, "%s", err); else c_note("%llu files, %llu bytes", (unsigned long long)q.files, (unsigned long long)q.bytes);
+        if (r) rc = c_say(r, "%s", err); else c_note("%llu %s, %llu bytes", (unsigned long long)q.files, q.files == 1 ? "file" : "files", (unsigned long long)q.bytes);
         rc = c_arc_notes(&q, rc);
         break;
     }
