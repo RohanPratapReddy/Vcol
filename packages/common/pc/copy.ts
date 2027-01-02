@@ -1,6 +1,7 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
 import { count, plural } from '../data';
 import { Shell } from '../frame/shell';
+import { CODE, VcolError } from '../wire/connection';
 import { Link, Place, nameOf } from '../wire/link';
 import { Computer } from './computer';
 import type { At } from './drives';
@@ -93,13 +94,20 @@ export class Copying {
       this.now.update((all) => (g ? (all.includes(was) ? all.map((x) => (x === was ? g : x)) : [...all, g]) : all.filter((x) => x !== was)));
     };
     put(mine);
-    const r = await this.shell.try(() => this.shell.job(use, word, (stop, on) => {
+    let r: Copied | undefined;
+    await this.shell.try(() => this.shell.job(use, word, async (stop, on) => {
       stop.addEventListener('abort', () => c.abort());
-      return this.link.use<Copied>('pc', w.from, { do: 'copy', ...ask, ...a }, { to: w.to, stop: c.signal, on: (p) => (on(p.done, p.total), put({ ...mine, done: p.done, total: p.total })) });
+      r = await this.link.use<Copied>('pc', w.from, { do: 'copy', ...ask, ...a }, { to: w.to, stop: c.signal, on: (p) => (on(p.done, p.total), put({ ...mine, done: p.done, total: p.total })) });
+      // the service tells what was finished before; among the jobs it is a stopped one all the same
+      if (c.signal.aborted) throw new VcolError(CODE.STOPPED, 'Stopped.');
     }));
     put(null);
     // what was finished before a stop or an error is there, too
     this.done.update((n) => n + 1);
+    if (c.signal.aborted) {
+      this.shell.say(r?.files ? `Stopped. ${plural(r.files, 'file')} ${r.files === 1 ? 'is' : 'are'} there already, whole` : 'Stopped. Nothing was copied');
+      return !!r?.files;
+    }
     if (!r) return false;
     const not = r.notes.length + (r.notes_more ?? 0);
     const as = r.left === 1 ? 'it was' : 'they were';
