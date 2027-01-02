@@ -35,7 +35,7 @@ export class Seg<T> {
   template: `
     <select #s class="field" [attr.aria-label]="name()" [disabled]="off()" (change)="take($event)">
       @for (o of of(); track $index) {
-        <option [value]="$index" [selected]="o[0] === value()">{{ o[1] }}</option>
+        <option [value]="$index" [hidden]="!!o[2]" [selected]="o[0] === value()">{{ o[1] }}</option>
       }
     </select>
     <v-icon name="choose" />
@@ -43,7 +43,8 @@ export class Seg<T> {
 })
 export class Pick<T> {
   readonly name = input.required<string>();
-  readonly of = input.required<readonly (readonly [T, string])[]>();
+  /** The third: it is only what the closed field says, and cannot be chosen. */
+  readonly of = input.required<readonly (readonly [T, string, boolean?])[]>();
   readonly value = model.required<T>();
   readonly off = input(false, { transform: booleanAttribute });
   private readonly box = viewChild.required<ElementRef<HTMLSelectElement>>('s');

@@ -6,6 +6,7 @@ import type { PatternHit } from '../../packages/common/find/patterns';
 import { Note, NoteText, Notes, textOf, titlesOf } from '../../packages/common/notes/notes';
 import { NoteWindow } from '../../packages/common/notes/part';
 import { Computer } from '../../packages/common/pc/computer';
+import { besideOf } from '../../packages/common/pc/drives';
 import { Copying, Held, onList } from '../../packages/common/pc/copy';
 import { Archive } from '../archive/model';
 import { Shell } from '../../packages/common/frame/shell';
@@ -96,8 +97,10 @@ export class ExplorerUse extends Use {
     if (!fs) return [{ title: 'Last changed', rows: this.known().slice(0, 40).map((k) => ({ key: `s:${k.place.folder}:${k.place.path}`, icon: 'drive', name: nameOf(k.place.path), right: size(k.size), run: () => void this.openFile(k.place) })) }];
     const rows: LeftRow[] = [{ key: 'f:/', icon: 'drive', name: fs.name, run: () => this.go('/') }];
     const add = (above: string, deep: number): void => {
-      for (const i of fs.folders().get(above) ?? []) {
-        if (i.kind !== 'folder') continue;
+      const all = fs.folders().get(above) ?? [];
+      const no = besideOf(all.map((i) => i.name));
+      for (const i of all) {
+        if (i.kind !== 'folder' || no.has(i.name)) continue;
         const open = this.unfolded().has(i.path);
         rows.push({ key: `f:${i.path}`, icon: 'folder', name: i.name, right: i.files === undefined ? '' : count(i.files), deep, open, run: () => this.go(i.path), turn: () => this.fold(i.path), menu: () => this.menuOf([i]) });
         if (open) add(i.path, deep + 1);

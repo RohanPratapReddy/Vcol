@@ -10,6 +10,7 @@ import { iconOf } from '../../../packages/common/ui/icon-of';
 import { Col, List, Order } from '../../../packages/common/ui/list';
 import { Kv, Path, Seg } from '../../../packages/common/ui/parts';
 import { aboveOf } from '../../../packages/common/wire/link';
+import { besideOf } from '../../../packages/common/pc/drives';
 import type { ExplorerUse } from '../explorer';
 import { Item, may, whoMay } from '../model';
 
@@ -88,6 +89,9 @@ export class FileTile {
               <p class="small" [style]="'padding-top: 10px'">Everything is in one file. You see it as the user {{ fs.user() }}.</p>
             }
           }
+          @if (beside().size) {
+            <p class="small" [style]="'padding-top: 10px'">Versions of files lie here, too. <button type="button" class="link" (click)="every.set(!every())">{{ every() ? 'Hide them' : 'Show them' }}</button></p>
+          }
         </div>
       <v-copy-going [style]="'display: block; flex: none; padding: 0 24px'" />
         <div class="foot"><span class="said">{{ foot() }}</span>
@@ -105,7 +109,11 @@ export class Files {
   protected readonly chosen = signal<ReadonlySet<Item>>(new Set());
   protected readonly picked = computed(() => [...this.chosen()]);
   protected readonly read = computed(() => this.u().fs()?.folders().has(this.u().folder()) ?? false);
-  protected readonly items = computed(() => this.u().fs()?.folders().get(this.u().folder()) ?? []);
+  private readonly lies = computed(() => this.u().fs()?.folders().get(this.u().folder()) ?? []);
+  /** What lies there only because Vcol keeps versions beside a file: not listed, as on drives. */
+  protected readonly beside = computed(() => besideOf(this.lies().map((i) => i.name)));
+  protected readonly every = signal(false);
+  protected readonly items = computed(() => (this.every() || !this.beside().size ? this.lies() : this.lies().filter((i) => !this.beside().has(i.name))));
   protected readonly closed = computed(() => this.u().fs()?.closed().get(this.u().folder()) ?? '');
   protected readonly owner = computed(() => this.u().fs()?.called(this.u().fs()?.item(this.u().folder())?.owner ?? 0) ?? '');
   protected readonly path = computed(() => [this.u().fs()?.name ?? '', ...this.u().folder().split('/').filter(Boolean)]);

@@ -8,6 +8,7 @@ import { NoteText, sameText, textOf } from '../../../packages/common/notes/notes
 import { Col, List, Order } from '../../../packages/common/ui/list';
 import { Path, Seg } from '../../../packages/common/ui/parts';
 import { aboveOf } from '../../../packages/common/wire/link';
+import { besideOf } from '../../../packages/common/pc/drives';
 import type { ArchiveUse } from '../archive';
 import type { Item } from '../model';
 
@@ -82,6 +83,9 @@ export class Tile {
           <v-list [name]="u().folder() || a.name" [rows]="items()" [cols]="cols()" [start]="order()" [icon]="icon" [iconLook]="look" [many]="true" [(chosen)]="chosen" none="This folder is empty." [style]="'flex: 1'" (opened)="u().show($event)" (looked)="shell.right.set(true)" (menu)="menu($event.event, $event.row)" (keyed)="key($event)" />
           <p class="small" [style]="'padding-top: 10px'">{{ chosen().size ? 'Space shows the file, Enter opens it large. Shift and arrows choose several.' : 'Enter opens, Backspace goes up. Nothing is unpacked before you open a file, and then only what it needs.' }}</p>
         }
+        @if (beside().size) {
+          <p class="small" [style]="'padding-top: 10px'">Versions of files lie here, too. <button type="button" class="link" (click)="every.set(!every())">{{ every() ? 'Hide them' : 'Show them' }}</button></p>
+        }
       </div>
       <v-copy-going [style]="'display: block; flex: none; padding: 0 24px'" />
       <div class="foot">
@@ -103,7 +107,11 @@ export class Contents {
   protected readonly large = signal(false);
   protected readonly chosen = signal<ReadonlySet<Item>>(new Set());
   protected readonly picked = computed(() => [...this.chosen()]);
-  protected readonly items = computed(() => this.u().archive()?.folders().get(this.u().folder()) ?? []);
+  private readonly lies = computed(() => this.u().archive()?.folders().get(this.u().folder()) ?? []);
+  /** What lies there only because Vcol keeps versions beside a file: not listed, as on drives. */
+  protected readonly beside = computed(() => besideOf(this.lies().map((i) => i.name)));
+  protected readonly every = signal(false);
+  protected readonly items = computed(() => (this.every() || !this.beside().size ? this.lies() : this.lies().filter((i) => !this.beside().has(i.name))));
   protected readonly path = computed(() => [this.u().archive()?.name ?? '', ...(this.u().folder() ? this.u().folder().split('/') : [])]);
   protected readonly count = count;
   protected readonly size = size;

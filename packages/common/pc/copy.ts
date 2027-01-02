@@ -102,11 +102,13 @@ export class Copying {
       if (c.signal.aborted) throw new VcolError(CODE.STOPPED, 'Stopped.');
     }));
     put(null);
+    // it came to its end, and yet nothing is there: among the jobs that is no "done"
+    if (r && !r.files && !r.left && r.notes.length && !c.signal.aborted) this.shell.jobs.update((all) => all.map((j) => (j.name === word && j.state === 'done' ? { ...j, state: 'failed', text: `nothing copied. ${r!.notes[0]!.error}` } : j)));
     // what was finished before a stop or an error is there, too
     this.done.update((n) => n + 1);
     if (c.signal.aborted) {
-      this.shell.say(r?.files ? `Stopped. ${plural(r.files, 'file')} ${r.files === 1 ? 'is' : 'are'} there already, whole` : 'Stopped. Nothing was copied');
-      return !!r?.files;
+      this.shell.say(!r ? 'Stopped. What was finished before is there, whole' : r.files ? `Stopped. ${plural(r.files, 'file')} ${r.files === 1 ? 'was' : 'were'} copied before that, whole` : 'Stopped. Nothing was copied');
+      return true;
     }
     if (!r) return false;
     const not = r.notes.length + (r.notes_more ?? 0);
@@ -114,7 +116,10 @@ export class Copying {
     // a file that has versions brings them along
     const kept = !not && !r.left && !!w.files && r.files > w.files;
     const which = kept ? `${w.files === 1 ? what : plural(w.files!, 'file')} and ${w.files === 1 ? 'its' : 'their'} versions` : plural(r.files, 'file');
-    const good = r.files ? `${which} copied to ${w.called}${r.compared === r.files ? ' and compared' : ', not compared'}${r.left ? `, ${count(r.left)} left as ${as}` : ''}` : r.left ? `Nothing copied: ${count(r.left)} left as ${as}` : `Nothing copied to ${w.called}`;
+    // with its changes beside it (.wal) there is no single file to compare with
+    const open = r.files - r.compared;
+    const same = !open ? ' and compared' : !a.compare ? ', not compared' : `, ${r.files === 1 ? '' : `${count(open)} `}not compared because ${open === 1 ? 'it has' : 'they have'} open changes, which are in the copy`;
+    const good = r.files ? `${which} copied to ${w.called}${same}${r.left ? `, ${count(r.left)} left as ${as}` : ''}` : r.left ? `Nothing copied: ${count(r.left)} left as ${as}` : `Nothing copied to ${w.called}`;
     const lost = (r.lost ?? []).filter((l) => !l.startsWith(ALWAYS));
     const all = async (): Promise<unknown> => {
       const { CopiedWindow } = await import('./plan');

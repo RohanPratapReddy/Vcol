@@ -12,6 +12,7 @@ import { ask, askText } from '../../packages/common/ui/ask';
 import { chooseFile, chooseFiles } from '../../packages/common/ui/files';
 import type { MenuItem } from '../../packages/common/ui/menu';
 import { VcolError } from '../../packages/common/wire/connection';
+import { besideOf } from '../../packages/common/pc/drives';
 import { Copying, onList } from '../../packages/common/pc/copy';
 import { Link, Place, aboveOf, nameOf, under } from '../../packages/common/wire/link';
 import { openVersions, VersionsPlace } from '../../packages/common/ver/place';
@@ -79,8 +80,10 @@ export class ArchiveUse extends Use {
     if (!a) return [{ title: 'Last changed', rows: this.known().slice(0, 40).map((k) => ({ key: `a:${k.place.folder}:${k.place.path}`, icon: 'pack', name: nameOf(k.place.path), right: size(k.size), run: () => void this.openFile(k.place) })) }];
     const rows: LeftRow[] = [{ key: 'f:', icon: 'home', name: a.name, run: () => this.go('') }];
     const add = (above: string, deep: number): void => {
-      for (const i of a.folders().get(above) ?? []) {
-        if (!i.folder) continue;
+      const all = a.folders().get(above) ?? [];
+      const no = besideOf(all.map((i) => i.name));
+      for (const i of all) {
+        if (!i.folder || no.has(i.name)) continue;
         const inner = (a.folders().get(i.path) ?? []).some((x) => x.folder);
         const open = this.unfolded().has(i.path);
         rows.push({ key: `f:${i.path}`, icon: 'folder', name: i.name, right: count(i.files), deep, open: inner ? open : undefined, run: () => this.go(i.path), turn: () => this.fold(i.path), menu: () => this.menuOf([i]) });
@@ -193,7 +196,7 @@ export class ArchiveUse extends Use {
     const start = this.shell.pages().find((p) => p.use === this && p.key === 'start');
     this.go('');
     if (start) void this.shell.close(start, true);
-    this.status.set(`${plural(a.total().files, 'file')} packed in ${size(a.info()!.size)}`);
+    this.status.set(this.packed(a));
     if (!a.boxed()) this.older.set(new VersionsPlace(this, 'archive', at));
     const first = this.item(textOf(notes?.find('archive', 'archive'), 'first'));
     if (first) await this.show(first);
@@ -226,12 +229,14 @@ export class ArchiveUse extends Use {
     this.change.set(false);
     return true;
   }
+  private readonly packed = (a: Archive): string => `${plural(a.total().files, 'file')} packed in ${size(a.info()!.size)}`;
   async again(): Promise<void> {
     const a = this.archive();
     if (!a) return;
     await Promise.all([this.shell.try(() => a.load()), this.notes()?.load()]);
     if (!a.folders().has(this.folder())) this.folder.set('');
     this.picked.set([]);
+    if (/ packed in /.test(this.status())) this.status.set(this.packed(a));
   }
 
   // ---- pages

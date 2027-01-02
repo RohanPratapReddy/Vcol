@@ -17,7 +17,11 @@ const WHY = 'There is none. Switch to "Change" to add one.';
         <h3>In this archive</h3>
         <v-kv [of]="[['Files', count(i.files)], ['Folders', count(i.folders)], ['Unpacked', size(i.bytes)], ['Packed', size(i.size)]]" />
         <v-meter name="Packed" [part]="i.size" [all]="i.bytes" />
+        @if (!a.boxed() && i.dead > 32768 && i.dead > i.size / 5) {
+          <p class="small">About {{ size(i.dead) }} of it is left over from changes. Packed anew it takes less room.</p><button type="button" class="link" (click)="u().care()">Pack it anew ..</button>
+        } @else {
         <p class="small">{{ i.size > i.bytes ? larger(i.bytes) : 'packed to ' + percent(i.size, i.bytes) + ' of its size' }}</p>
+        }
       </section>
       <section class="part"><v-kv [of]="[['Changed', moment(a.mtime()) || '-'], ['Last tested', tested()], ['Encrypted', i.encrypted ? 'yes' : 'no'], ['Sealed by', i.sealed_by || 'nobody']]" /></section>
       <section class="part"><button type="button" class="btn main" (click)="u().unpack([])">Unpack all</button><button type="button" class="btn" (click)="u().test()">Test</button></section>

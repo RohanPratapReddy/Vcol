@@ -50,7 +50,7 @@ const first = (a: Row, b: Row): number => Number(b.folder) - Number(a.folder);
   host: { class: 'sheet side', role: 'group', '[attr.aria-label]': 'word()', '(dragover)': 'over($event)', '(dragleave)': 'aimed.set(false)', '(drop)': 'drop($event)', '[class.aimed]': 'aimed()' },
   template: `
     <div class="line" [style]="'margin: 0 0 8px; gap: 10px'">
-      <v-pick [name]="'Place of the ' + word()" [of]="places()" [value]="place()" (valueChange)="go($event)" />
+      <v-pick [name]="'Place of the ' + word()" [of]="places()" [value]="parts().length ? -4 : place()" (valueChange)="go($event)" />
       <v-path [style]="'flex: 1; min-width: 0'" [of]="ways()" (went)="up($event)" />
     </div>
     @if (problem(); as p) {
@@ -84,21 +84,24 @@ export class OneSide {
     const a = this.at();
     return a && 'arc' in a ? a.arc : null;
   });
-  protected readonly places = computed(() => [
+  private readonly spots = computed(() => [
     ...(this.at() ? [] : [[-2, 'choose ..'] as const]),
     ...(this.u().fs() ? [[-1, this.u().fs()!.name] as const] : []),
     ...(this.arc() ? [[-3, this.arc()!.name] as const] : []),
     ...this.pc.spots().filter((s) => s.state === 'here').map((s) => [s.no, s.name] as const),
   ]);
+  /** Below the top the field only says where one is, so that choosing the same place again goes to its top. */
+  protected readonly places = computed<readonly (readonly [number, string, boolean?])[]>(() => [...this.spots(), ...(this.parts().length ? [[-4, this.top(), true] as const] : [])]);
+  private readonly top = computed(() => this.spots().find((p) => p[0] === this.place())?.[1] ?? '');
   protected readonly place = computed(() => {
     const a = this.at();
     return !a ? -2 : 'fs' in a ? -1 : 'arc' in a ? -3 : a.pc.folder;
   });
-  private readonly parts = computed(() => {
+  protected readonly parts = computed(() => {
     const a = this.at();
     return (a ? pathIn(a) : '').split('/').filter(Boolean);
   });
-  protected readonly ways = computed(() => (this.at() ? [this.places().find((p) => p[0] === this.place())?.[1] ?? '', ...this.parts()] : []));
+  protected readonly ways = computed(() => (this.at() ? [this.top(), ...this.parts()] : []));
   readonly called = computed(() => this.ways().at(-1) ?? '');
   protected readonly cols = computed<readonly Col<Row>[]>(() => [
     { title: 'Name', grow: 3, text: (r) => r.name, order: (a, b) => first(a, b) || byName(a, b) },
@@ -134,7 +137,8 @@ export class OneSide {
     const was = new Set([...this.chosen()].map((r) => r.path));
     const put = (all: readonly Row[], more = false): void => {
       if (stop.aborted) return;
-      const rows = [...all].sort((x, y) => first(x, y) || byName(x, y));
+      const no = besideOf(all.map((r) => r.name));
+      const rows = all.filter((r) => !no.has(r.name)).sort((x, y) => first(x, y) || byName(x, y));
       this.rows.set(rows);
       this.chosen.set(new Set(rows.filter((r) => was.has(r.path))));
       this.busy.set(more);
@@ -153,8 +157,7 @@ export class OneSide {
         put((a.arc.folders().get(a.path) ?? []).map((i) => ({ name: i.name, path: i.path, folder: i.folder, file: !i.folder, size: i.size, mtime: i.mtime, icon: i.folder ? 'folder' : iconOf(i.name), may: '' })));
       } else
         await this.pc.list(a.pc, false, stop, (all, more) => {
-          const no = besideOf(all.map((t) => t.name));
-          put(all.filter((t) => !no.has(t.name)).map((t) => ({ name: t.name, path: t.path, folder: t.kind === 'folder', file: t.kind === 'file', size: t.size, mtime: t.mtime, icon: thingIcon(t), may: '' })), more);
+          put(all.map((t) => ({ name: t.name, path: t.path, folder: t.kind === 'folder', file: t.kind === 'file', size: t.size, mtime: t.mtime, icon: thingIcon(t), may: '' })), more);
         }, (to) => this.u().sides.at[this.no()].set({ pc: to }));
     } catch (e) {
       if (!stop.aborted) this.problem.set(e instanceof Error ? e.message : String(e));
@@ -166,7 +169,7 @@ export class OneSide {
     this.u().sides.at[this.no()].set(at);
   }
   protected go(no: number): void {
-    if (no !== -2) this.set(no === -1 ? { fs: '/' } : no === -3 ? { arc: this.arc()!, path: '' } : { pc: { folder: no, path: '' } });
+    if (no > -4 && no !== -2) this.set(no === -1 ? { fs: '/' } : no === -3 ? { arc: this.arc()!, path: '' } : { pc: { folder: no, path: '' } });
   }
   protected up(k: number): void {
     const a = this.at();
