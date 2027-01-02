@@ -53,7 +53,7 @@ export class RuleWindow {
   selector: 'v-copied',
   imports: [Win],
   template: `
-    <v-win [title]="not() ? plural(not(), 'thing') + (not() === 1 ? ' was not copied' : ' were not copied') : r().files ? 'Copied' : 'Nothing was copied'" [width]="640" (closed)="shell.shut()">
+    <v-win [title]="not() ? plural(not(), 'thing') + (not() === 1 ? ' was not copied' : ' were not copied') : r().files ? 'Copied' : 'No file was copied'" [width]="640" (closed)="shell.shut()">
       <p>{{ good() }}</p>
       @if (not()) {
         <div class="gap" [style]="box">
