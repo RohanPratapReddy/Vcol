@@ -79,6 +79,11 @@ for step in (1000000, 900000000, 0):
     good(f, "init"); check(ver(f, "status")[0] == 0, ("same size", step, "unchanged"))
     put(f, b"Friday"); os.utime(f, ns=(10 ** 18 + 100000000 + step, 10 ** 18 + 100000000 + step))
     check(ver(f, "status")[0] == 1, ("same size", step, "changed"))
+f = os.path.join(TOP, "large"); b = os.urandom(17 << 20)               # a large one goes by size and time, and says so
+put(f, b); os.utime(f, (1e9, 1e9)); good(f, "init")
+check(js(f, "status").get("by_time") is True and "not read" in ver(f, "status")[1], "a large file is not read")
+put(f, b[::-1]); os.utime(f, (1e9 + 1, 1e9 + 1))
+r = js(f, "status"); check(r["changed"] and "by_time" not in r, "another time: it is read", r)
 known = os.path.join(TOP, "state", "versions.list")
 check(os.path.exists(known) and sum(l.rstrip("\n").endswith("Same 0.txt") for l in open(known, encoding="utf-8")) == 1, "the list of files with versions")
 for name, states in kinds.items():

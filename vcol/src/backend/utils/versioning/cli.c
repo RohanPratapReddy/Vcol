@@ -322,7 +322,7 @@ static int vv_status(Vv *a) {
         uint64_t open = 0;
         vv_load(&j, &b);
         const int64_t t = vv_at(&j, j.x, "tables"), u = vv_at(&j, j.x, "unnamed");
-        if (vvr_kind(a->v) == VVR_FILE) { vv_p(a, vv_yes(&j, j.x, "changed") ? "version %lld, changed since: " : "version %lld, unchanged: ", (long long)vv_num(&j, j.x, "version")); vv_size(a, vv_num(&j, j.x, "size")); vv_p(a, ", "); vv_time(a, vv_num(&j, j.x, "mtime")); vv_p(a, "\n"); wj_free(&j.d); free(b.p); return changed ? 1 : 0; }
+        if (vvr_kind(a->v) == VVR_FILE) { vv_p(a, vv_yes(&j, j.x, "changed") ? "version %lld, changed since: " : "version %lld, unchanged: ", (long long)vv_num(&j, j.x, "version")); vv_size(a, vv_num(&j, j.x, "size")); vv_p(a, ", "); vv_time(a, vv_num(&j, j.x, "mtime")); if (vv_yes(&j, j.x, "by_time")) vv_p(a, " (its size and time say so; it was not read)"); vv_p(a, "\n"); wj_free(&j.d); free(b.p); return changed ? 1 : 0; }
         vv_p(a, "on "); vv_text(a, &j, j.x, "branch"); vv_p(a, ", version %lld\n", (long long)vv_num(&j, j.x, "version"));
         if (!vv_none(&j, j.x, "prime")) { vv_p(a, "%lld forward, %lld backward of ", (long long)vv_num(&j, j.x, "forward"), (long long)vv_num(&j, j.x, "backward")); vv_text(a, &j, j.x, "prime"); vv_p(a, "\n"); }
         if (vv_yes(&j, j.x, "merge") && !vvr_conflicts(a->v, vv_pos(a, 0), &c, &open, a->err, sizeof a->err)) vv_p(a, "a merge is open, %llu to decide (conflicts, resolve, finish, or stop)\n", (unsigned long long)open);

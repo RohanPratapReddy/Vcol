@@ -303,6 +303,14 @@ char *sys_link_of(const wchar_t *w) {
     CloseHandle(h); free(b); return o;
 }
 #endif
+int sys_far(const char *path) {
+#ifdef _WIN32
+    wchar_t *w = sys_wide(path); const DWORD a = w ? GetFileAttributesW(w) : INVALID_FILE_ATTRIBUTES; free(w);
+    return a != INVALID_FILE_ATTRIBUTES && (a & (0x00400000u | 0x00040000u | FILE_ATTRIBUTE_OFFLINE)) != 0;      /* RECALL_ON_DATA_ACCESS, RECALL_ON_OPEN */
+#else
+    (void)path; return 0;
+#endif
+}
 int sys_is_link(const char *path) {
 #ifdef _WIN32
     wchar_t *w = sys_wide(path);

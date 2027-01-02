@@ -33,6 +33,7 @@ int sys_alone(const char *path);
 #ifdef _WIN32
 char *sys_link_of(const wchar_t *path);                                /* where it leads; free(), or NULL */
 #endif
+int sys_far(const char *path);                                        /* 1: only its name is here, and reading it would fetch it from a cloud (Windows); 0 */
 int sys_is_link(const char *path);                                    /* 1: a link, or a junction on Windows; 0 */
 /* the names in a folder, sorted, without . and ..; free every one and the list. -> number, or -1 */
 int64_t sys_names(const char *dir, char ***out);

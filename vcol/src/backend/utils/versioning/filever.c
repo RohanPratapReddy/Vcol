@@ -359,12 +359,12 @@ static int vvf_back(Vvr *v, uint64_t version, int lose, char *err, size_t errlen
     return rc;
 }
 #define VVF_LOOK (16u << 20)
-static int vvf_changed(Vvr *v, V9Stat *st, int *changed, char *err, size_t errlen) {
+static int vvf_changed(Vvr *v, V9Stat *st, int *changed, int *unread, char *err, size_t errlen) {      /* unread: said from size and time alone */
     char *path = vvf_work_path(v);
     VvfNow now;
     int rc = v9_stat(path, st) || !V9_ISREG(st->st_mode) ? vvf_lost(v, err, errlen) : VU_OK;
-    *changed = 0;
-    if (!rc && ((uint64_t)st->st_size <= VVF_LOOK || !vvf_untouched(v, st))) {      /* a time can be set back, or be the same twice: small files are always read */
+    *changed = 0; *unread = !rc && vvf_untouched(v, st) && ((uint64_t)st->st_size > VVF_LOOK || sys_far(path));
+    if (!rc && !*unread) {                                            /* a time can be set back, or be the same twice: small files are always read, but for looking none is fetched from a cloud */
         if ((uint64_t)st->st_size != vvf_newest(v)->size) *changed = 1;
         else if ((rc = vvf_now(path, &now, err, errlen)) == VU_E_BUSY) { rc = VU_OK; *changed = 1; err[0] = 0; }      /* it is being written */
         else if (!rc) *changed = memcmp(now.sha, vvf_newest(v)->hash, 32) != 0;
@@ -373,14 +373,14 @@ static int vvf_changed(Vvr *v, V9Stat *st, int *changed, char *err, size_t errle
     return rc;
 }
 static int vvf_status(Vvr *v, WJBuf *out, int *changed, char *err, size_t errlen) {
-    V9Stat st; int ch;
-    const int rc = vvf_changed(v, &st, &ch, err, errlen);
+    V9Stat st; int ch, unread;
+    const int rc = vvf_changed(v, &st, &ch, &unread, err, errlen);
     if (rc) return rc;
     char *path = vvf_work_path(v);
     const VvlBranch *b = &vvl_branches(v->p, NULL)[0];
     vu_s(out, "{\"branch\":"); vvr_qn(out, vvl_text(v->p, b->name_off), b->name_len);
     vu_f(out, ",\"prime\":null,\"version\":%llu,\"forward\":0,\"backward\":0,\"changed\":%s,\"merge\":false,\"work\":", VVD_U(b->newest), ch ? "true" : "false"); vu_q(out, path);
-    vu_f(out, ",\"tables\":[],\"unnamed\":[],\"size\":%llu,\"mtime\":%lld}", VVD_U(st.st_size), (long long)(vu_mtime_ns(&st) / 1000000));
+    vu_f(out, ",\"tables\":[],\"unnamed\":[],\"size\":%llu,\"mtime\":%lld%s}", VVD_U(st.st_size), (long long)(vu_mtime_ns(&st) / 1000000), unread ? ",\"by_time\":true" : "");
     free(path);
     if (changed) *changed = ch;
     return VU_OK;

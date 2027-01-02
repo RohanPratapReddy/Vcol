@@ -16,6 +16,7 @@ One task each, from start to end.
 | [Trees, graphs and state machines](trees-and-graphs.md) | Connected data as column types. |
 | [Archives](archives.md) | A folder as one small file that stays packed while it is used. |
 | [File systems in a file](file-systems.md) | Folders, rights and versions inside one file. |
+| [The drives of this computer](this-computer.md) | See what is on your drives, and copy between them and Vcol files. |
 | [Files as values](nested-files.md) | Vcol files inside the cells of a table. |
 | [Configuration and packages](config-and-packages.md) | `Config.vcol`, and folders as one package. |
 | [Versions and branches](versions.md) | Keep, compare and restore earlier states. |

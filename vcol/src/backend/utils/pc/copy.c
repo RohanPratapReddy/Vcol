@@ -111,6 +111,8 @@ static char *cpy_number(Cpy *c, const char *rel) {                    /* of a fi
 
 /* ================================================================ looking at everything */
 
+/* how much newer it has to be: FAT knows times of two seconds, others whole ones or hundredths, so the copy may seem older than what it came from. With another size it is no copy of this state */
+static int64_t cpy_grain(const CpyItem *x, const CpyThere *t) { return x->kind == PC_FILE && x->size != t->size ? 0 : t->ns % 1000000000 ? 10000000 : 2000000000; }
 /* one more thing: may it be there, is something there, what is done then. Takes src. -> its number from 1, when something can be put below it; 0: no; < 0: the end */
 static int64_t cpy_add(Cpy *c, char *src, const char *name, CpyItem x) {
     if (c->n >= CPY_MOST) { free(src); return vu_fail(CPY_ERR, VU_E_LIMIT, "more than %llu files at once: copy the folders in it one by one", VU_U(CPY_MOST)); }
@@ -126,7 +128,7 @@ static int64_t cpy_add(Cpy *c, char *src, const char *name, CpyItem x) {
         if (how == CPY_BOTH && x.kind != PC_FOLDER) { char *o = cpy_number(c, x.to); if (!o) { if (!errno) { free(x.src); free(x.to); return VU_E_OTHER; } cpy_says(errno, why, sizeof why); no = why; } else { free(x.to); x.to = o; x.there = 0; } }
         else if (self) x.act = CPY_LEFT;
         else if (x.there == 2) { if (how == CPY_LEAVE) x.act = CPY_LEFT; else no = t.kind == PC_FOLDER ? "a folder with this name is there" : x.kind == PC_FOLDER ? "a file with this name is there" : "a link with this name is there"; }
-        else if (x.kind != PC_FOLDER && (how == CPY_LEAVE || (how == CPY_NEWER && x.ns <= t.ns + 2000000000ll))) x.act = CPY_LEFT;      /* FAT knows times of two seconds */
+        else if (x.kind != PC_FOLDER && (how == CPY_LEAVE || (how == CPY_NEWER && x.ns <= t.ns + cpy_grain(&x, &t)))) x.act = CPY_LEFT;
         else if (x.kind == PC_LINK) no = "a link with this name is there";
     }
     if (!no && x.cloud && x.kind == PC_FILE && c->w->no_cloud && x.act == CPY_DO) x.act = CPY_LEFT;
@@ -287,7 +289,10 @@ static void cpy_late(Cpy *c, int give_up) {
         if (!bad && c->w->compare) bad = cpy_same(c, l->fd, l->n, l->sha, why, sizeof why);
         if (v9_close_fd(l->fd) && !bad) { bad = 1; cpy_says(errno, why, sizeof why); }
         if (cpy_dir(c, up)) { if (!bad) cpy_says(errno, why, sizeof why); bad = 1; } else {
-            if (!bad && pcs_name(&c->dir, l->part, name, i->there == 1)) { bad = 1; cpy_says(errno, why, sizeof why); }
+            if (!bad && pcs_name(&c->dir, l->part, name, i->there == 1)) {
+                const int k = errno; PcEntry x; bad = 1; cpy_says(k, why, sizeof why);
+                if (PC_WIN && k == EACCES && i->there == 1 && !pcs_entry(&c->dir, name, &x) && !(x.may & PC_MAY_WRITE)) snprintf(why, sizeof why, "the file that is there is read-only");
+            }
             if (bad) (void)pcs_gone(&c->dir, l->part);
         }
         if (bad) { if (!give_up) cpy_note(c, i, *why ? why : "it did not work"); } else { i->act = CPY_DONE; c->done_files++; c->done_bytes += i->size > l->n ? i->size : l->n; c->compared += c->w->compare != 0; cpy_along(c, i); }

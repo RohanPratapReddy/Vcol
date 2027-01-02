@@ -46,7 +46,7 @@ static int pcx_kind(mode_t m) { return S_ISREG(m) ? PC_FILE : S_ISDIR(m) ? PC_FO
 static int pcs_entry(const PcDir *d, const char *name, PcEntry *e) {
     struct stat st; memset(e, 0, sizeof *e); if (fstatat(d->fd, name, &st, AT_SYMLINK_NOFOLLOW)) return -1;
     e->kind = (uint8_t)pcx_kind(st.st_mode); e->size = (uint64_t)st.st_size; e->disk = (uint64_t)st.st_blocks * 512; e->dev = (uint64_t)st.st_dev; e->ino = (uint64_t)st.st_ino; e->names = (uint32_t)st.st_nlink; e->mode = (uint32_t)st.st_mode & 07777;
-    e->mtime = (int64_t)st.st_mtime * 1000; e->opened = (int64_t)st.st_atime * 1000; e->hidden = *name == '.' && name[1]; e->full = 1;
+    e->mtime = PCX_NS(st) >= 0 ? PCX_NS(st) / 1000000 : (PCX_NS(st) - 999999) / 1000000; e->opened = (int64_t)st.st_atime * 1000; e->hidden = *name == '.' && name[1]; e->full = 1;
     if (e->kind <= PC_FOLDER) e->may = (uint8_t)((faccessat(d->fd, name, R_OK, AT_EACCESS) ? 0 : PC_MAY_READ) | (faccessat(d->fd, name, W_OK, AT_EACCESS) ? 0 : PC_MAY_WRITE));
     pcx_entry(d->fd, name, &st, e); return 0;
 }

@@ -30,6 +30,10 @@ See what is in a file.
 | [`pdf`](#vcol-pdf) | the text of a PDF file, or a page as a picture _(in development)_ |
 | [`open`](#vcol-open) | a file in another program of this computer _(in development)_ |
 | [`tables`](#vcol-tables) | the tables of a file and how many rows they have |
+| [`tui`](#vcol-tui) | all of this on the whole terminal, with keys and the mouse |
+| [`data`](#vcol-data) | a table of another program: CSV, Excel, JSON, Parquet |
+| [`media`](#vcol-media) | a picture, sound or film: what it is, and small changes |
+| [`pc`](#vcol-pc) | the drives and folders of this computer, and copies between them and Vcol |
 
 ## `vcol ls`
 
@@ -552,6 +556,109 @@ vcol tables FILE
 ```
 
 A plain .vcol file can hold several tables, a database file as well. -t NAME says which one a command means.
+
+## `vcol tui`
+
+All of this on the whole terminal, with keys and the mouse.
+
+```text
+vcol tui [FOLDER|FILE]
+```
+
+It needs the program vcol-tui beside vcol or in a folder of PATH. F1 or ? shows its keys.
+
+| Option | Meaning |
+|---|---|
+| `--ask` | begin with 'ask first': changes are shown before they are done |
+| `--look` | begin with 'look only': nothing can be changed |
+| `--plain` | lines of text without frames, for screen readers and pipes |
+
+## `vcol data`
+
+A table of another program: CSV, Excel, JSON, Parquet.
+
+```text
+vcol data FILE
+```
+
+```text
+vcol data sales.xlsx --sheet 2 --rows 20
+vcol data sales.parquet --info
+```
+
+Nothing is converted or changed; vcol import makes a .vcol of it. FILE may lie in a .vcol: 'backup.vcol::2026/sales.csv'.
+
+| Option | Meaning |
+|---|---|
+| `--sheet NAME` | of an Excel file: this sheet, by its name or its number |
+| `--at N` | from this row on; the first one is 0 |
+| `-n, --rows N` | at most N rows |
+| `--separator SIGN` | what stands between the cells of a CSV file; without it: found out |
+| `--no-names` | the first row of a CSV file is data and no names |
+| `--info` | only its format, columns and sheets, as JSON |
+| `--as ENCODING` | utf-8, utf-16le, windows-1252, shift-jis ..; without it: found out |
+
+## `vcol media`
+
+A picture, sound or film: what it is, and small changes.
+
+```text
+vcol media FILE
+```
+
+```text
+vcol media photo.jpg --notes
+vcol media photo.jpg --do '{"do":"turn","degrees":90}' --do '{"do":"resize","width":800}' --save small.png
+vcol media song.flac --do '{"do":"keep","from":0,"to":30}' --save start.mp3
+vcol media photo.jpg --do '{"do":"strip"}' --save clean.jpg
+```
+
+FILE stays as it is. FILE may lie in a .vcol: 'backup.vcol::2026/photo.jpg'.
+
+| Option | Meaning |
+|---|---|
+| `--notes` | title, camera, place and what else is written about it |
+| `--do STEP` | a change as JSON, again for more: crop, resize, turn, flip, grey, light, cut, keep, fade, gain, speed, mute, tags, strip .. |
+| `--save NEW` | the changed file; its ending says the format |
+| `--quality N` | 1 to 100 for JPEG; kbit in a second for MP3 |
+| `--loss` | a film may lose its sound when the format has no place for it |
+| `--force` | replace the file when it exists |
+
+## `vcol pc`
+
+The drives and folders of this computer, and copies between them and Vcol.
+
+```text
+vcol pc drives|ls|info|size|copy [PATH]...
+```
+
+Vcol asks the system and reads no drive by itself: every drive works that this computer can open.
+
+```text
+vcol pc drives                      drives and known folders, with file system, size and what is free
+vcol pc ls Documents                what is in a folder; -a: hidden names too, -l: everything about each
+vcol pc ls --sort size ~/data       the largest first (name, size, time)
+vcol pc info report.pdf             everything the system knows about it
+vcol pc size ~/data --deep          how much is in a folder, and in each folder directly below it
+vcol pc copy ~/papers /mnt/stick     copies a folder; each file is read again and compared
+vcol pc copy a.pdf b.pdf office.vcol --inside /papers      into an archive or a file system
+vcol pc copy --from office.vcol /papers ~/back             and out of it
+```
+
+What is there already stays as it is: --there both (a number is added), replace, or newer says otherwise.
+Links are named and not followed. size does not go into another drive that begins inside of a folder.
+
+| Option | Meaning |
+|---|---|
+| `-a, --all` | ls: hidden names too |
+| `-l, --long` | ls: also rights, cloud, and where links lead |
+| `--sort WHAT` | ls: name, size or time |
+| `--deep` | size: each folder directly below it as well |
+| `--there WHAT` | copy: what is there already: leave, both, replace or newer |
+| `--inside PATH` | copy: the folder in the archive or file system |
+| `--from FILE` | copy: out of this archive or file system |
+| `--no-compare` | copy: do not read the copies again |
+| `--no-cloud` | copy: leave out files that lie only in a cloud |
 
 ---
 

@@ -133,8 +133,17 @@ static int pcs_attr_put(const PcDir *d, const char *name, int fd, const char *as
     wchar_t *q = pcw_mark(d, name); DWORD z = 0; HANDLE h = q ? CreateFileW(q, GENERIC_WRITE, PCW_ALL, NULL, CREATE_ALWAYS, 0, NULL) : INVALID_HANDLE_VALUE; free(q); if (h == INVALID_HANDLE_VALUE) return pcw_no();
     const int ok = WriteFile(h, p, (DWORD)n, &z, NULL) && z == n; if (!ok) (void)pcw_no(); CloseHandle(h); return ok ? 0 : -1;
 }
+static wchar_t *pcw_from_here(const char *path) {                    /* "src", "..", "/x" and "C:x" depend on where the program stands: \\?\ knows nothing of that, so the system says the whole name first */
+    if ((path[0] && path[1] == ':' && (!path[2] || path[2] == '/' || path[2] == '\\')) || ((path[0] == '/' || path[0] == '\\') && path[1] == path[0])) return pcw_path(path);
+    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0); if (n <= 0) { errno = EILSEQ; return NULL; }
+    wchar_t *w = (wchar_t *)edit_xmalloc((size_t)n * sizeof *w); MultiByteToWideChar(CP_UTF8, 0, path, -1, w, n); const DWORD m = GetFullPathNameW(w, 0, NULL, NULL); wchar_t *o = (wchar_t *)edit_xcalloc(((size_t)m + 1) * sizeof *o);
+    if (!m || GetFullPathNameW(w, m, o, NULL) >= m) { (void)pcw_no(); free(w); free(o); return NULL; }
+    free(w); char *s = sys_narrow(o); free(o); if (!s) return NULL;
+    for (char *c = s; *c; c++) if (*c == '\\') *c = '/';
+    wchar_t *r = pcw_path(s); free(s); return r;
+}
 static char *pcs_real(const char *path) {                             /* with "/", drives as "C:". free(), or NULL */
-    wchar_t *w = pcw_path(path), *o = NULL; HANDLE h = w ? CreateFileW(w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL, NULL) : INVALID_HANDLE_VALUE; free(w);
+    wchar_t *w = pcw_from_here(path), *o = NULL; HANDLE h = w ? CreateFileW(w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL, NULL) : INVALID_HANDLE_VALUE; free(w);
     if (h == INVALID_HANDLE_VALUE) return NULL;
     o = (wchar_t *)edit_xcalloc(32800 * sizeof *o); const DWORD n = GetFinalPathNameByHandleW(h, o, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS); CloseHandle(h); char *r = NULL;
     if (n && n < 32768) { const wchar_t *p = o; if (!wcsncmp(p, L"\\\\?\\UNC\\", 8)) { o[6] = L'\\'; p = o + 6; } else if (!wcsncmp(p, L"\\\\?\\", 4)) p += 4; r = sys_narrow(p); }      /* \\server\share */

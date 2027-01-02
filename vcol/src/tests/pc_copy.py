@@ -141,6 +141,23 @@ try:
     check(any("a file with this name" in x["error"] for x in r["notes"]) and os.path.isfile(at("clash/src")), "never a folder over a file", r)
     r = copy(at("src"), at("clash"), "--there", "both", good=False)
     check(any("a file with this name" in x["error"] for x in r["notes"]) and os.listdir(at("clash")) == ["src"], "no folder gets another name by itself", r)
+    put("soon/f", b"one"); put("soon/g", b"one"); os.makedirs(at("o3")); base = 1600000000 * 10 ** 9 + 500000000       # changed right after the copy
+    for n in "fg":
+        os.utime(at("soon", n), ns=(base, base))
+    copy(at("soon"), at("o3")); put("soon/f", b"longer"); put("soon/g", b"two")
+    for n in "fg":
+        os.utime(at("soon", n), ns=(base + 300000000, base + 300000000))
+    r = copy(at("soon"), at("o3"), "--there", "newer"); check(r["files"] == 2, "newer by 0.3 s", r)
+    r = copy(at("soon"), at("o3"), "--there", "newer"); check(r["files"] == 0, "and then no more", r)
+    here = os.getcwd(); os.chdir(TOP)                                 # names that depend on where one stands
+    os.makedirs("rel"); r = copy("src/a.txt", "rel"); check(open("rel/a.txt", "rb").read() == open("src/a.txt", "rb").read(), "short names", r)
+    os.chdir("rel"); r = copy("../src/sub", "."); check(os.path.exists("sub/b.bin"), "and ..", r)
+    for w in (("ls", "."), ("ls", "sub"), ("size", "sub"), ("info", "a.txt"), ("ls", "..")):
+        x = subprocess.run([VCOL, "pc", *w], capture_output=True); check(x.returncode == 0, ("pc", w), x.stderr)
+    os.chdir(here)
+    if WIN:
+        os.chmod(at("rel/a.txt"), stat.S_IREAD); r = copy(at("src/a.txt"), at("rel"), "--there", "replace", good=False)
+        check(r["notes"][0]["error"] == "the file that is there is read-only", "read-only", r); os.chmod(at("rel/a.txt"), stat.S_IWRITE)
     put("self/in/x", b"1"); r = copy(at("self/in"), at("self"), "--there", "both")
     check(os.listdir(at("self")) == ["in"], "nor one that is copied onto itself", r)
     os.utime(at("src"), (T + 99, T + 99))
